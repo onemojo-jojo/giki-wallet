@@ -164,7 +164,7 @@ export const TransportPage = () => {
             }));
             await confirmBooking(confirmations, turnstileToken);
             setShowConfirmModal(false);
-            navigate('/transport/tickets');
+            navigate('/tickets');
         } catch (error) {
             console.error('Failed to confirm booking:', error);
         } finally {

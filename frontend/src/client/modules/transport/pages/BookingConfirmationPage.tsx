@@ -36,7 +36,7 @@ export default function BookingConfirmationPage() {
             }));
 
             await confirmBooking(confirmations, turnstile.token);
-            navigate('/transport/tickets');
+            navigate('/tickets');
         } catch {
             turnstile.reset();
             setSubmitting(false);

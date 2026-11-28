@@ -2,6 +2,11 @@ import React, { useEffect } from 'react';
 import { createBrowserRouter, RouterProvider, Navigate, Outlet } from 'react-router-dom';
 import { Toaster } from '@/shared/components/ui/sonner';
 import { useAuthStore } from '@/shared/stores/authStore';
+import { AUTH_SESSION_GENERATION_STORAGE_KEY } from '@/shared/session/authSessionGeneration';
+import '@/client/modules/wallet/store';
+import '@/client/modules/transport/store';
+
+const AUTH_BROADCAST_CHANNEL = 'giki-wallet-auth';
 
 // Layout components
 import { ClientLayout } from '@/client/layout/ClientLayout';
@@ -268,11 +273,39 @@ const router = createBrowserRouter([
 ]);
 
 function App() {
-    const { loadMe, initialized } = useAuthStore();
+    const { loadMe, initialized, syncAuthTokenFromStorage } = useAuthStore();
 
     useEffect(() => {
         void loadMe();
     }, [loadMe]);
+
+    useEffect(() => {
+        const onStorage = (event: StorageEvent) => {
+            if (
+                event.key === 'auth_token' ||
+                event.key === AUTH_SESSION_GENERATION_STORAGE_KEY
+            ) {
+                syncAuthTokenFromStorage();
+            }
+        };
+
+        window.addEventListener('storage', onStorage);
+
+        let broadcastChannel: BroadcastChannel | null = null;
+        if (typeof BroadcastChannel !== 'undefined') {
+            broadcastChannel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+            broadcastChannel.onmessage = (event) => {
+                if (event.data?.type === 'TOKEN_REFRESHED') {
+                    syncAuthTokenFromStorage();
+                }
+            };
+        }
+
+        return () => {
+            window.removeEventListener('storage', onStorage);
+            broadcastChannel?.close();
+        };
+    }, [syncAuthTokenFromStorage]);
 
     if (!initialized) {
         return <LoadingSpinner />;

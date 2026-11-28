@@ -1,9 +1,15 @@
 // Axios instance with security configurations
-import axios from 'axios';
-import { extractAPIError, logError, type APIResponse } from './errors';
+import axios, { type InternalAxiosRequestConfig } from 'axios';
+import { extractAPIError, logError, normalizeRefreshFailure, type APIResponse } from './errors';
 
 // Get API URL from environment variable
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080/';
+
+declare module 'axios' {
+    export interface InternalAxiosRequestConfig {
+        _authRefreshAttempted?: boolean;
+    }
+}
 
 // Create axios instance with default config
 export const apiClient = axios.create({
@@ -14,6 +20,26 @@ export const apiClient = axios.create({
     },
     withCredentials: true,
 });
+
+function isAuthEndpoint(url?: string): boolean {
+    if (!url) return false;
+    return (
+        url.includes('/auth/signin') ||
+        url.includes('/auth/refresh') ||
+        url.includes('/auth/signout')
+    );
+}
+
+function extractBearerToken(config: InternalAxiosRequestConfig): string | null {
+    const authHeader = config.headers?.Authorization;
+    if (typeof authHeader === 'string') {
+        const match = authHeader.match(/^Bearer\s+(.+)$/i);
+        if (match?.[1]) {
+            return match[1];
+        }
+    }
+    return localStorage.getItem('auth_token');
+}
 
 // Request interceptor - Add auth token if available
 apiClient.interceptors.request.use(
@@ -31,14 +57,25 @@ apiClient.interceptors.request.use(
 
 // Response interceptor - Handle errors globally
 let isRefreshing = false;
-let refreshSubscribers: ((token: string) => void)[] = [];
 
-const subscribeTokenRefresh = (cb: (token: string) => void) => {
-    refreshSubscribers.push(cb);
+type RefreshSubscriber = {
+    onSuccess: (token: string) => void;
+    onFailure: (error: unknown) => void;
 };
 
-const onRereshed = (token: string) => {
-    refreshSubscribers.map((cb) => cb(token));
+let refreshSubscribers: RefreshSubscriber[] = [];
+
+const subscribeTokenRefresh = (onSuccess: (token: string) => void, onFailure: (error: unknown) => void) => {
+    refreshSubscribers.push({ onSuccess, onFailure });
+};
+
+const onRefreshed = (token: string) => {
+    refreshSubscribers.forEach((cb) => cb.onSuccess(token));
+    refreshSubscribers = [];
+};
+
+const onRefreshFailed = (error: unknown) => {
+    refreshSubscribers.forEach((cb) => cb.onFailure(error));
     refreshSubscribers = [];
 };
 
@@ -64,51 +101,58 @@ apiClient.interceptors.response.use(
             url: error.config?.url,
             method: error.config?.method,
         });
+
         if (error.response?.status === 401) {
+            const requestUrl = error.config?.url;
+            const isAuthRequest = isAuthEndpoint(requestUrl);
 
-            const isAuthRequest = error.config?.url?.includes('/auth/signin') || error.config?.url?.includes('/auth/refresh');
+            if (isAuthRequest) {
+                if (requestUrl?.includes('/auth/refresh')) {
+                    return Promise.reject(normalizeRefreshFailure(error));
+                }
+                return Promise.reject(appError);
+            }
 
-            if (!isAuthRequest) {
-                const originalRequest = error.config;
+            const originalRequest = error.config;
+            if (!originalRequest) {
+                return Promise.reject(appError);
+            }
 
-                if (!isRefreshing) {
-                    isRefreshing = true;
-                    try {
-                        const { useAuthStore } = await import('@/shared/stores/authStore');
-                        const store = useAuthStore.getState();
+            if (originalRequest._authRefreshAttempted) {
+                return Promise.reject(appError);
+            }
 
-                        console.log('Session expired, attempting silent refresh...');
-                        await store.refreshSession();
+            if (!isRefreshing) {
+                isRefreshing = true;
+                const staleAccessToken = extractBearerToken(originalRequest);
 
-                        const newToken = localStorage.getItem('auth_token');
-                        isRefreshing = false;
+                try {
+                    const { useAuthStore } = await import('@/shared/stores/authStore');
+                    const newToken = await useAuthStore.getState().refreshSession(staleAccessToken);
 
-                        if (newToken) {
-                            onRereshed(newToken);
-                            originalRequest.headers.Authorization = `Bearer ${newToken}`;
-                            return apiClient(originalRequest);
-                        }
-                    } catch (refreshError) {
-                        isRefreshing = false;
-                        console.error('Silent refresh failed, logging out...');
-                        refreshSubscribers = [];
-                    }
-                } else {
-                    // Queue the request until refresh is done
-                    return new Promise((resolve) => {
-                        subscribeTokenRefresh((token) => {
-                            originalRequest.headers.Authorization = `Bearer ${token}`;
-                            resolve(apiClient(originalRequest));
-                        });
-                    });
+                    isRefreshing = false;
+                    onRefreshed(newToken);
+                    originalRequest._authRefreshAttempted = true;
+                    originalRequest.headers.Authorization = `Bearer ${newToken}`;
+                    return apiClient(originalRequest);
+                } catch (refreshError) {
+                    isRefreshing = false;
+                    const normalized = normalizeRefreshFailure(refreshError);
+                    onRefreshFailed(normalized);
+                    return Promise.reject(normalized);
                 }
             }
 
-            localStorage.removeItem('auth_token');
-
-            if (window.location.pathname !== '/login' && window.location.pathname !== '/admin/signin') {
-                console.warn('Session expired. Please log in again.');
-            }
+            return new Promise((resolve, reject) => {
+                subscribeTokenRefresh(
+                    (token) => {
+                        originalRequest._authRefreshAttempted = true;
+                        originalRequest.headers.Authorization = `Bearer ${token}`;
+                        resolve(apiClient(originalRequest));
+                    },
+                    (refreshError) => reject(refreshError)
+                );
+            });
         }
 
         if (error.response?.status === 403) {

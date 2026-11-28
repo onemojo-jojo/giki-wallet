@@ -1,5 +1,14 @@
 import { create } from 'zustand';
-import { getErrorMessage } from '@/lib/errors';
+import { getErrorMessage, isRefreshUnauthorized } from '@/lib/errors';
+import { obtainAccessToken } from '@/lib/sessionRefresh';
+import {
+    AuthSessionStaleError,
+    bumpAuthSessionGeneration,
+    getAuthSessionGeneration,
+    isAuthSessionGenerationCurrent,
+} from '@/shared/session/authSessionGeneration';
+import { planSyncAuthTokenFromStorage } from '@/shared/session/authStorageSyncPlan';
+import { resetAllSync } from '@/shared/session/userScopedStoreRegistry';
 import {
     signUp,
     signIn,
@@ -29,29 +38,18 @@ type AuthState = {
     isLoading: boolean;
     initialized: boolean;
     error: string | null;
+    authSessionGeneration: string;
+    tokenAdoptedBeforeGenerationSync: boolean;
 
     signOut: () => void;
     loadMe: () => Promise<void>;
     verifyAndLogin: (token: string) => Promise<void>;
-    refreshSession: () => Promise<void>;
+    refreshSession: (staleAccessToken?: string | null) => Promise<string>;
+    syncAuthTokenFromStorage: () => void;
 
     registerUser: (input: SignUpPayload) => Promise<AuthUser>;
     login: (input: SignInPayload) => Promise<void>;
 };
-
-function getApiErrorMessage(err: unknown): string {
-    if (typeof err !== 'object' || err === null) return 'Something went wrong';
-    const maybeAxios = err as {
-        response?: { data?: { code?: unknown; error?: unknown; message?: unknown } };
-        message?: unknown;
-    };
-    const msg =
-        maybeAxios.response?.data?.message ||
-        maybeAxios.response?.data?.error ||
-        maybeAxios.response?.data?.message ||
-        maybeAxios.message;
-    return typeof msg === 'string' && msg.trim() ? msg : 'Something went wrong';
-}
 
 function mapAuthResponseToUser(data: AuthResponse): AuthUser {
     return {
@@ -64,36 +62,136 @@ function mapAuthResponseToUser(data: AuthResponse): AuthUser {
 }
 
 export const useAuthStore = create<AuthState>()(
-    (set) => ({
+    (set, get) => ({
         token: localStorage.getItem('auth_token'),
         user: null,
         isLoading: false,
         initialized: false,
         error: null,
+        authSessionGeneration: getAuthSessionGeneration(),
+        tokenAdoptedBeforeGenerationSync: false,
 
         signOut: () => {
-            void apiSignOut().catch(() => { });
+            bumpAuthSessionGeneration();
+            resetAllSync();
             localStorage.removeItem('auth_token');
             localStorage.removeItem('refresh_token');
-            set({ token: null, user: null, error: null, isLoading: false, initialized: true });
+            set({
+                token: null,
+                user: null,
+                error: null,
+                isLoading: false,
+                initialized: true,
+                authSessionGeneration: getAuthSessionGeneration(),
+                tokenAdoptedBeforeGenerationSync: false,
+            });
+            void apiSignOut().catch(() => { });
+        },
+
+        syncAuthTokenFromStorage: () => {
+            const storedToken = localStorage.getItem('auth_token');
+            const remoteGeneration = getAuthSessionGeneration();
+            const {
+                token,
+                user,
+                initialized,
+                authSessionGeneration: localGeneration,
+                tokenAdoptedBeforeGenerationSync,
+            } = get();
+
+            const plan = planSyncAuthTokenFromStorage({
+                storedToken,
+                remoteGeneration,
+                localGeneration,
+                token,
+                hasUser: user != null,
+                initialized,
+                tokenAdoptedBeforeGenerationSync,
+            });
+
+            if (!plan) {
+                return;
+            }
+
+            if (plan.kind === 'cross_tab_sign_out') {
+                let nextGeneration = remoteGeneration;
+                if (plan.bumpGenerationLocally) {
+                    bumpAuthSessionGeneration();
+                    nextGeneration = getAuthSessionGeneration();
+                }
+                resetAllSync();
+                set({
+                    token: null,
+                    user: null,
+                    error: null,
+                    authSessionGeneration: nextGeneration,
+                    initialized: true,
+                    tokenAdoptedBeforeGenerationSync: false,
+                });
+                return;
+            }
+
+            if (plan.kind === 'session_generation_advance') {
+                resetAllSync();
+                const nextToken =
+                    plan.adoptToken !== token ? plan.adoptToken : token;
+                set({
+                    token: nextToken,
+                    user: plan.clearUser ? null : user,
+                    error: null,
+                    authSessionGeneration: remoteGeneration,
+                    initialized: plan.initialized,
+                    tokenAdoptedBeforeGenerationSync: false,
+                });
+                if (plan.loadIdentity && storedToken) {
+                    void get().loadMe();
+                }
+                return;
+            }
+
+            set({
+                token: storedToken,
+                error: null,
+                tokenAdoptedBeforeGenerationSync: true,
+            });
+            if (plan.loadIdentity) {
+                void get().loadMe();
+            }
         },
 
         loadMe: async () => {
+            const authGeneration = getAuthSessionGeneration();
+            const capturedToken = localStorage.getItem('auth_token');
+
+            const loadMeContextStillValid = (): boolean =>
+                isAuthSessionGenerationCurrent(authGeneration) &&
+                localStorage.getItem('auth_token') === capturedToken;
+
             try {
-                const token = localStorage.getItem('auth_token');
-                if (!token) {
+                if (!capturedToken) {
+                    if (!loadMeContextStillValid()) {
+                        return;
+                    }
                     localStorage.removeItem('refresh_token');
                     set({ token: null, user: null, initialized: true });
                     return;
                 }
                 const data = await getMe();
+                if (!loadMeContextStillValid()) {
+                    return;
+                }
                 set({
-                    token,
+                    token: capturedToken,
                     user: mapAuthResponseToUser(data),
-                    initialized: true
+                    initialized: true,
+                    authSessionGeneration: getAuthSessionGeneration(),
+                    tokenAdoptedBeforeGenerationSync: false,
                 });
             } catch {
-                // If loadMe fails (token expired), we leave it to the axios interceptor 
+                if (!loadMeContextStillValid()) {
+                    return;
+                }
+                // If loadMe fails (token expired), we leave it to the axios interceptor
                 // to attempt a refresh. We don't clear localStorage here to avoid
                 // killing a session that could be refreshed.
                 set({ initialized: true });
@@ -108,15 +206,24 @@ export const useAuthStore = create<AuthState>()(
 
                 if (!accessToken) throw new Error('Access token not received');
 
+                const newUser = mapAuthResponseToUser(data);
+                const priorUser = get().user;
+                if (priorUser && priorUser.id !== newUser.id) {
+                    resetAllSync();
+                }
+
+                bumpAuthSessionGeneration();
                 localStorage.setItem('auth_token', accessToken);
                 localStorage.removeItem('refresh_token');
 
                 set({
                     token: accessToken,
-                    user: mapAuthResponseToUser(data),
+                    user: newUser,
                     isLoading: false,
                     error: null,
-                    initialized: true
+                    initialized: true,
+                    authSessionGeneration: getAuthSessionGeneration(),
+                    tokenAdoptedBeforeGenerationSync: false,
                 });
             } catch (e) {
                 const message = getErrorMessage(e);
@@ -125,28 +232,39 @@ export const useAuthStore = create<AuthState>()(
             }
         },
 
-        refreshSession: async () => {
+        refreshSession: async (staleAccessToken?: string | null) => {
+            const authGeneration = getAuthSessionGeneration();
             try {
-                const { refreshToken: apiRefreshToken } = await import('@/shared/modules/auth/api');
-                const data = await apiRefreshToken();
+                const outcome = await obtainAccessToken(staleAccessToken ?? null, authGeneration);
 
-                const accessToken = data.auth?.access_token;
+                if (!isAuthSessionGenerationCurrent(authGeneration)) {
+                    throw new AuthSessionStaleError();
+                }
 
-                if (!accessToken) throw new Error('Failed to refresh access token');
-
-                localStorage.setItem('auth_token', accessToken);
-                localStorage.removeItem('refresh_token');
+                const authResponse = outcome.authResponse;
 
                 set({
-                    token: accessToken,
-                    // If we don't have user object yet (silent refresh), map it if it exists in response
-                    user: data.id ? mapAuthResponseToUser(data) : useAuthStore.getState().user,
+                    token: outcome.accessToken,
+                    user: authResponse?.id
+                        ? mapAuthResponseToUser(authResponse)
+                        : get().user,
                     error: null,
-                    initialized: true
+                    initialized: true,
+                    authSessionGeneration: getAuthSessionGeneration(),
+                    tokenAdoptedBeforeGenerationSync: false,
                 });
+
+                return outcome.accessToken;
             } catch (e) {
                 console.error('Session refresh failed:', e);
-                useAuthStore.getState().signOut();
+                if (e instanceof AuthSessionStaleError) {
+                    throw e;
+                }
+                if (isRefreshUnauthorized(e)) {
+                    get().signOut();
+                } else if (isAuthSessionGenerationCurrent(authGeneration)) {
+                    set({ error: getErrorMessage(e) });
+                }
                 throw e;
             }
         },
@@ -174,15 +292,24 @@ export const useAuthStore = create<AuthState>()(
 
                 if (!accessToken) throw new Error('Access token not received');
 
+                const newUser = mapAuthResponseToUser(data);
+                const priorUser = get().user;
+                if (priorUser && priorUser.id !== newUser.id) {
+                    resetAllSync();
+                }
+
+                bumpAuthSessionGeneration();
                 localStorage.setItem('auth_token', accessToken);
                 localStorage.removeItem('refresh_token');
 
                 set({
                     token: accessToken,
-                    user: mapAuthResponseToUser(data),
+                    user: newUser,
                     isLoading: false,
                     error: null,
-                    initialized: true
+                    initialized: true,
+                    authSessionGeneration: getAuthSessionGeneration(),
+                    tokenAdoptedBeforeGenerationSync: false,
                 });
             } catch (e) {
                 const message = getErrorMessage(e);

@@ -261,3 +261,59 @@ export function logError(error: AppError, context?: Record<string, unknown>): vo
         context,
     });
 }
+
+function getAxiosConfigUrl(error: unknown): string | undefined {
+    if (typeof error !== 'object' || error === null || !('config' in error)) {
+        return undefined;
+    }
+    const config = (error as { config?: { url?: string } }).config;
+    return config?.url;
+}
+
+function getAxiosResponseStatus(error: unknown): number | undefined {
+    if (typeof error !== 'object' || error === null || !('response' in error)) {
+        return undefined;
+    }
+    return (error as { response?: { status?: number } }).response?.status;
+}
+
+export function isRefreshUnauthorized(error: unknown): boolean {
+    if (error instanceof AppError) {
+        return error.details?.isAuthFailure === true;
+    }
+
+    const url = getAxiosConfigUrl(error) ?? '';
+    if (!url.includes('/auth/refresh')) {
+        return false;
+    }
+    return getAxiosResponseStatus(error) === 401;
+}
+
+export function normalizeRefreshFailure(error: unknown): AppError {
+    if (error instanceof AppError) {
+        if (error.code === 'SESSION_REFRESH_FAILED' && typeof error.details?.isAuthFailure === 'boolean') {
+            return error;
+        }
+
+        const isAuthFailure = error.details?.isAuthFailure === true;
+
+        return new AppError(
+            'SESSION_REFRESH_FAILED',
+            error.getUserMessage(),
+            error.statusCode,
+            { ...(error.details ?? {}), isAuthFailure },
+            error.requestId
+        );
+    }
+
+    const extracted = extractAPIError(error);
+    const isAuthFailure = isRefreshUnauthorized(error);
+
+    return new AppError(
+        'SESSION_REFRESH_FAILED',
+        extracted.getUserMessage(),
+        extracted.statusCode,
+        { ...(extracted.details ?? {}), isAuthFailure },
+        extracted.requestId
+    );
+}

@@ -412,7 +412,7 @@ func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectE
 			return ErrAlreadyVerified
 		}
 
-		emp, err := userQ.GetEmployeeProfileByUserID(ctx, userID)
+		emp, err := userQ.GetEmployeeProfileByUserIDForUpdate(ctx, userID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotAnEmployee

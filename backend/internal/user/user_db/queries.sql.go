@@ -182,6 +182,26 @@ func (q *Queries) GetEmployeeProfileByUserID(ctx context.Context, userID uuid.UU
 	return i, err
 }
 
+const getEmployeeProfileByUserIDForUpdate = `-- name: GetEmployeeProfileByUserIDForUpdate :one
+SELECT user_id, employee_id, designation, department, rejected_at
+FROM giki_wallet.employee_profiles
+WHERE user_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetEmployeeProfileByUserIDForUpdate(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error) {
+	row := q.db.QueryRow(ctx, getEmployeeProfileByUserIDForUpdate, userID)
+	var i GikiWalletEmployeeProfile
+	err := row.Scan(
+		&i.UserID,
+		&i.EmployeeID,
+		&i.Designation,
+		&i.Department,
+		&i.RejectedAt,
+	)
+	return i, err
+}
+
 const getRejectionNotification = `-- name: GetRejectionNotification :one
 SELECT rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
 FROM giki_wallet.employee_rejection_notifications

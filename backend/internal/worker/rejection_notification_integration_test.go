@@ -87,7 +87,9 @@ func TestRejectionNotificationWorkerLedgerTransitions(t *testing.T) {
 	})
 
 	w := NewWorker(pool, newIntegrationMailer())
-	w.processNextJob(ctx)
+	job, err := q.GetJobByID(ctx, jobID)
+	require.NoError(t, err)
+	w.processJob(ctx, job)
 
 	var deliveryStatus string
 	require.NoError(t, pool.QueryRow(ctx, `

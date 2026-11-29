@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -245,9 +246,16 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'rejected_user_id' = $1
 		`, id.String())
 		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `
+			UPDATE giki_wallet.employee_rejection_notifications
+			SET active_job_id = NULL, updated_at = NOW()
+			WHERE rejected_user_id = $1
+		`, id)
+		require.NoError(t, err)
 
 		second, err := svc.RejectEmployee(ctx, id)
 		require.NoError(t, err)
+		require.True(t, second.AlreadyRejected)
 		require.Equal(t, NotificationStatusEnqueued, second.NotificationStatus)
 		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
 	})
@@ -375,9 +383,12 @@ func TestHandlerRejectEmployeeAuditOnEnqueueFailure(t *testing.T) {
 		ORDER BY created_at DESC LIMIT 1
 	`, audit.ActionAdminRejectEmployee, id).Scan(&details)
 	require.NoError(t, err)
-	require.Contains(t, string(details), `"notification_status":"enqueue_failed"`)
-	require.Contains(t, string(details), `"account_retained":true`)
-	require.Contains(t, string(details), `"account_deleted":false`)
+
+	var auditDetails map[string]interface{}
+	require.NoError(t, json.Unmarshal(details, &auditDetails))
+	require.Equal(t, "enqueue_failed", auditDetails["notification_status"])
+	require.Equal(t, true, auditDetails["account_retained"])
+	require.Equal(t, false, auditDetails["account_deleted"])
 }
 
 func TestRejectEmployeeNotificationRecovery(t *testing.T) {
@@ -436,23 +447,29 @@ func TestConcurrentRejectEmployeeFirstNotificationEnqueue(t *testing.T) {
 
 	enqueued := 0
 	alreadyQueued := 0
-	rejections := 0
+	firstReject := 0
+	retryReject := 0
 	for o := range outcomes {
 		switch o.notificationStatus {
-		case NotificationStatusEnqueued:
-			enqueued++
-		case NotificationStatusAlreadyQueued:
-			alreadyQueued++
+		case NotificationStatusEnqueued, NotificationStatusAlreadyQueued:
+			if o.notificationStatus == NotificationStatusEnqueued {
+				enqueued++
+			} else {
+				alreadyQueued++
+			}
 		default:
 			t.Fatalf("unexpected notification status: %s", o.notificationStatus)
 		}
 		if o.alreadyRejected {
-			rejections++
+			retryReject++
+		} else {
+			firstReject++
 		}
 	}
-	require.Equal(t, 1, enqueued)
-	require.Equal(t, n-1, alreadyQueued)
-	require.Equal(t, n-1, rejections)
+	require.Equal(t, 1, enqueued, "exactly one caller should win the notification enqueue")
+	require.Equal(t, n-1, alreadyQueued, "other callers should observe the linked notification")
+	require.Equal(t, 1, firstReject, "exactly one caller should perform the initial rejection")
+	require.Equal(t, n-1, retryReject, "other callers should observe already_rejected")
 	require.Equal(t, 1, countRejectionNotifications(t, ctx, pool, id))
 	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
 

@@ -152,7 +152,10 @@ func (w *JobWorker) processNextJob(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	w.processJob(ctx, job)
+}
 
+func (w *JobWorker) processJob(ctx context.Context, job worker.GikiWalletJob) {
 	var processErr error
 
 	switch job.JobType {

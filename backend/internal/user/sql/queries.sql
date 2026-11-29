@@ -18,6 +18,12 @@ SELECT user_id, employee_id, designation, department, rejected_at
 FROM giki_wallet.employee_profiles
 WHERE user_id = $1;
 
+-- name: GetEmployeeProfileByUserIDForUpdate :one
+SELECT user_id, employee_id, designation, department, rejected_at
+FROM giki_wallet.employee_profiles
+WHERE user_id = $1
+FOR UPDATE;
+
 -- name: MarkEmployeeRejected :one
 UPDATE giki_wallet.employee_profiles
 SET rejected_at = COALESCE(rejected_at, NOW())

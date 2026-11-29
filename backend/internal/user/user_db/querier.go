@@ -18,6 +18,7 @@ type Querier interface {
 	DeleteAllTokensForUser(ctx context.Context, userID uuid.UUID) error
 	DeleteUser(ctx context.Context, id uuid.UUID) error
 	GetEmployeeProfileByUserID(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
+	GetEmployeeProfileByUserIDForUpdate(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
 	GetRejectionNotification(ctx context.Context, rejectedUserID uuid.UUID) (GikiWalletEmployeeRejectionNotification, error)
 	GetRejectionNotificationForUpdate(ctx context.Context, rejectedUserID uuid.UUID) (GikiWalletEmployeeRejectionNotification, error)
 	GetUserAuthByEmail(ctx context.Context, email string) (GikiWalletUser, error)

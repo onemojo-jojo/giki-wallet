@@ -122,6 +122,9 @@ export const useUserStore = create<UserState>((set, get) => ({
         try {
             const result = await UserService.rejectUser(userId);
             await get().fetchUsers(get().pagination.page);
+            if (result.notification_status === 'enqueue_failed') {
+                toast.error('Application rejected, but the rejection email could not be queued. Retry to send the notification.');
+            }
             if (result.already_rejected) {
                 toast.info('This application was already rejected');
                 return;

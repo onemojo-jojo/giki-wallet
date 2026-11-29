@@ -13,8 +13,9 @@ type StudentVerifyPayload struct {
 }
 
 type EmployeeWaitPayload struct {
-	Email string `json:"email"`
-	Name  string `json:"name"`
+	Email          string `json:"email"`
+	Name           string `json:"name"`
+	RejectedUserID string `json:"rejected_user_id,omitempty"`
 }
 
 type EmployeeApprovedPayload struct {
@@ -64,4 +65,3 @@ type ReconcilePaymentPayload struct {
 	TxnRefNo string `json:"txn_ref_no"`
 	Attempt  int    `json:"attempt"`
 }
-

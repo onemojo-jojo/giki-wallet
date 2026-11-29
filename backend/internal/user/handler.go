@@ -161,7 +161,7 @@ func (h *Handler) HandlerRejectEmployee(w http.ResponseWriter, r *http.Request) 
 		"account_deletion_failed": result.AccountDeletionFailed,
 		"deletion_error_code":     result.DeletionErrorCode,
 		"rejection_committed":     result.RejectionCommitted,
-		"notification_enqueued":   result.NotificationEnqueued,
+		"notification_status":     result.NotificationStatus,
 		"already_rejected":        result.AlreadyRejected,
 	}
 	h.logAdminAction(r.Context(), r, audit.ActionAdminRejectEmployee, &userID, details)

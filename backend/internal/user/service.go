@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -458,10 +459,7 @@ func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectE
 
 	s.applyPostRejectionDelete(ctx, userID, &result)
 
-	if s.shouldEnqueueRejectionEmail(ctx, email, alreadyRejected) {
-		_ = s.enqueueAccountRejectionJob(ctx, email, name)
-		result.NotificationEnqueued = true
-	}
+	result.NotificationStatus = s.enqueueRejectionNotification(ctx, userID, email, name)
 
 	return result, nil
 }
@@ -495,20 +493,41 @@ func (s *Service) applyPostRejectionDelete(ctx context.Context, userID uuid.UUID
 	)
 }
 
-func (s *Service) shouldEnqueueRejectionEmail(ctx context.Context, email string, alreadyRejected bool) bool {
-	if !alreadyRejected {
-		return true
+func (s *Service) enqueueRejectionNotification(ctx context.Context, rejectedUserID uuid.UUID, email, name string) string {
+	payload, err := json.Marshal(worker.EmployeeWaitPayload{
+		Email:          email,
+		Name:           name,
+		RejectedUserID: rejectedUserID.String(),
+	})
+	if err != nil {
+		middleware.LogAppError(
+			fmt.Errorf("reject employee: marshal rejection notification payload for user %s: %w", rejectedUserID, err),
+			"reject-employee-enqueue",
+		)
+		return NotificationStatusEnqueueFailed
 	}
-	return !s.hasRejectionEmailJob(ctx, email)
-}
 
-func (s *Service) hasRejectionEmailJob(ctx context.Context, email string) bool {
-	var count int64
-	err := s.dbPool.QueryRow(ctx, `
-		SELECT COUNT(*) FROM giki_wallet.jobs
-		WHERE job_type = $1 AND payload->>'email' = $2
-	`, "SEND_EMPLOYEE_REJECTED_EMAIL", email).Scan(&count)
-	return err == nil && count > 0
+	var jobID uuid.UUID
+	err = s.dbPool.QueryRow(ctx, `
+		INSERT INTO giki_wallet.jobs (job_type, payload, run_at)
+		VALUES ($1, $2::jsonb, NOW())
+		ON CONFLICT ((payload->>'rejected_user_id'))
+		WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL'
+		DO NOTHING
+		RETURNING id
+	`, "SEND_EMPLOYEE_REJECTED_EMAIL", payload).Scan(&jobID)
+	if err == nil {
+		return NotificationStatusEnqueued
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return NotificationStatusAlreadyQueued
+	}
+
+	middleware.LogAppError(
+		fmt.Errorf("reject employee: enqueue notification for user %s: %w", rejectedUserID, err),
+		"reject-employee-enqueue",
+	)
+	return NotificationStatusEnqueueFailed
 }
 
 func (s *Service) enqueueAccountCreationJob(ctx context.Context, token string, req RegisterRequest) error {
@@ -558,15 +577,6 @@ func (s *Service) enqueueAccountApprovalJob(ctx context.Context, token, email, n
 		Email: email,
 		Name:  name,
 		Link:  fmt.Sprintf("%s?token=%s", verifyBase, token),
-	})
-
-	return nil
-}
-
-func (s *Service) enqueueAccountRejectionJob(ctx context.Context, email, name string) error {
-	_ = s.jobs.Enqueue(ctx, "SEND_EMPLOYEE_REJECTED_EMAIL", worker.EmployeeWaitPayload{
-		Email: email,
-		Name:  name,
 	})
 
 	return nil

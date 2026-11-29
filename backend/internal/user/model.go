@@ -112,6 +112,12 @@ type AdminUser struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+const (
+	NotificationStatusEnqueued      = "enqueued"
+	NotificationStatusAlreadyQueued = "already_queued"
+	NotificationStatusEnqueueFailed = "enqueue_failed"
+)
+
 // RejectEmployeeResult describes the outcome of rejecting an employee application.
 type RejectEmployeeResult struct {
 	User                  *AdminUser `json:"user,omitempty"`
@@ -120,7 +126,7 @@ type RejectEmployeeResult struct {
 	AccountDeletionFailed bool       `json:"account_deletion_failed"`
 	DeletionErrorCode     string     `json:"deletion_error_code,omitempty"`
 	RejectionCommitted    bool       `json:"rejection_committed"`
-	NotificationEnqueued  bool       `json:"notification_enqueued"`
+	NotificationStatus    string     `json:"notification_status"`
 	AlreadyRejected       bool       `json:"already_rejected"`
 	Email                 string     `json:"-"`
 	Name                  string     `json:"-"`

@@ -30,7 +30,7 @@ export interface RejectEmployeeResponse {
     account_deletion_failed?: boolean;
     deletion_error_code?: string;
     rejection_committed?: boolean;
-    notification_enqueued?: boolean;
+    notification_status?: 'enqueued' | 'already_queued' | 'enqueue_failed';
     already_rejected: boolean;
 }
 

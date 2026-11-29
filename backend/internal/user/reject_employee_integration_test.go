@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
+	"sync"
 )
 
 func TestRejectEmployeeIntegration(t *testing.T) {
@@ -36,7 +37,7 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		result, err := svc.RejectEmployee(ctx, adminID)
 		require.NoError(t, err)
 		require.True(t, result.RejectionCommitted)
-		require.True(t, result.NotificationEnqueued)
+		require.Equal(t, NotificationStatusEnqueued, result.NotificationStatus)
 		require.True(t, result.AccountDeleted || result.AccountRetained)
 		require.False(t, result.AlreadyRejected)
 
@@ -92,28 +93,18 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		first, err := svc.RejectEmployee(ctx, pendingID)
 		require.NoError(t, err)
 		require.True(t, first.AccountRetained)
-		require.True(t, first.NotificationEnqueued)
+		require.Equal(t, NotificationStatusEnqueued, first.NotificationStatus)
 
 		var email string
 		require.NoError(t, pool.QueryRow(ctx, `SELECT email FROM giki_wallet.users WHERE id = $1`, pendingID).Scan(&email))
-		var jobsAfterFirst int
-		require.NoError(t, pool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM giki_wallet.jobs
-			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'email' = $1
-		`, email).Scan(&jobsAfterFirst))
-		require.Equal(t, 1, jobsAfterFirst)
+		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, pendingID))
 
 		second, err := svc.RejectEmployee(ctx, pendingID)
 		require.NoError(t, err)
 		require.True(t, second.AlreadyRejected)
-		require.False(t, second.NotificationEnqueued)
+		require.Equal(t, NotificationStatusAlreadyQueued, second.NotificationStatus)
 
-		var jobsAfterSecond int
-		require.NoError(t, pool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM giki_wallet.jobs
-			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'email' = $1
-		`, email).Scan(&jobsAfterSecond))
-		require.Equal(t, 1, jobsAfterSecond)
+		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, pendingID))
 	})
 
 	t.Run("approve rejected employee blocked", func(t *testing.T) {
@@ -172,7 +163,7 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		require.True(t, result.AccountDeletionFailed)
 		require.True(t, result.AccountRetained)
 		require.False(t, result.AccountDeleted)
-		require.True(t, result.NotificationEnqueued)
+		require.Equal(t, NotificationStatusEnqueued, result.NotificationStatus)
 
 		var rejectedAt *time.Time
 		require.NoError(t, pool.QueryRow(ctx, `SELECT rejected_at FROM giki_wallet.employee_profiles WHERE user_id = $1`, id).Scan(&rejectedAt))
@@ -190,13 +181,13 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		first, err := svc.RejectEmployee(ctx, id)
 		require.NoError(t, err)
 		require.True(t, first.AccountDeletionFailed)
-		require.True(t, first.NotificationEnqueued)
+		require.Equal(t, NotificationStatusEnqueued, first.NotificationStatus)
 
 		second, err := svc.RejectEmployee(ctx, id)
 		require.NoError(t, err)
 		require.True(t, second.AlreadyRejected)
 		require.True(t, second.AccountDeletionFailed)
-		require.False(t, second.NotificationEnqueued)
+		require.Equal(t, NotificationStatusAlreadyQueued, second.NotificationStatus)
 
 		removeUnexpectedDeleteBlocker(t, ctx, pool)
 
@@ -205,12 +196,60 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		require.True(t, third.AlreadyRejected)
 		require.True(t, third.AccountDeleted)
 
-		var jobCount int
-		require.NoError(t, pool.QueryRow(ctx, `
-			SELECT COUNT(*) FROM giki_wallet.jobs
-			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'email' = $1
-		`, email).Scan(&jobCount))
-		require.Equal(t, 1, jobCount)
+		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+	})
+
+	t.Run("email reused after delete gets its own notification", func(t *testing.T) {
+		email := "reuse-mail-" + uuid.NewString() + "@giki.edu.pk"
+		phone := "03008" + strings.ReplaceAll(uuid.NewString(), "-", "")[:6]
+		firstID := insertRejectTestEmployee(t, ctx, pool, email, phone, "EMPLOYEE", false, false)
+		first, err := svc.RejectEmployee(ctx, firstID)
+		require.NoError(t, err)
+		require.True(t, first.AccountDeleted)
+
+		secondID := insertRejectTestEmployee(t, ctx, pool, email, phone, "EMPLOYEE", false, false)
+		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, secondID) })
+		second, err := svc.RejectEmployee(ctx, secondID)
+		require.NoError(t, err)
+		require.Equal(t, NotificationStatusEnqueued, second.NotificationStatus)
+		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, secondID))
+	})
+
+	t.Run("legacy email-only job does not suppress new application", func(t *testing.T) {
+		email := "legacy-" + uuid.NewString() + "@giki.edu.pk"
+		phone := "03007" + strings.ReplaceAll(uuid.NewString(), "-", "")[:6]
+		id := insertRejectTestEmployee(t, ctx, pool, email, phone, "EMPLOYEE", false, false)
+		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+		_, err := pool.Exec(ctx, `
+			INSERT INTO giki_wallet.jobs (job_type, payload, status)
+			VALUES ($1, $2::jsonb, 'PENDING')
+		`, "SEND_EMPLOYEE_REJECTED_EMAIL", `{"email":"`+email+`","name":"Legacy Only"}`)
+		require.NoError(t, err)
+
+		result, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, NotificationStatusEnqueued, result.NotificationStatus)
+		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+	})
+
+	t.Run("retry after missing notification enqueues once", func(t *testing.T) {
+		id := insertRejectTestEmployee(t, ctx, pool, "retry-miss-"+uuid.NewString()+"@giki.edu.pk", "03001414141", "EMPLOYEE", false, false)
+		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+		_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+		require.NoError(t, err)
+		first, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, NotificationStatusEnqueued, first.NotificationStatus)
+		_, err = pool.Exec(ctx, `
+			DELETE FROM giki_wallet.jobs
+			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'rejected_user_id' = $1
+		`, id.String())
+		require.NoError(t, err)
+
+		second, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, NotificationStatusEnqueued, second.NotificationStatus)
+		require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
 	})
 
 	t.Run("re-register email and phone after delete", func(t *testing.T) {
@@ -231,6 +270,54 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, newID) })
 		require.NotEqual(t, userID, newID)
 	})
+}
+
+func TestRejectEmployeeNotificationRecovery(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "notify-"+uuid.NewString()+"@giki.edu.pk", "03001616161", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	var email, name string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT email, name FROM giki_wallet.users WHERE id = $1`, id).Scan(&email, &name))
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	status := svc.enqueueRejectionNotification(canceledCtx, id, email, name)
+	require.Equal(t, NotificationStatusEnqueueFailed, status)
+
+	status = svc.enqueueRejectionNotification(ctx, id, email, name)
+	require.Equal(t, NotificationStatusEnqueued, status)
+
+	status = svc.enqueueRejectionNotification(ctx, id, email, name)
+	require.Equal(t, NotificationStatusAlreadyQueued, status)
+}
+
+func TestRejectEmployeeConcurrentNotificationEnqueue(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "concurrent-"+uuid.NewString()+"@giki.edu.pk", "03001717171", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+	require.NoError(t, err)
+
+	first, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, NotificationStatusEnqueued, first.NotificationStatus)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.RejectEmployee(ctx, id)
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
 }
 
 func TestHandlerRejectEmployeeAuditOnDeleteFailure(t *testing.T) {
@@ -326,7 +413,19 @@ func applyTestMigrations(t *testing.T, databaseURL string) {
 	var version int64
 	err = db.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version`).Scan(&version)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, version, int64(26), "expected migration 026 to be applied")
+	require.GreaterOrEqual(t, version, int64(27), "expected migration 027 to be applied")
+}
+
+func countRejectionJobsForUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID) int {
+	t.Helper()
+	var count int
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM giki_wallet.jobs
+		WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL'
+		  AND payload->>'rejected_user_id' = $1
+	`, userID.String()).Scan(&count)
+	require.NoError(t, err)
+	return count
 }
 
 func installUnexpectedDeleteBlocker(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {

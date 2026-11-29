@@ -34,19 +34,39 @@ export type RefreshTokenWireResponse = {
     auth: AuthTokensPayload;
 } & Partial<AuthResponse>;
 
-/** Sanitized `/auth/refresh` result: always includes tokens; identity only when valid. */
-export type SanitizedRefreshTokenResponse = {
+/** Sanitized `/auth/refresh` result without a client-trusted user profile. */
+export type SanitizedRefreshTokenAuthOnly = {
     auth: AuthTokensPayload;
-} & Partial<Pick<AuthResponse, 'id' | 'name' | 'email' | 'phone_number' | 'user_type'>>;
+    id?: never;
+    name?: never;
+    email?: never;
+    phone_number?: never;
+    user_type?: never;
+};
+
+/** Sanitized `/auth/refresh` result with a complete trusted user profile. */
+export type SanitizedRefreshTokenWithIdentity = {
+    auth: AuthTokensPayload;
+    id: string;
+    name: string;
+    email: string;
+    user_type: AuthResponse['user_type'];
+    phone_number?: string;
+};
+
+export type SanitizedRefreshTokenResponse =
+    | SanitizedRefreshTokenAuthOnly
+    | SanitizedRefreshTokenWithIdentity;
 
 export function sanitizeRefreshTokenResponse(
     raw: RefreshTokenWireResponse,
 ): SanitizedRefreshTokenResponse {
     const auth = raw.auth;
     if (!hasAuthUserIdentity(raw)) {
-        return { auth };
+        const tokensOnly: SanitizedRefreshTokenAuthOnly = { auth };
+        return tokensOnly;
     }
-    return {
+    const withIdentity: SanitizedRefreshTokenWithIdentity = {
         auth,
         id: raw.id,
         name: raw.name,
@@ -54,6 +74,7 @@ export function sanitizeRefreshTokenResponse(
         phone_number: raw.phone_number,
         user_type: raw.user_type,
     };
+    return withIdentity;
 }
 
 export async function signUp(payload: SignUpPayload) {

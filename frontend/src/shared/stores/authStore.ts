@@ -9,7 +9,9 @@ import {
     type SignUpPayload,
     type SignInPayload,
     type AuthResponse,
+    refreshToken as apiRefreshToken,
 } from '@/shared/modules/auth/api';
+import { hasAuthUserIdentity } from '@/shared/modules/auth/authUserIdentity';
 
 export type AuthUserType = 'STUDENT' | 'EMPLOYEE' | 'SUPER_ADMIN' | 'TRANSPORT_ADMIN' | 'FINANCE_ADMIN';
 
@@ -127,7 +129,6 @@ export const useAuthStore = create<AuthState>()(
 
         refreshSession: async () => {
             try {
-                const { refreshToken: apiRefreshToken } = await import('@/shared/modules/auth/api');
                 const data = await apiRefreshToken();
 
                 const accessToken = data.auth?.access_token;
@@ -137,10 +138,14 @@ export const useAuthStore = create<AuthState>()(
                 localStorage.setItem('auth_token', accessToken);
                 localStorage.removeItem('refresh_token');
 
+                const priorUser = useAuthStore.getState().user;
+                const refreshedUser = hasAuthUserIdentity(data)
+                    ? mapAuthResponseToUser(data)
+                    : priorUser;
+
                 set({
                     token: accessToken,
-                    // If we don't have user object yet (silent refresh), map it if it exists in response
-                    user: data.id ? mapAuthResponseToUser(data) : useAuthStore.getState().user,
+                    user: refreshedUser,
                     error: null,
                     initialized: true
                 });

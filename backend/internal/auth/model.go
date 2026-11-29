@@ -44,6 +44,11 @@ type LoginResponse struct {
 	Auth        *AuthTokens `json:"auth,omitempty"`
 }
 
+// RefreshTokenResponse is returned by /auth/refresh with rotated tokens only.
+type RefreshTokenResponse struct {
+	Auth AuthTokens `json:"auth"`
+}
+
 // ToLoginResponse converts LoginResult to LoginResponse for API response
 func ToLoginResponse(result LoginResult) LoginResponse {
 	return LoginResponse{
@@ -63,5 +68,15 @@ func ToLoginResponse(result LoginResult) LoginResponse {
 				ExpiresAt:   result.Tokens.ExpiresAt,
 			}
 		}(),
+	}
+}
+
+// ToRefreshTokenResponse builds a refresh response without login identity fields.
+func ToRefreshTokenResponse(tokens TokenPairs) RefreshTokenResponse {
+	return RefreshTokenResponse{
+		Auth: AuthTokens{
+			AccessToken: tokens.AccessToken,
+			ExpiresAt:   tokens.ExpiresAt,
+		},
 	}
 }

@@ -14,17 +14,24 @@ export type SignInPayload = {
     password: string;
 };
 
+export type AuthTokensPayload = {
+    access_token: string;
+    expires_at: number;
+};
+
 export type AuthResponse = {
     id: string;
     name: string;
     email: string;
     phone_number?: string;
     user_type: 'STUDENT' | 'EMPLOYEE' | 'SUPER_ADMIN' | 'TRANSPORT_ADMIN' | 'FINANCE_ADMIN';
-    auth?: {
-        access_token: string;
-        expires_at: number;
-    };
+    auth?: AuthTokensPayload;
 };
+
+/** Tokens-only payload from `/auth/refresh` (may include legacy identity fields). */
+export type RefreshTokenResponse = {
+    auth: AuthTokensPayload;
+} & Partial<AuthResponse>;
 
 export async function signUp(payload: SignUpPayload) {
     const res = await apiClient.post<AuthResponse>('/auth/register', payload);
@@ -55,7 +62,7 @@ export async function signOut() {
 }
 
 export async function refreshToken() {
-    const res = await apiClient.post<AuthResponse>('/auth/refresh');
+    const res = await apiClient.post<RefreshTokenResponse>('/auth/refresh');
     return res.data;
 }
 

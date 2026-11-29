@@ -250,9 +250,7 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 
 	h.setRefreshTokenCookie(w, tokenPair.RefreshToken, refreshTokenMaxAge)
 
-	common.ResponseWithJSON(w, http.StatusOK, ToLoginResponse(LoginResult{
-		Tokens: *tokenPair,
-	}), requestID)
+	common.ResponseWithJSON(w, http.StatusOK, ToRefreshTokenResponse(*tokenPair), requestID)
 }
 
 func (h *Handler) ForgotPassword(w http.ResponseWriter, r *http.Request) {

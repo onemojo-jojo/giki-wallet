@@ -10,7 +10,8 @@
     ],
     "module": "ESNext",
     "types": [
-      "vite/client"
+      "vite/client",
+      "@testing-library/jest-dom"
     ],
     "skipLibCheck": true,
     /* Base Options */
@@ -37,6 +38,7 @@
   },
   "include": [
     "src",
-    "src/vite-env.d.ts"
+    "src/vite-env.d.ts",
+    "src/test/setup.ts"
   ]
 }

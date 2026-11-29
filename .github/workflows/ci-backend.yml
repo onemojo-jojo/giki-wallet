@@ -1,0 +1,84 @@
+name: CI — Backend
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Format, vet, and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: backend/go.sum
+
+      - name: Check formatting (changed Go files only)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              echo "Initial push or missing before-SHA; skipping gofmt (no diff baseline)."
+              exit 0
+            fi
+            BASE="$BEFORE"
+            HEAD="${{ github.sha }}"
+          fi
+
+          mapfile -t FILES < <(
+            git diff --name-only --diff-filter=ACMRTUXB "$BASE" "$HEAD" \
+              | grep -E '^backend/.*\.go$' \
+              | sed 's|^backend/||' \
+              || true
+          )
+
+          if [ "${#FILES[@]}" -eq 0 ] || [ -z "${FILES[0]:-}" ]; then
+            echo "No changed Go files under backend/."
+            exit 0
+          fi
+
+          echo "Checking gofmt for changed backend Go files:"
+          printf '  %s\n' "${FILES[@]}"
+
+          UNFORMATTED="$(gofmt -l "${FILES[@]}")"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "::error::These changed files are not gofmt-formatted:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with coverage
+        run: go test ./... -coverprofile=coverage.out -count=1
+
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: backend/coverage.out
+          if-no-files-found: warn

@@ -1,5 +1,5 @@
 import { apiClient } from '@/lib/axios';
-import { User, UsersPaginationResponse } from './schema';
+import { RejectEmployeeResponse, User, UsersPaginationResponse } from './schema';
 
 export const UserService = {
     listUsers: async (
@@ -33,8 +33,11 @@ export const UserService = {
         return data;
     },
 
-    rejectUser: async (userId: string): Promise<void> => {
-        await apiClient.post(`/admin/users/${userId}/reject`);
+    rejectUser: async (userId: string): Promise<RejectEmployeeResponse> => {
+        const { data } = await apiClient.post<RejectEmployeeResponse>(
+            `/admin/users/${userId}/reject`
+        );
+        return data;
     },
     createUser: async (data: Partial<User>): Promise<User> => {
         const { data: response } = await apiClient.post<User>('/admin/users', {

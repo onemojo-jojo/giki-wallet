@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,8 +19,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/auth"
+	authdb "github.com/hash-walker/giki-wallet/internal/auth/auth_db"
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
+	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/user/user_db"
 	"github.com/hash-walker/giki-wallet/internal/worker"
 	"github.com/hash-walker/giki-wallet/internal/worker/worker_db"
@@ -314,6 +317,21 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 			return ErrNotAnEmployee
 		}
 
+		emp, err := userQ.GetEmployeeProfileByUserIDForUpdate(ctx, userID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotAnEmployee
+			}
+			return translateDBError(err)
+		}
+		if emp.RejectedAt.Valid {
+			return ErrAlreadyRejected
+		}
+
+		dbUser, err = userQ.GetUserByID(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
 		if dbUser.IsVerified {
 			return ErrAlreadyVerified
 		}
@@ -366,19 +384,298 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 	return adminUser, nil
 }
 
-func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) error {
-	dbUser, err := s.userQ.GetUserByID(ctx, userID)
+func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectEmployeeResult, error) {
+	_, peekErr := s.userQ.GetUserByID(ctx, userID)
+	if errors.Is(peekErr, pgx.ErrNoRows) {
+		return s.rejectEmployeeForDeletedAccount(ctx, userID)
+	}
+	if peekErr != nil {
+		return RejectEmployeeResult{}, translateDBError(peekErr)
+	}
+
+	var result RejectEmployeeResult
+	var adminUser AdminUser
+	var alreadyRejected bool
+	var email, name string
+
+	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		userQ := s.userQ.WithTx(tx)
+		authQ := authdb.New(s.dbPool).WithTx(tx)
+
+		dbUser, err := userQ.GetUserByID(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		userType := strings.ToUpper(dbUser.UserType)
+		if userType != auth.RoleEmployee {
+			return ErrNotAnEmployee
+		}
+
+		emp, err := userQ.GetEmployeeProfileByUserIDForUpdate(ctx, userID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotAnEmployee
+			}
+			return translateDBError(err)
+		}
+
+		dbUser, err = userQ.GetUserByID(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+		if dbUser.IsVerified {
+			return ErrAlreadyVerified
+		}
+
+		email = dbUser.Email
+		name = dbUser.Name
+
+		if emp.RejectedAt.Valid {
+			alreadyRejected = true
+			adminUser = adminUserFromGetUserByID(dbUser, emp.RejectedAt)
+			return nil
+		}
+
+		rejectedProfile, err := userQ.MarkEmployeeRejected(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		statusRow, err := userQ.UpdateUserStatus(ctx, user_db.UpdateUserStatusParams{
+			ID:       userID,
+			IsActive: false,
+		})
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		if err := userQ.DeleteAllTokensForUser(ctx, userID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		if err := authQ.RevokeAllRefreshTokensForUser(ctx, userID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		rejectedAt := rejectedProfile.RejectedAt.Time
+		adminUser = mapDBUpdateUserStatusToAdminUserWithRejected(statusRow, rejectedAt)
+		return nil
+	})
+
+	if err != nil {
+		return RejectEmployeeResult{}, err
+	}
+
+	result.Email = email
+	result.Name = name
+	result.AlreadyRejected = alreadyRejected
+	result.RejectionCommitted = true
+	result.User = &adminUser
+
+	result.NotificationStatus = s.enqueueRejectionNotification(ctx, userID, email, name)
+	s.finalizeRejectedAccountDeletion(ctx, userID, &result)
+
+	return result, nil
+}
+
+func notificationAllowsAccountDeletion(status string) bool {
+	switch status {
+	case NotificationStatusEnqueued, NotificationStatusAlreadyQueued, NotificationStatusAlreadyDelivered:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) finalizeRejectedAccountDeletion(ctx context.Context, userID uuid.UUID, result *RejectEmployeeResult) {
+	if !notificationAllowsAccountDeletion(result.NotificationStatus) {
+		if result.NotificationStatus == NotificationStatusEnqueueFailed {
+			result.AccountRetained = true
+			result.AccountDeleted = false
+			result.AccountDeletionFailed = false
+		}
+		return
+	}
+	s.applyPostRejectionDelete(ctx, userID, result)
+}
+
+func (s *Service) rejectEmployeeForDeletedAccount(ctx context.Context, userID uuid.UUID) (RejectEmployeeResult, error) {
+	ledger, err := s.userQ.GetRejectionNotification(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RejectEmployeeResult{}, translateDBError(pgx.ErrNoRows)
+		}
+		return RejectEmployeeResult{}, translateDBError(err)
+	}
+
+	var result RejectEmployeeResult
+	result.RejectionCommitted = true
+	result.AlreadyRejected = true
+	result.Email = ledger.Email
+	result.Name = ledger.Name
+	result.NotificationStatus = s.enqueueRejectionNotification(ctx, userID, ledger.Email, ledger.Name)
+	s.finalizeRejectedAccountDeletion(ctx, userID, &result)
+	return result, nil
+}
+
+func (s *Service) applyPostRejectionDelete(ctx context.Context, userID uuid.UUID, result *RejectEmployeeResult) {
+	deleteErr := s.userQ.DeleteUser(ctx, userID)
+	if deleteErr == nil {
+		result.AccountDeleted = true
+		result.AccountRetained = false
+		result.AccountDeletionFailed = false
+		result.User = nil
+		return
+	}
+
+	if pgErr, ok := deleteErr.(*pgconn.PgError); ok && pgErr.Code == "23503" {
+		result.AccountRetained = true
+		result.AccountDeleted = false
+		result.AccountDeletionFailed = false
+		return
+	}
+
+	result.AccountRetained = true
+	result.AccountDeleted = false
+	result.AccountDeletionFailed = true
+	if pgErr, ok := deleteErr.(*pgconn.PgError); ok {
+		result.DeletionErrorCode = pgErr.Code
+	}
+	middleware.LogAppError(
+		fmt.Errorf("reject employee: delete user %s after committed rejection: %w", userID, deleteErr),
+		"reject-employee-delete",
+	)
+}
+
+func (s *Service) enqueueRejectionNotification(ctx context.Context, rejectedUserID uuid.UUID, email, name string) string {
+	var plan string
+
+	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		userQ := s.userQ.WithTx(tx)
+		workerQ := s.workerQ.WithTx(tx)
+
+		_, err := userQ.InsertRejectionNotification(ctx, user_db.InsertRejectionNotificationParams{
+			RejectedUserID: rejectedUserID,
+			Email:          email,
+			Name:           name,
+		})
+		if err == nil {
+			return linkRejectionNotificationJob(ctx, userQ, workerQ, rejectedUserID, email, name, &plan)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return translateDBError(err)
+		}
+
+		row, err := userQ.GetRejectionNotificationForUpdate(ctx, rejectedUserID)
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		switch row.DeliveryStatus {
+		case "SENT":
+			plan = "already_delivered"
+		case "PROCESSING":
+			plan = "already_queued"
+		case "PENDING":
+			if row.ActiveJobID.Valid {
+				plan = "already_queued"
+			} else {
+				return linkRejectionNotificationJob(ctx, userQ, workerQ, rejectedUserID, email, name, &plan)
+			}
+		case "FAILED":
+			_, err = userQ.ResetFailedRejectionNotification(ctx, rejectedUserID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				row, rerr := userQ.GetRejectionNotificationForUpdate(ctx, rejectedUserID)
+				if rerr != nil {
+					return translateDBError(rerr)
+				}
+				plan = notificationPlanFromLedgerRow(row)
+				return nil
+			}
+			if err != nil {
+				return translateDBError(err)
+			}
+			return linkRejectionNotificationJob(ctx, userQ, workerQ, rejectedUserID, email, name, &plan)
+		default:
+			plan = "already_queued"
+		}
+		return nil
+	})
+	if err != nil {
+		middleware.LogAppError(
+			fmt.Errorf("reject employee: claim rejection notification for user %s: %w", rejectedUserID, err),
+			"reject-employee-enqueue",
+		)
+		return NotificationStatusEnqueueFailed
+	}
+
+	switch plan {
+	case "enqueued":
+		return NotificationStatusEnqueued
+	case "already_delivered":
+		return NotificationStatusAlreadyDelivered
+	case "already_queued":
+		return NotificationStatusAlreadyQueued
+	default:
+		return NotificationStatusEnqueueFailed
+	}
+}
+
+func linkRejectionNotificationJob(
+	ctx context.Context,
+	userQ *user_db.Queries,
+	workerQ *worker_db.Queries,
+	rejectedUserID uuid.UUID,
+	email, name string,
+	plan *string,
+) error {
+	payload, err := json.Marshal(worker.EmployeeWaitPayload{
+		Email:          email,
+		Name:           name,
+		RejectedUserID: rejectedUserID.String(),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal rejection notification payload: %w", err)
+	}
+
+	jobID, err := workerQ.CreateJob(ctx, worker_db.CreateJobParams{
+		JobType: "SEND_EMPLOYEE_REJECTED_EMAIL",
+		Payload: payload,
+		RunAt:   time.Now().UTC(),
+	})
 	if err != nil {
 		return translateDBError(err)
 	}
 
-	if dbUser.UserType != auth.RoleEmployee {
-		return ErrNotAnEmployee
+	_, err = userQ.SetRejectionNotificationJob(ctx, user_db.SetRejectionNotificationJobParams{
+		RejectedUserID: rejectedUserID,
+		ActiveJobID:    pgtype.UUID{Bytes: jobID, Valid: true},
+	})
+	if err != nil {
+		return translateDBError(err)
 	}
 
-	_ = s.enqueueAccountRejectionJob(ctx, dbUser.Email, dbUser.Name)
-
+	*plan = "enqueued"
 	return nil
+}
+
+func notificationPlanFromLedgerRow(row user_db.GikiWalletEmployeeRejectionNotification) string {
+	switch row.DeliveryStatus {
+	case "SENT":
+		return "already_delivered"
+	case "PROCESSING":
+		return "already_queued"
+	case "FAILED":
+		return "delivery_failed"
+	case "PENDING":
+		if row.ActiveJobID.Valid {
+			return "already_queued"
+		}
+		return "need_enqueue"
+	default:
+		return "already_queued"
+	}
 }
 
 func (s *Service) enqueueAccountCreationJob(ctx context.Context, token string, req RegisterRequest) error {
@@ -428,15 +725,6 @@ func (s *Service) enqueueAccountApprovalJob(ctx context.Context, token, email, n
 		Email: email,
 		Name:  name,
 		Link:  fmt.Sprintf("%s?token=%s", verifyBase, token),
-	})
-
-	return nil
-}
-
-func (s *Service) enqueueAccountRejectionJob(ctx context.Context, email, name string) error {
-	_ = s.jobs.Enqueue(ctx, "SEND_EMPLOYEE_REJECTED_EMAIL", worker.EmployeeWaitPayload{
-		Email: email,
-		Name:  name,
 	})
 
 	return nil

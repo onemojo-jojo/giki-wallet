@@ -42,6 +42,13 @@ func NewGraphSender(clientID, tenantID, clientSecret, senderEmail string) *Graph
 	}
 }
 
+// UseHTTPClient overrides the HTTP client (for integration tests).
+func (g *GraphSender) UseHTTPClient(client *http.Client) {
+	if client != nil {
+		g.httpClient = client
+	}
+}
+
 func (g *GraphSender) SendTemplate(to, subject, templateName string, data interface{}) error {
 	log.Printf("[MAILER] Parsing templates for %s", templateName)
 

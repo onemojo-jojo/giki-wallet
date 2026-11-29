@@ -120,11 +120,34 @@ export const useUserStore = create<UserState>((set, get) => ({
     rejectUser: async (userId: string) => {
         set({ isUpdating: true });
         try {
-            await UserService.rejectUser(userId);
-            set((state) => ({
-                users: state.users.map((u) => (u.id === userId ? { ...u, is_active: false } : u)),
-            }));
-            toast.success('User application rejected');
+            const result = await UserService.rejectUser(userId);
+            await get().fetchUsers(get().pagination.page);
+
+            if (result.notification_status === 'enqueue_failed') {
+                toast.warning(
+                    'Application rejected. The account was kept on file because the rejection email could not be queued — use Reject again to retry.'
+                );
+            } else if (result.notification_status === 'already_delivered') {
+                toast.info('Application rejected. The rejection email was already delivered previously.');
+            } else if (result.already_rejected) {
+                if (result.notification_status === 'enqueued') {
+                    toast.success('Notification email queued for this rejected application.');
+                } else {
+                    toast.info('This application was already rejected.');
+                }
+            } else if (result.account_deletion_failed) {
+                toast.success(
+                    'Application rejected. Account deletion failed unexpectedly; the rejected record was retained and may be retried.'
+                );
+            } else if (result.account_deleted) {
+                toast.success('Application rejected and account removed — the applicant may register again');
+            } else if (result.account_retained) {
+                toast.success(
+                    'Application rejected. The account is retained because related records prevented deletion.'
+                );
+            } else {
+                toast.success('User application rejected');
+            }
         } catch (error) {
             console.error(error);
             toast.error('Failed to reject user');

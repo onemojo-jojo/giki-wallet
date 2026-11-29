@@ -146,13 +146,27 @@ func (h *Handler) HandlerRejectEmployee(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	err = h.service.RejectEmployee(r.Context(), userID)
+	result, err := h.service.RejectEmployee(r.Context(), userID)
 	if err != nil {
 		middleware.HandleError(w, err, requestID)
 		return
 	}
 
-	common.ResponseWithJSON(w, http.StatusOK, nil, requestID)
+	details := map[string]any{
+		"target_user_id":          userID.String(),
+		"email":                   result.Email,
+		"name":                    result.Name,
+		"account_deleted":         result.AccountDeleted,
+		"account_retained":        result.AccountRetained,
+		"account_deletion_failed": result.AccountDeletionFailed,
+		"deletion_error_code":     result.DeletionErrorCode,
+		"rejection_committed":     result.RejectionCommitted,
+		"notification_status":     result.NotificationStatus,
+		"already_rejected":        result.AlreadyRejected,
+	}
+	h.logAdminAction(r.Context(), r, audit.ActionAdminRejectEmployee, &userID, details)
+
+	common.ResponseWithJSON(w, http.StatusOK, result, requestID)
 }
 
 func (h *Handler) HandlerAdminCreateUser(w http.ResponseWriter, r *http.Request) {

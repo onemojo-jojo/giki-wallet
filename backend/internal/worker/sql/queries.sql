@@ -59,6 +59,34 @@ SELECT
     COUNT(*) FILTER (WHERE status = 'COMPLETED' AND updated_at > NOW() - INTERVAL '1 hour') as completed_last_hour
 FROM giki_wallet.jobs;
 
+-- name: GetJobByID :one
+SELECT id, job_type, payload, status, run_at, retry_count, max_retries, last_error, created_at, updated_at
+FROM giki_wallet.jobs
+WHERE id = $1;
+
+-- name: MarkRejectionNotificationProcessing :exec
+UPDATE giki_wallet.employee_rejection_notifications
+SET delivery_status = 'PROCESSING', updated_at = NOW()
+WHERE rejected_user_id = $1
+  AND delivery_status = 'PENDING';
+
+-- name: MarkRejectionNotificationSent :exec
+UPDATE giki_wallet.employee_rejection_notifications
+SET delivery_status = 'SENT',
+    sent_at = NOW(),
+    active_job_id = NULL,
+    last_error = NULL,
+    updated_at = NOW()
+WHERE rejected_user_id = $1;
+
+-- name: MarkRejectionNotificationFailed :exec
+UPDATE giki_wallet.employee_rejection_notifications
+SET delivery_status = 'FAILED',
+    active_job_id = NULL,
+    last_error = $2,
+    updated_at = NOW()
+WHERE rejected_user_id = $1;
+
 -- name: PruneCompletedJobs :exec
 DELETE FROM giki_wallet.jobs
 WHERE status = 'COMPLETED' AND updated_at < NOW() - INTERVAL '7 days';

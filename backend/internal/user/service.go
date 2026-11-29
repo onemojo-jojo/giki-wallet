@@ -381,6 +381,14 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 }
 
 func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectEmployeeResult, error) {
+	_, peekErr := s.userQ.GetUserByID(ctx, userID)
+	if errors.Is(peekErr, pgx.ErrNoRows) {
+		return s.rejectEmployeeForDeletedAccount(ctx, userID)
+	}
+	if peekErr != nil {
+		return RejectEmployeeResult{}, translateDBError(peekErr)
+	}
+
 	var result RejectEmployeeResult
 	var adminUser AdminUser
 	var alreadyRejected bool
@@ -457,10 +465,49 @@ func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectE
 	result.RejectionCommitted = true
 	result.User = &adminUser
 
-	s.applyPostRejectionDelete(ctx, userID, &result)
-
 	result.NotificationStatus = s.enqueueRejectionNotification(ctx, userID, email, name)
+	s.finalizeRejectedAccountDeletion(ctx, userID, &result)
 
+	return result, nil
+}
+
+func notificationAllowsAccountDeletion(status string) bool {
+	switch status {
+	case NotificationStatusEnqueued, NotificationStatusAlreadyQueued, NotificationStatusAlreadyDelivered:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) finalizeRejectedAccountDeletion(ctx context.Context, userID uuid.UUID, result *RejectEmployeeResult) {
+	if !notificationAllowsAccountDeletion(result.NotificationStatus) {
+		if result.NotificationStatus == NotificationStatusEnqueueFailed {
+			result.AccountRetained = true
+			result.AccountDeleted = false
+			result.AccountDeletionFailed = false
+		}
+		return
+	}
+	s.applyPostRejectionDelete(ctx, userID, result)
+}
+
+func (s *Service) rejectEmployeeForDeletedAccount(ctx context.Context, userID uuid.UUID) (RejectEmployeeResult, error) {
+	ledger, err := s.userQ.GetRejectionNotification(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RejectEmployeeResult{}, translateDBError(pgx.ErrNoRows)
+		}
+		return RejectEmployeeResult{}, translateDBError(err)
+	}
+
+	var result RejectEmployeeResult
+	result.RejectionCommitted = true
+	result.AlreadyRejected = true
+	result.Email = ledger.Email
+	result.Name = ledger.Name
+	result.NotificationStatus = s.enqueueRejectionNotification(ctx, userID, ledger.Email, ledger.Name)
+	s.finalizeRejectedAccountDeletion(ctx, userID, &result)
 	return result, nil
 }
 

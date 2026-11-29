@@ -272,6 +272,114 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 	})
 }
 
+func TestRejectEmployeeEnqueueFailureRetainsAccount(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	installRejectionJobInsertBlocker(t, ctx, pool)
+	t.Cleanup(func() { removeRejectionJobInsertBlocker(t, ctx, pool) })
+
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+	id := insertRejectTestEmployee(t, ctx, pool, "enqueue-fail-"+uuid.NewString()+"@giki.edu.pk", "03002121212", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+
+	result, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.True(t, result.RejectionCommitted)
+	require.Equal(t, NotificationStatusEnqueueFailed, result.NotificationStatus)
+	require.True(t, result.AccountRetained)
+	require.False(t, result.AccountDeleted)
+	require.NotNil(t, result.User)
+	require.NotNil(t, result.User.RejectedAt)
+	require.Equal(t, 0, countRejectionJobsForUser(t, ctx, pool, id))
+
+	removeRejectionJobInsertBlocker(t, ctx, pool)
+
+	retry, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.True(t, retry.AlreadyRejected)
+	require.Equal(t, NotificationStatusEnqueued, retry.NotificationStatus)
+	require.True(t, retry.AccountDeleted)
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
+func TestRejectEmployeeRetainedRetryNoDuplicateJobs(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "dup-queue-"+uuid.NewString()+"@giki.edu.pk", "03002222222", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+	require.NoError(t, err)
+
+	first, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, NotificationStatusEnqueued, first.NotificationStatus)
+	require.True(t, first.AccountRetained)
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+
+	for range 3 {
+		again, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.True(t, again.AlreadyRejected)
+		require.Equal(t, NotificationStatusAlreadyQueued, again.NotificationStatus)
+		require.True(t, again.AccountRetained)
+	}
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
+func TestRejectEmployeeFKRetainAfterSuccessfulEnqueue(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "fk-retain-"+uuid.NewString()+"@giki.edu.pk", "03002323232", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+	require.NoError(t, err)
+
+	result, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, NotificationStatusEnqueued, result.NotificationStatus)
+	require.True(t, result.AccountRetained)
+	require.False(t, result.AccountDeleted)
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
+func TestHandlerRejectEmployeeAuditOnEnqueueFailure(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	installRejectionJobInsertBlocker(t, ctx, pool)
+	t.Cleanup(func() { removeRejectionJobInsertBlocker(t, ctx, pool) })
+
+	jobs := worker.NewWorker(pool, nil)
+	svc := NewService(pool, jobs)
+	auditSvc := audit.NewService(pool)
+	handler := NewHandler(svc, auditSvc)
+
+	id := insertRejectTestEmployee(t, ctx, pool, "audit-enqueue-"+uuid.NewString()+"@giki.edu.pk", "03002424242", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+
+	r := chi.NewRouter()
+	r.Post("/admin/users/{user_id}/reject", handler.HandlerRejectEmployee)
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/users/"+id.String()+"/reject", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var details []byte
+	err := pool.QueryRow(ctx, `
+		SELECT details FROM giki_wallet.system_audit_logs
+		WHERE action = $1 AND target_id = $2
+		ORDER BY created_at DESC LIMIT 1
+	`, audit.ActionAdminRejectEmployee, id).Scan(&details)
+	require.NoError(t, err)
+	require.Contains(t, string(details), `"notification_status":"enqueue_failed"`)
+	require.Contains(t, string(details), `"account_retained":true`)
+	require.Contains(t, string(details), `"account_deleted":false`)
+}
+
 func TestRejectEmployeeNotificationRecovery(t *testing.T) {
 	pool := openRejectTestPool(t)
 	ctx := context.Background()
@@ -619,6 +727,34 @@ func installUnexpectedDeleteBlocker(t *testing.T, ctx context.Context, pool *pgx
 		FOR EACH ROW EXECUTE FUNCTION giki_wallet.test_block_user_delete()`)
 	require.NoError(t, err)
 	t.Cleanup(func() { removeUnexpectedDeleteBlocker(t, ctx, pool) })
+}
+
+func installRejectionJobInsertBlocker(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	_, err := pool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION giki_wallet.test_block_rejection_job_insert()
+		RETURNS trigger AS $$
+		BEGIN
+			IF NEW.job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' THEN
+				RAISE EXCEPTION 'simulated rejection job enqueue failure';
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_block_rejection_job_insert ON giki_wallet.jobs`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+		CREATE TRIGGER test_block_rejection_job_insert
+		BEFORE INSERT ON giki_wallet.jobs
+		FOR EACH ROW EXECUTE FUNCTION giki_wallet.test_block_rejection_job_insert()`)
+	require.NoError(t, err)
+}
+
+func removeRejectionJobInsertBlocker(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_block_rejection_job_insert ON giki_wallet.jobs`)
+	_, _ = pool.Exec(ctx, `DROP FUNCTION IF EXISTS giki_wallet.test_block_rejection_job_insert()`)
 }
 
 func removeUnexpectedDeleteBlocker(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {

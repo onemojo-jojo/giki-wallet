@@ -120,6 +120,11 @@ INSERT INTO giki_wallet.employee_rejection_notifications (
 ON CONFLICT (rejected_user_id) DO NOTHING
 RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at;
 
+-- name: GetRejectionNotification :one
+SELECT rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
+FROM giki_wallet.employee_rejection_notifications
+WHERE rejected_user_id = $1;
+
 -- name: GetRejectionNotificationForUpdate :one
 SELECT rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
 FROM giki_wallet.employee_rejection_notifications

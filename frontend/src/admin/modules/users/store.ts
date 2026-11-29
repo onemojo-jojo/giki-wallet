@@ -125,7 +125,7 @@ export const useUserStore = create<UserState>((set, get) => ({
 
             if (result.notification_status === 'enqueue_failed') {
                 toast.warning(
-                    'Application rejected. The rejection email is not queued yet — use Reject again to retry notification delivery.'
+                    'Application rejected. The account was kept on file because the rejection email could not be queued — use Reject again to retry.'
                 );
             } else if (result.notification_status === 'already_delivered') {
                 toast.info('Application rejected. The rejection email was already delivered previously.');

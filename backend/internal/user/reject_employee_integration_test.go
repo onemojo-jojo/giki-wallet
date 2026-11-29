@@ -294,12 +294,48 @@ func TestRejectEmployeeNotificationRecovery(t *testing.T) {
 	require.Equal(t, NotificationStatusAlreadyQueued, status)
 }
 
-func TestRejectEmployeeConcurrentNotificationEnqueue(t *testing.T) {
+func TestConcurrentFirstRejectionNotificationEnqueue(t *testing.T) {
 	pool := openRejectTestPool(t)
 	ctx := context.Background()
 	svc := NewService(pool, worker.NewWorker(pool, nil))
 
-	id := insertRejectTestEmployee(t, ctx, pool, "concurrent-"+uuid.NewString()+"@giki.edu.pk", "03001717171", "EMPLOYEE", false, false)
+	rejectedUserID := uuid.New()
+	var wg sync.WaitGroup
+	statuses := make(chan string, 32)
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			statuses <- svc.enqueueRejectionNotification(ctx, rejectedUserID, "concurrent-"+uuid.NewString()+"@giki.edu.pk", "Concurrent")
+		}()
+	}
+	wg.Wait()
+	close(statuses)
+
+	enqueued := 0
+	alreadyQueued := 0
+	for status := range statuses {
+		switch status {
+		case NotificationStatusEnqueued:
+			enqueued++
+		case NotificationStatusAlreadyQueued:
+			alreadyQueued++
+		default:
+			t.Fatalf("unexpected notification status: %s", status)
+		}
+	}
+	require.Equal(t, 1, enqueued)
+	require.Equal(t, 31, alreadyQueued)
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, rejectedUserID))
+	require.Equal(t, 1, countRejectionNotifications(t, ctx, pool, rejectedUserID))
+}
+
+func TestRejectEmployeeConcurrentRetryAfterDelivered(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "concurrent2-"+uuid.NewString()+"@giki.edu.pk", "03001717171", "EMPLOYEE", false, false)
 	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
 	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
 	require.NoError(t, err)
@@ -307,16 +343,82 @@ func TestRejectEmployeeConcurrentNotificationEnqueue(t *testing.T) {
 	first, err := svc.RejectEmployee(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, NotificationStatusEnqueued, first.NotificationStatus)
+	_, err = pool.Exec(ctx, `
+		UPDATE giki_wallet.employee_rejection_notifications
+		SET delivery_status = 'SENT', sent_at = NOW(), active_job_id = NULL
+		WHERE rejected_user_id = $1
+	`, id)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DELETE FROM giki_wallet.jobs WHERE payload->>'rejected_user_id' = $1`, id.String())
+	require.NoError(t, err)
 
 	var wg sync.WaitGroup
+	statuses := make(chan string, 8)
 	for range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = svc.RejectEmployee(ctx, id)
+			result, err := svc.RejectEmployee(ctx, id)
+			require.NoError(t, err)
+			statuses <- result.NotificationStatus
 		}()
 	}
 	wg.Wait()
+	close(statuses)
+	for status := range statuses {
+		require.Equal(t, NotificationStatusAlreadyDelivered, status)
+	}
+	require.Equal(t, 0, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
+func TestRejectEmployeePrunedJobDoesNotAllowDuplicateNotification(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "prune-"+uuid.NewString()+"@giki.edu.pk", "03001818181", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+		UPDATE giki_wallet.employee_rejection_notifications
+		SET delivery_status = 'SENT', sent_at = NOW(), active_job_id = NULL
+		WHERE rejected_user_id = $1
+	`, id)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DELETE FROM giki_wallet.jobs WHERE payload->>'rejected_user_id' = $1`, id.String())
+	require.NoError(t, err)
+
+	second, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, NotificationStatusAlreadyDelivered, second.NotificationStatus)
+	require.Equal(t, 0, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
+func TestRejectEmployeeRecoversAfterTerminalDeliveryFailure(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "terminal-fail-"+uuid.NewString()+"@giki.edu.pk", "03001919191", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+	require.NoError(t, err)
+
+	_, err = svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+		UPDATE giki_wallet.employee_rejection_notifications
+		SET delivery_status = 'FAILED', active_job_id = NULL, last_error = 'smtp unavailable'
+		WHERE rejected_user_id = $1
+	`, id)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DELETE FROM giki_wallet.jobs WHERE payload->>'rejected_user_id' = $1`, id.String())
+	require.NoError(t, err)
+
+	retry, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, NotificationStatusEnqueued, retry.NotificationStatus)
 	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
 }
 
@@ -413,7 +515,18 @@ func applyTestMigrations(t *testing.T, databaseURL string) {
 	var version int64
 	err = db.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version`).Scan(&version)
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, version, int64(27), "expected migration 027 to be applied")
+	require.GreaterOrEqual(t, version, int64(28), "expected migration 028 to be applied")
+}
+
+func countRejectionNotifications(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID) int {
+	t.Helper()
+	var count int
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM giki_wallet.employee_rejection_notifications
+		WHERE rejected_user_id = $1
+	`, userID).Scan(&count)
+	require.NoError(t, err)
+	return count
 }
 
 func countRejectionJobsForUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, userID uuid.UUID) int {
@@ -473,6 +586,8 @@ func insertRejectTestEmployee(t *testing.T, ctx context.Context, pool *pgxpool.P
 func cleanupRejectUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) {
 	t.Helper()
 	removeUnexpectedDeleteBlocker(t, ctx, pool)
+	_, _ = pool.Exec(ctx, `DELETE FROM giki_wallet.employee_rejection_notifications WHERE rejected_user_id = $1`, id)
+	_, _ = pool.Exec(ctx, `DELETE FROM giki_wallet.jobs WHERE payload->>'rejected_user_id' = $1`, id.String())
 	_, _ = pool.Exec(ctx, `DELETE FROM giki_wallet.wallets WHERE user_id = $1`, id)
 	authQ := authdb.New(pool)
 	_ = authQ.RevokeAllRefreshTokensForUser(ctx, id)

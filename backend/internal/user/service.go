@@ -494,6 +494,98 @@ func (s *Service) applyPostRejectionDelete(ctx context.Context, userID uuid.UUID
 }
 
 func (s *Service) enqueueRejectionNotification(ctx context.Context, rejectedUserID uuid.UUID, email, name string) string {
+	var plan string
+
+	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		userQ := s.userQ.WithTx(tx)
+
+		_, err := userQ.InsertRejectionNotification(ctx, user_db.InsertRejectionNotificationParams{
+			RejectedUserID: rejectedUserID,
+			Email:          email,
+			Name:           name,
+		})
+		if err == nil {
+			plan = "need_enqueue"
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return translateDBError(err)
+		}
+
+		row, err := userQ.GetRejectionNotificationForUpdate(ctx, rejectedUserID)
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		switch row.DeliveryStatus {
+		case "SENT":
+			plan = "already_delivered"
+		case "PROCESSING":
+			plan = "already_queued"
+		case "PENDING":
+			if row.ActiveJobID.Valid {
+				plan = "already_queued"
+			} else {
+				plan = "need_enqueue"
+			}
+		case "FAILED":
+			_, err = userQ.ResetFailedRejectionNotification(ctx, rejectedUserID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				row, rerr := userQ.GetRejectionNotificationForUpdate(ctx, rejectedUserID)
+				if rerr != nil {
+					return translateDBError(rerr)
+				}
+				plan = notificationPlanFromLedgerRow(row)
+				return nil
+			}
+			if err != nil {
+				return translateDBError(err)
+			}
+			plan = "need_enqueue"
+		default:
+			plan = "already_queued"
+		}
+		return nil
+	})
+	if err != nil {
+		middleware.LogAppError(
+			fmt.Errorf("reject employee: claim rejection notification for user %s: %w", rejectedUserID, err),
+			"reject-employee-enqueue",
+		)
+		return NotificationStatusEnqueueFailed
+	}
+
+	switch plan {
+	case "already_delivered":
+		return NotificationStatusAlreadyDelivered
+	case "already_queued":
+		return NotificationStatusAlreadyQueued
+	case "need_enqueue":
+		return s.createRejectionEmailJob(ctx, rejectedUserID, email, name)
+	default:
+		return NotificationStatusEnqueueFailed
+	}
+}
+
+func notificationPlanFromLedgerRow(row user_db.GikiWalletEmployeeRejectionNotification) string {
+	switch row.DeliveryStatus {
+	case "SENT":
+		return "already_delivered"
+	case "PROCESSING":
+		return "already_queued"
+	case "FAILED":
+		return "delivery_failed"
+	case "PENDING":
+		if row.ActiveJobID.Valid {
+			return "already_queued"
+		}
+		return "need_enqueue"
+	default:
+		return "already_queued"
+	}
+}
+
+func (s *Service) createRejectionEmailJob(ctx context.Context, rejectedUserID uuid.UUID, email, name string) string {
 	payload, err := json.Marshal(worker.EmployeeWaitPayload{
 		Email:          email,
 		Name:           name,
@@ -507,27 +599,32 @@ func (s *Service) enqueueRejectionNotification(ctx context.Context, rejectedUser
 		return NotificationStatusEnqueueFailed
 	}
 
-	var jobID uuid.UUID
-	err = s.dbPool.QueryRow(ctx, `
-		INSERT INTO giki_wallet.jobs (job_type, payload, run_at)
-		VALUES ($1, $2::jsonb, NOW())
-		ON CONFLICT ((payload->>'rejected_user_id'))
-		WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL'
-		DO NOTHING
-		RETURNING id
-	`, "SEND_EMPLOYEE_REJECTED_EMAIL", payload).Scan(&jobID)
-	if err == nil {
-		return NotificationStatusEnqueued
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return NotificationStatusAlreadyQueued
+	jobID, err := s.workerQ.CreateJob(ctx, worker_db.CreateJobParams{
+		JobType: "SEND_EMPLOYEE_REJECTED_EMAIL",
+		Payload: payload,
+		RunAt:   time.Now().UTC(),
+	})
+	if err != nil {
+		middleware.LogAppError(
+			fmt.Errorf("reject employee: enqueue notification job for user %s: %w", rejectedUserID, err),
+			"reject-employee-enqueue",
+		)
+		return NotificationStatusEnqueueFailed
 	}
 
-	middleware.LogAppError(
-		fmt.Errorf("reject employee: enqueue notification for user %s: %w", rejectedUserID, err),
-		"reject-employee-enqueue",
-	)
-	return NotificationStatusEnqueueFailed
+	_, err = s.userQ.SetRejectionNotificationJob(ctx, user_db.SetRejectionNotificationJobParams{
+		RejectedUserID: rejectedUserID,
+		ActiveJobID:    pgtype.UUID{Bytes: jobID, Valid: true},
+	})
+	if err != nil {
+		middleware.LogAppError(
+			fmt.Errorf("reject employee: link notification job for user %s: %w", rejectedUserID, err),
+			"reject-employee-enqueue",
+		)
+		return NotificationStatusEnqueueFailed
+	}
+
+	return NotificationStatusEnqueued
 }
 
 func (s *Service) enqueueAccountCreationJob(ctx context.Context, token string, req RegisterRequest) error {

@@ -233,6 +233,18 @@ type GikiWalletEmployeeProfile struct {
 	RejectedAt  pgtype.Timestamptz `json:"rejected_at"`
 }
 
+type GikiWalletEmployeeRejectionNotification struct {
+	RejectedUserID uuid.UUID          `json:"rejected_user_id"`
+	Email          string             `json:"email"`
+	Name           string             `json:"name"`
+	DeliveryStatus string             `json:"delivery_status"`
+	ActiveJobID    pgtype.UUID        `json:"active_job_id"`
+	LastError      pgtype.Text        `json:"last_error"`
+	SentAt         pgtype.Timestamptz `json:"sent_at"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
+}
+
 type GikiWalletFeedback struct {
 	ID        int32       `json:"id"`
 	UserID    uuid.UUID   `json:"user_id"`

@@ -122,14 +122,20 @@ export const useUserStore = create<UserState>((set, get) => ({
         try {
             const result = await UserService.rejectUser(userId);
             await get().fetchUsers(get().pagination.page);
+
             if (result.notification_status === 'enqueue_failed') {
-                toast.error('Application rejected, but the rejection email could not be queued. Retry to send the notification.');
-            }
-            if (result.already_rejected) {
-                toast.info('This application was already rejected');
-                return;
-            }
-            if (result.account_deletion_failed) {
+                toast.warning(
+                    'Application rejected. The rejection email is not queued yet — use Reject again to retry notification delivery.'
+                );
+            } else if (result.notification_status === 'already_delivered') {
+                toast.info('Application rejected. The rejection email was already delivered previously.');
+            } else if (result.already_rejected) {
+                if (result.notification_status === 'enqueued') {
+                    toast.success('Notification email queued for this rejected application.');
+                } else {
+                    toast.info('This application was already rejected.');
+                }
+            } else if (result.account_deletion_failed) {
                 toast.success(
                     'Application rejected. Account deletion failed unexpectedly; the rejected record was retained and may be retried.'
                 );

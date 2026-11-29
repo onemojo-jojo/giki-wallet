@@ -113,9 +113,11 @@ type AdminUser struct {
 }
 
 const (
-	NotificationStatusEnqueued      = "enqueued"
-	NotificationStatusAlreadyQueued = "already_queued"
-	NotificationStatusEnqueueFailed = "enqueue_failed"
+	NotificationStatusEnqueued         = "enqueued"
+	NotificationStatusAlreadyQueued    = "already_queued"
+	NotificationStatusAlreadyDelivered = "already_delivered"
+	NotificationStatusEnqueueFailed      = "enqueue_failed"
+	NotificationStatusDeliveryFailed     = "delivery_failed"
 )
 
 // RejectEmployeeResult describes the outcome of rejecting an employee application.

@@ -112,3 +112,35 @@ UPDATE giki_wallet.users
 SET password_hash = $2, password_algo = $3, updated_at = NOW()
 WHERE id = $1
 RETURNING id, name, email, phone_number, is_active, is_verified, user_type, created_at, updated_at, gender;
+
+-- name: InsertRejectionNotification :one
+INSERT INTO giki_wallet.employee_rejection_notifications (
+    rejected_user_id, email, name, delivery_status
+) VALUES ($1, $2, $3, 'PENDING')
+ON CONFLICT (rejected_user_id) DO NOTHING
+RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at;
+
+-- name: GetRejectionNotificationForUpdate :one
+SELECT rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
+FROM giki_wallet.employee_rejection_notifications
+WHERE rejected_user_id = $1
+FOR UPDATE;
+
+-- name: ResetFailedRejectionNotification :one
+UPDATE giki_wallet.employee_rejection_notifications
+SET delivery_status = 'PENDING',
+    active_job_id = NULL,
+    last_error = NULL,
+    updated_at = NOW()
+WHERE rejected_user_id = $1
+  AND delivery_status = 'FAILED'
+RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at;
+
+-- name: SetRejectionNotificationJob :one
+UPDATE giki_wallet.employee_rejection_notifications
+SET active_job_id = $2,
+    delivery_status = 'PENDING',
+    updated_at = NOW()
+WHERE rejected_user_id = $1
+  AND delivery_status IN ('PENDING', 'FAILED')
+RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at;

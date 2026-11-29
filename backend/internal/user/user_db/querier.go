@@ -18,13 +18,17 @@ type Querier interface {
 	DeleteAllTokensForUser(ctx context.Context, userID uuid.UUID) error
 	DeleteUser(ctx context.Context, id uuid.UUID) error
 	GetEmployeeProfileByUserID(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
+	GetRejectionNotificationForUpdate(ctx context.Context, rejectedUserID uuid.UUID) (GikiWalletEmployeeRejectionNotification, error)
 	GetUserAuthByEmail(ctx context.Context, email string) (GikiWalletUser, error)
 	GetUserAuthByID(ctx context.Context, id uuid.UUID) (GikiWalletUser, error)
 	GetUserByEmail(ctx context.Context, email string) (GetUserByEmailRow, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (GetUserByIDRow, error)
 	GetUserByRegOrEmail(ctx context.Context, arg GetUserByRegOrEmailParams) (GetUserByRegOrEmailRow, error)
+	InsertRejectionNotification(ctx context.Context, arg InsertRejectionNotificationParams) (GikiWalletEmployeeRejectionNotification, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error)
 	MarkEmployeeRejected(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
+	ResetFailedRejectionNotification(ctx context.Context, rejectedUserID uuid.UUID) (GikiWalletEmployeeRejectionNotification, error)
+	SetRejectionNotificationJob(ctx context.Context, arg SetRejectionNotificationJobParams) (GikiWalletEmployeeRejectionNotification, error)
 	UpdateUserDetails(ctx context.Context, arg UpdateUserDetailsParams) (UpdateUserDetailsRow, error)
 	UpdateUserPasswordWithAlgo(ctx context.Context, arg UpdateUserPasswordWithAlgoParams) (UpdateUserPasswordWithAlgoRow, error)
 	UpdateUserStatus(ctx context.Context, arg UpdateUserStatusParams) (UpdateUserStatusRow, error)

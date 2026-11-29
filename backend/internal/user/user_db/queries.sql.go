@@ -182,6 +182,30 @@ func (q *Queries) GetEmployeeProfileByUserID(ctx context.Context, userID uuid.UU
 	return i, err
 }
 
+const getRejectionNotificationForUpdate = `-- name: GetRejectionNotificationForUpdate :one
+SELECT rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
+FROM giki_wallet.employee_rejection_notifications
+WHERE rejected_user_id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetRejectionNotificationForUpdate(ctx context.Context, rejectedUserID uuid.UUID) (GikiWalletEmployeeRejectionNotification, error) {
+	row := q.db.QueryRow(ctx, getRejectionNotificationForUpdate, rejectedUserID)
+	var i GikiWalletEmployeeRejectionNotification
+	err := row.Scan(
+		&i.RejectedUserID,
+		&i.Email,
+		&i.Name,
+		&i.DeliveryStatus,
+		&i.ActiveJobID,
+		&i.LastError,
+		&i.SentAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getUserAuthByEmail = `-- name: GetUserAuthByEmail :one
 SELECT id, name, email, phone_number, auth_provider, external_id, password_hash, password_algo, is_active, is_verified, user_type, created_at, updated_at, gender
 FROM giki_wallet.users
@@ -367,6 +391,37 @@ func (q *Queries) GetUserByRegOrEmail(ctx context.Context, arg GetUserByRegOrEma
 	return i, err
 }
 
+const insertRejectionNotification = `-- name: InsertRejectionNotification :one
+INSERT INTO giki_wallet.employee_rejection_notifications (
+    rejected_user_id, email, name, delivery_status
+) VALUES ($1, $2, $3, 'PENDING')
+ON CONFLICT (rejected_user_id) DO NOTHING
+RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
+`
+
+type InsertRejectionNotificationParams struct {
+	RejectedUserID uuid.UUID `json:"rejected_user_id"`
+	Email          string    `json:"email"`
+	Name           string    `json:"name"`
+}
+
+func (q *Queries) InsertRejectionNotification(ctx context.Context, arg InsertRejectionNotificationParams) (GikiWalletEmployeeRejectionNotification, error) {
+	row := q.db.QueryRow(ctx, insertRejectionNotification, arg.RejectedUserID, arg.Email, arg.Name)
+	var i GikiWalletEmployeeRejectionNotification
+	err := row.Scan(
+		&i.RejectedUserID,
+		&i.Email,
+		&i.Name,
+		&i.DeliveryStatus,
+		&i.ActiveJobID,
+		&i.LastError,
+		&i.SentAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const listUsers = `-- name: ListUsers :many
 SELECT u.id, u.name, u.email, u.phone_number, u.is_active, u.is_verified, u.user_type, u.created_at, u.updated_at, u.gender,
        ep.rejected_at,
@@ -468,6 +523,66 @@ func (q *Queries) MarkEmployeeRejected(ctx context.Context, userID uuid.UUID) (G
 		&i.Designation,
 		&i.Department,
 		&i.RejectedAt,
+	)
+	return i, err
+}
+
+const resetFailedRejectionNotification = `-- name: ResetFailedRejectionNotification :one
+UPDATE giki_wallet.employee_rejection_notifications
+SET delivery_status = 'PENDING',
+    active_job_id = NULL,
+    last_error = NULL,
+    updated_at = NOW()
+WHERE rejected_user_id = $1
+  AND delivery_status = 'FAILED'
+RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
+`
+
+func (q *Queries) ResetFailedRejectionNotification(ctx context.Context, rejectedUserID uuid.UUID) (GikiWalletEmployeeRejectionNotification, error) {
+	row := q.db.QueryRow(ctx, resetFailedRejectionNotification, rejectedUserID)
+	var i GikiWalletEmployeeRejectionNotification
+	err := row.Scan(
+		&i.RejectedUserID,
+		&i.Email,
+		&i.Name,
+		&i.DeliveryStatus,
+		&i.ActiveJobID,
+		&i.LastError,
+		&i.SentAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const setRejectionNotificationJob = `-- name: SetRejectionNotificationJob :one
+UPDATE giki_wallet.employee_rejection_notifications
+SET active_job_id = $2,
+    delivery_status = 'PENDING',
+    updated_at = NOW()
+WHERE rejected_user_id = $1
+  AND delivery_status IN ('PENDING', 'FAILED')
+RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
+`
+
+type SetRejectionNotificationJobParams struct {
+	RejectedUserID uuid.UUID   `json:"rejected_user_id"`
+	ActiveJobID    pgtype.UUID `json:"active_job_id"`
+}
+
+func (q *Queries) SetRejectionNotificationJob(ctx context.Context, arg SetRejectionNotificationJobParams) (GikiWalletEmployeeRejectionNotification, error) {
+	row := q.db.QueryRow(ctx, setRejectionNotificationJob, arg.RejectedUserID, arg.ActiveJobID)
+	var i GikiWalletEmployeeRejectionNotification
+	err := row.Scan(
+		&i.RejectedUserID,
+		&i.Email,
+		&i.Name,
+		&i.DeliveryStatus,
+		&i.ActiveJobID,
+		&i.LastError,
+		&i.SentAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }

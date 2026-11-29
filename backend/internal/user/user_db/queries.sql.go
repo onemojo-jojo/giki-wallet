@@ -562,6 +562,7 @@ SET active_job_id = $2,
     updated_at = NOW()
 WHERE rejected_user_id = $1
   AND delivery_status IN ('PENDING', 'FAILED')
+  AND active_job_id IS NULL
 RETURNING rejected_user_id, email, name, delivery_status, active_job_id, last_error, sent_at, created_at, updated_at
 `
 

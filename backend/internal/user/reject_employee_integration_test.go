@@ -294,6 +294,66 @@ func TestRejectEmployeeNotificationRecovery(t *testing.T) {
 	require.Equal(t, NotificationStatusAlreadyQueued, status)
 }
 
+func TestConcurrentRejectEmployeeFirstNotificationEnqueue(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "reject-race-"+uuid.NewString()+"@giki.edu.pk", "03002020202", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+	require.NoError(t, err)
+
+	const n = 32
+	var wg sync.WaitGroup
+	type outcome struct {
+		notificationStatus string
+		alreadyRejected    bool
+	}
+	outcomes := make(chan outcome, n)
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := svc.RejectEmployee(ctx, id)
+			require.NoError(t, err)
+			outcomes <- outcome{
+				notificationStatus: result.NotificationStatus,
+				alreadyRejected:    result.AlreadyRejected,
+			}
+		}()
+	}
+	wg.Wait()
+	close(outcomes)
+
+	enqueued := 0
+	alreadyQueued := 0
+	rejections := 0
+	for o := range outcomes {
+		switch o.notificationStatus {
+		case NotificationStatusEnqueued:
+			enqueued++
+		case NotificationStatusAlreadyQueued:
+			alreadyQueued++
+		default:
+			t.Fatalf("unexpected notification status: %s", o.notificationStatus)
+		}
+		if o.alreadyRejected {
+			rejections++
+		}
+	}
+	require.Equal(t, 1, enqueued)
+	require.Equal(t, n-1, alreadyQueued)
+	require.Equal(t, n-1, rejections)
+	require.Equal(t, 1, countRejectionNotifications(t, ctx, pool, id))
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+
+	retry, err := svc.RejectEmployee(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, NotificationStatusAlreadyQueued, retry.NotificationStatus)
+	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
 func TestConcurrentFirstRejectionNotificationEnqueue(t *testing.T) {
 	pool := openRejectTestPool(t)
 	ctx := context.Background()

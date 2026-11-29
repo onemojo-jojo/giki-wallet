@@ -164,7 +164,12 @@ func (w *JobWorker) processNextJob(ctx context.Context) {
 		processErr = w.handleEmployeeApproved(job.Payload)
 	case "SEND_EMPLOYEE_REJECTED_EMAIL":
 		if rejectedUserID, ok := rejectedUserIDFromPayload(job.Payload); ok {
-			_ = w.q.MarkRejectionNotificationProcessing(ctx, rejectedUserID)
+			if err := w.q.MarkRejectionNotificationProcessing(ctx, rejectedUserID); err != nil {
+				middleware.LogAppError(
+					fmt.Errorf("rejection notification: mark processing for user %s: %w", rejectedUserID, err),
+					"rejection-notification-ledger",
+				)
+			}
 		}
 		processErr = w.handleEmployeeRejected(job.Payload)
 	case "SEND_TICKET_CONFIRMATION":
@@ -194,7 +199,12 @@ func (w *JobWorker) processNextJob(ctx context.Context) {
 		w.q.CompleteJob(ctx, job.ID)
 		if job.JobType == "SEND_EMPLOYEE_REJECTED_EMAIL" {
 			if rejectedUserID, ok := rejectedUserIDFromPayload(job.Payload); ok {
-				_ = w.q.MarkRejectionNotificationSent(ctx, rejectedUserID)
+				if err := w.q.MarkRejectionNotificationSent(ctx, rejectedUserID); err != nil {
+					middleware.LogAppError(
+						fmt.Errorf("rejection notification: mark sent for user %s: %w", rejectedUserID, err),
+						"rejection-notification-ledger",
+					)
+				}
 			}
 		}
 	}
@@ -227,10 +237,15 @@ func (w *JobWorker) syncRejectionNotificationAfterFailure(ctx context.Context, j
 	if !ok {
 		return
 	}
-	_ = w.q.MarkRejectionNotificationFailed(ctx, worker.MarkRejectionNotificationFailedParams{
+	if err := w.q.MarkRejectionNotificationFailed(ctx, worker.MarkRejectionNotificationFailedParams{
 		RejectedUserID: rejectedUserID,
 		LastError:      updated.LastError,
-	})
+	}); err != nil {
+		middleware.LogAppError(
+			fmt.Errorf("rejection notification: mark failed for user %s: %w", rejectedUserID, err),
+			"rejection-notification-ledger",
+		)
+	}
 }
 
 func (w *JobWorker) handlePaymentReconciliation(ctx context.Context, payload json.RawMessage) error {

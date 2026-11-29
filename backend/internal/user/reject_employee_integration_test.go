@@ -429,13 +429,17 @@ func TestConcurrentRejectEmployeeFirstNotificationEnqueue(t *testing.T) {
 		notificationStatus string
 		alreadyRejected    bool
 	}
+	errs := make(chan error, n)
 	outcomes := make(chan outcome, n)
 	for range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			result, err := svc.RejectEmployee(ctx, id)
-			require.NoError(t, err)
+			if err != nil {
+				errs <- err
+				return
+			}
 			outcomes <- outcome{
 				notificationStatus: result.NotificationStatus,
 				alreadyRejected:    result.AlreadyRejected,
@@ -444,6 +448,10 @@ func TestConcurrentRejectEmployeeFirstNotificationEnqueue(t *testing.T) {
 	}
 	wg.Wait()
 	close(outcomes)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent RejectEmployee failed: %v", err)
+	}
 
 	enqueued := 0
 	alreadyQueued := 0
@@ -477,6 +485,88 @@ func TestConcurrentRejectEmployeeFirstNotificationEnqueue(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, NotificationStatusAlreadyQueued, retry.NotificationStatus)
 	require.Equal(t, 1, countRejectionJobsForUser(t, ctx, pool, id))
+}
+
+func TestApproveRejectSerializationRejectionWins(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "serial-reject-"+uuid.NewString()+"@giki.edu.pk", "03002525252", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+	_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, id)
+	require.NoError(t, err)
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT user_id FROM giki_wallet.employee_profiles WHERE user_id = $1 FOR UPDATE`, id)
+	require.NoError(t, err)
+
+	rejectDone := make(chan error, 1)
+	go func() {
+		_, err := svc.RejectEmployee(ctx, id)
+		rejectDone <- err
+	}()
+
+	require.NoError(t, tx.Commit(ctx))
+	require.NoError(t, <-rejectDone)
+
+	_, approveErr := svc.ApproveEmployee(ctx, id)
+	require.Error(t, approveErr)
+	require.Equal(t, ErrAlreadyRejected.Error(), approveErr.Error())
+
+	var tokenCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM giki_wallet.access_tokens WHERE user_id = $1`, id).Scan(&tokenCount))
+	require.Equal(t, 0, tokenCount)
+
+	var isActive bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT is_active FROM giki_wallet.users WHERE id = $1`, id).Scan(&isActive))
+	require.False(t, isActive)
+}
+
+func TestApproveRejectSerializationApprovalWins(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	svc := NewService(pool, worker.NewWorker(pool, nil))
+
+	id := insertRejectTestEmployee(t, ctx, pool, "serial-approve-"+uuid.NewString()+"@giki.edu.pk", "03002626262", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `SELECT user_id FROM giki_wallet.employee_profiles WHERE user_id = $1 FOR UPDATE`, id)
+	require.NoError(t, err)
+
+	approveDone := make(chan error, 1)
+	go func() {
+		_, err := svc.ApproveEmployee(ctx, id)
+		approveDone <- err
+	}()
+
+	require.NoError(t, tx.Commit(ctx))
+	require.NoError(t, <-approveDone)
+
+	var tokenCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM giki_wallet.access_tokens WHERE user_id = $1`, id).Scan(&tokenCount))
+	require.GreaterOrEqual(t, tokenCount, 1)
+
+	var isActive bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT is_active FROM giki_wallet.users WHERE id = $1`, id).Scan(&isActive))
+	require.True(t, isActive)
+
+	_, err = pool.Exec(ctx, `UPDATE giki_wallet.users SET is_verified = TRUE WHERE id = $1`, id)
+	require.NoError(t, err)
+
+	_, rejectErr := svc.RejectEmployee(ctx, id)
+	require.Error(t, rejectErr)
+	require.Equal(t, ErrAlreadyVerified.Error(), rejectErr.Error())
+
+	var rejectedAt *time.Time
+	require.NoError(t, pool.QueryRow(ctx, `SELECT rejected_at FROM giki_wallet.employee_profiles WHERE user_id = $1`, id).Scan(&rejectedAt))
+	require.Nil(t, rejectedAt)
+
+	require.NoError(t, pool.QueryRow(ctx, `SELECT is_active FROM giki_wallet.users WHERE id = $1`, id).Scan(&isActive))
+	require.True(t, isActive)
 }
 
 func TestConcurrentFirstRejectionNotificationEnqueue(t *testing.T) {

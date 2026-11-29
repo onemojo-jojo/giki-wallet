@@ -317,11 +317,7 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 			return ErrNotAnEmployee
 		}
 
-		if dbUser.IsVerified {
-			return ErrAlreadyVerified
-		}
-
-		emp, err := userQ.GetEmployeeProfileByUserID(ctx, userID)
+		emp, err := userQ.GetEmployeeProfileByUserIDForUpdate(ctx, userID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotAnEmployee
@@ -330,6 +326,14 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 		}
 		if emp.RejectedAt.Valid {
 			return ErrAlreadyRejected
+		}
+
+		dbUser, err = userQ.GetUserByID(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+		if dbUser.IsVerified {
+			return ErrAlreadyVerified
 		}
 
 		// Generate verification token
@@ -408,16 +412,20 @@ func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectE
 			return ErrNotAnEmployee
 		}
 
-		if dbUser.IsVerified {
-			return ErrAlreadyVerified
-		}
-
 		emp, err := userQ.GetEmployeeProfileByUserIDForUpdate(ctx, userID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotAnEmployee
 			}
 			return translateDBError(err)
+		}
+
+		dbUser, err = userQ.GetUserByID(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+		if dbUser.IsVerified {
+			return ErrAlreadyVerified
 		}
 
 		email = dbUser.Email

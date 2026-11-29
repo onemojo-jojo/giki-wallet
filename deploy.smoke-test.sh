@@ -1,21 +1,50 @@
 #!/bin/bash
 # Smoke tests for deploy.sh (mocked docker). Run from repo root: ./deploy.smoke-test.sh
+# Uses the real docker binary from PATH (detected before mocks are installed). Override with REAL_DOCKER if needed.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+ORIGINAL_PATH="$PATH"
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
+
+resolve_real_docker() {
+  local candidate=""
+
+  if [ -n "${REAL_DOCKER:-}" ]; then
+    candidate="$REAL_DOCKER"
+  else
+    PATH="$ORIGINAL_PATH"
+    if ! candidate="$(command -v docker 2>/dev/null)"; then
+      echo "ERROR: Could not find docker in PATH. Install Docker or set REAL_DOCKER to the real docker executable." >&2
+      exit 1
+    fi
+  fi
+
+  if [ ! -e "$candidate" ]; then
+    echo "ERROR: Docker executable not found: $candidate" >&2
+    exit 1
+  fi
+  if [ ! -x "$candidate" ]; then
+    echo "ERROR: Docker executable is not executable: $candidate" >&2
+    exit 1
+  fi
+
+  REAL_DOCKER="$candidate"
+}
+
+resolve_real_docker
 
 cp "$REPO_ROOT/docker-compose.yml" "$TEST_DIR/"
 
 BIN_DIR="$TEST_DIR/bin"
 mkdir -p "$BIN_DIR" "$TEST_DIR/digests" "$TEST_DIR/state"
-
-REAL_DOCKER="${REAL_DOCKER:-/c/Program Files/Docker/Docker/resources/bin/docker.exe}"
 ACTION_LOG="$TEST_DIR/actions.log"
 COMPOSE_FAIL_FLAG="$TEST_DIR/compose-fail"
 PULL_FAIL_FLAG="$TEST_DIR/pull-fail"
 INSPECT_FAIL_FLAG="$TEST_DIR/inspect-fail-after-pull"
+REAL_DOCKER_PATH="$TEST_DIR/real-docker-bin"
+printf '%s' "$REAL_DOCKER" >"$REAL_DOCKER_PATH"
 declare -A PENDING_DIGEST_UPDATES=()
 
 digest_file() {
@@ -45,7 +74,8 @@ write_mock_docker() {
   cat >"$BIN_DIR/docker" <<'MOCK'
 #!/bin/bash
 TEST_DIR="__TEST_DIR__"
-REAL_DOCKER="__REAL_DOCKER__"
+REAL_DOCKER_PATH="__REAL_DOCKER_PATH__"
+REAL_DOCKER="$(cat "$REAL_DOCKER_PATH")"
 ACTION_LOG="__ACTION_LOG__"
 COMPOSE_FAIL_FLAG="__COMPOSE_FAIL_FLAG__"
 PULL_FAIL_FLAG="__PULL_FAIL_FLAG__"
@@ -117,7 +147,7 @@ fi
 echo "unexpected docker: $*" >&2
 exit 1
 MOCK
-  sed -i "s|__TEST_DIR__|$TEST_DIR|g; s|__REAL_DOCKER__|$REAL_DOCKER|g; s|__ACTION_LOG__|$ACTION_LOG|g; s|__COMPOSE_FAIL_FLAG__|$COMPOSE_FAIL_FLAG|g; s|__PULL_FAIL_FLAG__|$PULL_FAIL_FLAG|g; s|__INSPECT_FAIL_FLAG__|$INSPECT_FAIL_FLAG|g" "$BIN_DIR/docker"
+  sed -i "s|__TEST_DIR__|$TEST_DIR|g; s|__REAL_DOCKER_PATH__|$REAL_DOCKER_PATH|g; s|__ACTION_LOG__|$ACTION_LOG|g; s|__COMPOSE_FAIL_FLAG__|$COMPOSE_FAIL_FLAG|g; s|__PULL_FAIL_FLAG__|$PULL_FAIL_FLAG|g; s|__INSPECT_FAIL_FLAG__|$INSPECT_FAIL_FLAG|g" "$BIN_DIR/docker"
   chmod +x "$BIN_DIR/docker"
 }
 

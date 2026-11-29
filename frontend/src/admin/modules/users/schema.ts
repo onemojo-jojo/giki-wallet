@@ -9,6 +9,7 @@ export const userSchema = z.object({
     phone_number: z.string().optional().nullable(),
     is_active: z.boolean(),
     is_verified: z.boolean(),
+    rejected_at: z.string().nullable().optional(),
     user_type: z.string(),
     created_at: z.string(),
     updated_at: z.string(),
@@ -21,6 +22,13 @@ export const updateUserStatusSchema = z.object({
 export type User = z.infer<typeof userSchema>;
 export type UserRole = z.infer<typeof userRoleSchema>;
 export type UpdateUserStatus = z.infer<typeof updateUserStatusSchema>;
+
+export interface RejectEmployeeResponse {
+    user?: User;
+    account_deleted: boolean;
+    account_retained: boolean;
+    already_rejected: boolean;
+}
 
 export interface UsersPaginationResponse {
     data: User[];

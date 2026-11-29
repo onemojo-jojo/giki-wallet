@@ -25,15 +25,16 @@ func NewService(db *pgxpool.Pool) *Service {
 
 // Security Actions
 const (
-	ActionLoginAttempt    = "LOGIN_ATTEMPT"
-	ActionLoginSuccess    = "LOGIN_SUCCESS"
-	ActionLoginFailure    = "LOGIN_FAILURE"
-	ActionLogout          = "LOGOUT"
-	ActionRegister        = "REGISTER"
-	ActionPasswordChange  = "PASSWORD_CHANGE"
-	ActionAdminCreateUser = "ADMIN_CREATE_USER"
-	ActionAdminDeleteUser = "ADMIN_DELETE_USER"
-	ActionAdminUpdateUser = "ADMIN_UPDATE_USER"
+	ActionLoginAttempt        = "LOGIN_ATTEMPT"
+	ActionLoginSuccess        = "LOGIN_SUCCESS"
+	ActionLoginFailure        = "LOGIN_FAILURE"
+	ActionLogout              = "LOGOUT"
+	ActionRegister            = "REGISTER"
+	ActionPasswordChange      = "PASSWORD_CHANGE"
+	ActionAdminCreateUser     = "ADMIN_CREATE_USER"
+	ActionAdminDeleteUser     = "ADMIN_DELETE_USER"
+	ActionAdminUpdateUser     = "ADMIN_UPDATE_USER"
+	ActionAdminRejectEmployee = "ADMIN_REJECT_EMPLOYEE"
 
 	ActionAdminCreateTrip          = "ADMIN_CREATE_TRIP"
 	ActionAdminUpdateTrip          = "ADMIN_UPDATE_TRIP"

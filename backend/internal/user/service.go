@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/auth"
+	authdb "github.com/hash-walker/giki-wallet/internal/auth/auth_db"
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/user/user_db"
@@ -318,6 +319,17 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 			return ErrAlreadyVerified
 		}
 
+		emp, err := userQ.GetEmployeeProfileByUserID(ctx, userID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotAnEmployee
+			}
+			return translateDBError(err)
+		}
+		if emp.RejectedAt.Valid {
+			return ErrAlreadyRejected
+		}
+
 		// Generate verification token
 		tok, err := generateBase64Token(64)
 
@@ -366,19 +378,101 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 	return adminUser, nil
 }
 
-func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) error {
-	dbUser, err := s.userQ.GetUserByID(ctx, userID)
+func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectEmployeeResult, error) {
+	var result RejectEmployeeResult
+	var adminUser AdminUser
+	var alreadyRejected bool
+	var email, name string
+
+	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		userQ := s.userQ.WithTx(tx)
+		authQ := authdb.New(s.dbPool).WithTx(tx)
+
+		dbUser, err := userQ.GetUserByID(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		userType := strings.ToUpper(dbUser.UserType)
+		if userType != auth.RoleEmployee {
+			return ErrNotAnEmployee
+		}
+
+		if dbUser.IsVerified {
+			return ErrAlreadyVerified
+		}
+
+		emp, err := userQ.GetEmployeeProfileByUserID(ctx, userID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotAnEmployee
+			}
+			return translateDBError(err)
+		}
+
+		email = dbUser.Email
+		name = dbUser.Name
+
+		if emp.RejectedAt.Valid {
+			alreadyRejected = true
+			adminUser = adminUserFromGetUserByID(dbUser, emp.RejectedAt)
+			return nil
+		}
+
+		rejectedProfile, err := userQ.MarkEmployeeRejected(ctx, userID)
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		statusRow, err := userQ.UpdateUserStatus(ctx, user_db.UpdateUserStatusParams{
+			ID:       userID,
+			IsActive: false,
+		})
+		if err != nil {
+			return translateDBError(err)
+		}
+
+		if err := userQ.DeleteAllTokensForUser(ctx, userID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		if err := authQ.RevokeAllRefreshTokensForUser(ctx, userID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		rejectedAt := rejectedProfile.RejectedAt.Time
+		adminUser = mapDBUpdateUserStatusToAdminUserWithRejected(statusRow, rejectedAt)
+		return nil
+	})
+
 	if err != nil {
-		return translateDBError(err)
+		return RejectEmployeeResult{}, err
 	}
 
-	if dbUser.UserType != auth.RoleEmployee {
-		return ErrNotAnEmployee
+	result.Email = email
+	result.Name = name
+	result.AlreadyRejected = alreadyRejected
+
+	if alreadyRejected {
+		result.User = &adminUser
+		result.AccountRetained = true
+		return result, nil
 	}
 
-	_ = s.enqueueAccountRejectionJob(ctx, dbUser.Email, dbUser.Name)
+	if deleteErr := s.userQ.DeleteUser(ctx, userID); deleteErr != nil {
+		if pgErr, ok := deleteErr.(*pgconn.PgError); ok && pgErr.Code == "23503" {
+			result.AccountRetained = true
+			result.User = &adminUser
+		} else {
+			return RejectEmployeeResult{}, translateDBError(deleteErr)
+		}
+	} else {
+		result.AccountDeleted = true
+	}
 
-	return nil
+	_ = s.enqueueAccountRejectionJob(ctx, email, name)
+
+	return result, nil
 }
 
 func (s *Service) enqueueAccountCreationJob(ctx context.Context, token string, req RegisterRequest) error {

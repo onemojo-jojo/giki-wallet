@@ -215,10 +215,11 @@ type GikiWalletAccessToken struct {
 }
 
 type GikiWalletEmployeeProfile struct {
-	UserID      uuid.UUID   `json:"user_id"`
-	EmployeeID  string      `json:"employee_id"`
-	Designation pgtype.Text `json:"designation"`
-	Department  pgtype.Text `json:"department"`
+	UserID      uuid.UUID          `json:"user_id"`
+	EmployeeID  string             `json:"employee_id"`
+	Designation pgtype.Text        `json:"designation"`
+	Department  pgtype.Text        `json:"department"`
+	RejectedAt  pgtype.Timestamptz `json:"rejected_at"`
 }
 
 type GikiWalletFeedback struct {

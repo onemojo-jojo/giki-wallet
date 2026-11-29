@@ -38,7 +38,7 @@ func (q *Queries) CreateAccessToken(ctx context.Context, arg CreateAccessTokenPa
 const createEmployee = `-- name: CreateEmployee :one
 INSERT INTO giki_wallet.employee_profiles(user_id)
 Values ($1)
-RETURNING user_id, employee_id, designation, department
+RETURNING user_id, employee_id, designation, department, rejected_at
 `
 
 func (q *Queries) CreateEmployee(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error) {
@@ -49,6 +49,46 @@ func (q *Queries) CreateEmployee(ctx context.Context, userID uuid.UUID) (GikiWal
 		&i.EmployeeID,
 		&i.Designation,
 		&i.Department,
+		&i.RejectedAt,
+	)
+	return i, err
+}
+
+const getEmployeeProfileByUserID = `-- name: GetEmployeeProfileByUserID :one
+SELECT user_id, employee_id, designation, department, rejected_at
+FROM giki_wallet.employee_profiles
+WHERE user_id = $1
+`
+
+func (q *Queries) GetEmployeeProfileByUserID(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error) {
+	row := q.db.QueryRow(ctx, getEmployeeProfileByUserID, userID)
+	var i GikiWalletEmployeeProfile
+	err := row.Scan(
+		&i.UserID,
+		&i.EmployeeID,
+		&i.Designation,
+		&i.Department,
+		&i.RejectedAt,
+	)
+	return i, err
+}
+
+const markEmployeeRejected = `-- name: MarkEmployeeRejected :one
+UPDATE giki_wallet.employee_profiles
+SET rejected_at = COALESCE(rejected_at, NOW())
+WHERE user_id = $1
+RETURNING user_id, employee_id, designation, department, rejected_at
+`
+
+func (q *Queries) MarkEmployeeRejected(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error) {
+	row := q.db.QueryRow(ctx, markEmployeeRejected, userID)
+	var i GikiWalletEmployeeProfile
+	err := row.Scan(
+		&i.UserID,
+		&i.EmployeeID,
+		&i.Designation,
+		&i.Department,
+		&i.RejectedAt,
 	)
 	return i, err
 }
@@ -348,20 +388,25 @@ func (q *Queries) GetUserByRegOrEmail(ctx context.Context, arg GetUserByRegOrEma
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, name, email, phone_number, is_active, is_verified, user_type, created_at, updated_at, gender, COUNT(*) OVER() as total_count
-FROM giki_wallet.users
+SELECT u.id, u.name, u.email, u.phone_number, u.is_active, u.is_verified, u.user_type, u.created_at, u.updated_at, u.gender,
+       ep.rejected_at,
+       COUNT(*) OVER() as total_count
+FROM giki_wallet.users u
+LEFT JOIN giki_wallet.employee_profiles ep ON ep.user_id = u.id
 WHERE 
-    ($1::text = '' OR 
-     name ILIKE '%' || $1::text || '%' OR 
-     email ILIKE '%' || $1::text || '%' OR 
-     phone_number ILIKE '%' || $1::text || '%')
-    AND ($2::text = '' OR user_type = $2::text)
+    ($1::text = ''
+     OR u.name ILIKE '%' || $1::text || '%'
+     OR u.email ILIKE '%' || $1::text || '%'
+     OR u.phone_number ILIKE '%' || $1::text || '%')
+    AND ($2::text = '' OR u.user_type = $2::text)
     AND (
         $3::text = ''
-        OR ($3::text = 'active' AND is_active = TRUE)
-        OR ($3::text = 'inactive' AND is_active = FALSE)
+        OR ($3::text = 'active' AND u.is_active = TRUE)
+        OR ($3::text = 'inactive' AND u.is_active = FALSE)
+        OR ($3::text = 'rejected' AND ep.rejected_at IS NOT NULL)
+        OR ($3::text = 'pending' AND u.user_type = 'EMPLOYEE' AND u.is_verified = FALSE AND ep.rejected_at IS NULL)
     )
-ORDER BY created_at DESC
+ORDER BY u.created_at DESC
 LIMIT $5 OFFSET $4
 `
 
@@ -374,17 +419,18 @@ type ListUsersParams struct {
 }
 
 type ListUsersRow struct {
-	ID          uuid.UUID   `json:"id"`
-	Name        string      `json:"name"`
-	Email       string      `json:"email"`
-	PhoneNumber string      `json:"phone_number"`
-	IsActive    bool        `json:"is_active"`
-	IsVerified  bool        `json:"is_verified"`
-	UserType    string      `json:"user_type"`
-	CreatedAt   time.Time   `json:"created_at"`
-	UpdatedAt   time.Time   `json:"updated_at"`
-	Gender      pgtype.Text `json:"gender"`
-	TotalCount  int64       `json:"total_count"`
+	ID          uuid.UUID          `json:"id"`
+	Name        string             `json:"name"`
+	Email       string             `json:"email"`
+	PhoneNumber string             `json:"phone_number"`
+	IsActive    bool               `json:"is_active"`
+	IsVerified  bool               `json:"is_verified"`
+	UserType    string             `json:"user_type"`
+	CreatedAt   time.Time          `json:"created_at"`
+	UpdatedAt   time.Time          `json:"updated_at"`
+	Gender      pgtype.Text        `json:"gender"`
+	RejectedAt  pgtype.Timestamptz `json:"rejected_at"`
+	TotalCount  int64              `json:"total_count"`
 }
 
 func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error) {
@@ -413,6 +459,7 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUse
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.Gender,
+			&i.RejectedAt,
 			&i.TotalCount,
 		); err != nil {
 			return nil, err

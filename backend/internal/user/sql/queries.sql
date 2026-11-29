@@ -11,7 +11,18 @@ RETURNING user_id, reg_id, degree_program, batch_year;
 -- name: CreateEmployee :one
 INSERT INTO giki_wallet.employee_profiles(user_id)
 Values ($1)
-RETURNING user_id, employee_id, designation, department;
+RETURNING user_id, employee_id, designation, department, rejected_at;
+
+-- name: GetEmployeeProfileByUserID :one
+SELECT user_id, employee_id, designation, department, rejected_at
+FROM giki_wallet.employee_profiles
+WHERE user_id = $1;
+
+-- name: MarkEmployeeRejected :one
+UPDATE giki_wallet.employee_profiles
+SET rejected_at = COALESCE(rejected_at, NOW())
+WHERE user_id = $1
+RETURNING user_id, employee_id, designation, department, rejected_at;
 
 -- name: GetUserByEmail :one
 SELECT id, name, email, phone_number, auth_provider, external_id, is_active, is_verified, user_type, created_at, updated_at, gender
@@ -54,20 +65,25 @@ INSERT INTO giki_wallet.access_tokens(token_hash, user_id, type, expires_at)
 VALUES ($1, $2, $3, $4);
 
 -- name: ListUsers :many
-SELECT id, name, email, phone_number, is_active, is_verified, user_type, created_at, updated_at, gender, COUNT(*) OVER() as total_count
-FROM giki_wallet.users
-WHERE 
-    (sqlc.arg('search')::text = '' OR 
-     name ILIKE '%' || sqlc.arg('search')::text || '%' OR 
-     email ILIKE '%' || sqlc.arg('search')::text || '%' OR 
-     phone_number ILIKE '%' || sqlc.arg('search')::text || '%')
-    AND (sqlc.arg('user_type')::text = '' OR user_type = sqlc.arg('user_type')::text)
+SELECT u.id, u.name, u.email, u.phone_number, u.is_active, u.is_verified, u.user_type, u.created_at, u.updated_at, u.gender,
+       ep.rejected_at,
+       COUNT(*) OVER() as total_count
+FROM giki_wallet.users u
+LEFT JOIN giki_wallet.employee_profiles ep ON ep.user_id = u.id
+WHERE
+    (sqlc.arg('search')::text = ''
+     OR u.name ILIKE '%' || sqlc.arg('search')::text || '%'
+     OR u.email ILIKE '%' || sqlc.arg('search')::text || '%'
+     OR u.phone_number ILIKE '%' || sqlc.arg('search')::text || '%')
+    AND (sqlc.arg('user_type')::text = '' OR u.user_type = sqlc.arg('user_type')::text)
     AND (
         sqlc.arg('filter_status')::text = ''
-        OR (sqlc.arg('filter_status')::text = 'active' AND is_active = TRUE)
-        OR (sqlc.arg('filter_status')::text = 'inactive' AND is_active = FALSE)
+        OR (sqlc.arg('filter_status')::text = 'active' AND u.is_active = TRUE)
+        OR (sqlc.arg('filter_status')::text = 'inactive' AND u.is_active = FALSE)
+        OR (sqlc.arg('filter_status')::text = 'rejected' AND ep.rejected_at IS NOT NULL)
+        OR (sqlc.arg('filter_status')::text = 'pending' AND u.user_type = 'EMPLOYEE' AND u.is_verified = FALSE AND ep.rejected_at IS NULL)
     )
-ORDER BY created_at DESC
+ORDER BY u.created_at DESC
 LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
 
 -- name: UpdateUserStatus :one

@@ -2,6 +2,11 @@ import { User } from '../schema';
 import { Table, ActionButtons } from '../../../shared';
 import { Button } from '@/shared/components/ui/button';
 import { CheckCircle2, XCircle } from 'lucide-react';
+import {
+    employeeStatusLabel,
+    getEmployeeListStatus,
+    showEmployeeApprovalActions,
+} from '../userStatus';
 
 interface UsersTableProps {
     users: User[];
@@ -63,17 +68,26 @@ export const UsersTable = ({
             <span key="email" className="text-sm text-gray-600">{user.email}</span>,
             <span key="phone" className="text-sm text-gray-600">{user.phone_number || 'N/A'}</span>,
             getRoleBadge(user.user_type),
-            user.is_active ? (
-                <span key="status-active" className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
-                    Active
-                </span>
-            ) : (
-                <span key="status-inactive" className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-600/20">
-                    Inactive
-                </span>
-            ),
+            (() => {
+                const status = getEmployeeListStatus(user);
+                const styles: Record<string, string> = {
+                    active: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
+                    inactive: 'bg-gray-50 text-gray-700 ring-gray-600/20',
+                    rejected: 'bg-rose-50 text-rose-800 ring-rose-600/20',
+                    pending_approval: 'bg-amber-50 text-amber-800 ring-amber-600/20',
+                    awaiting_verification: 'bg-sky-50 text-sky-800 ring-sky-600/20',
+                };
+                return (
+                    <span
+                        key="status"
+                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ring-1 ring-inset ${styles[status]}`}
+                    >
+                        {employeeStatusLabel[status]}
+                    </span>
+                );
+            })(),
             <div key="actions" className="flex items-center justify-end gap-2">
-                {user.user_type === 'EMPLOYEE' && !user.is_verified && (
+                {user.user_type === 'EMPLOYEE' && showEmployeeApprovalActions(user) && (
                     <div className="flex items-center border-r pr-2 mr-1 gap-1">
                         <Button
                             variant="ghost"

@@ -13,6 +13,8 @@ import (
 type Querier interface {
 	CreateAccessToken(ctx context.Context, arg CreateAccessTokenParams) error
 	CreateEmployee(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
+	GetEmployeeProfileByUserID(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
+	MarkEmployeeRejected(ctx context.Context, userID uuid.UUID) (GikiWalletEmployeeProfile, error)
 	CreateStudent(ctx context.Context, arg CreateStudentParams) (GikiWalletStudentProfile, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	DeleteAllTokensForUser(ctx context.Context, userID uuid.UUID) error

@@ -27,6 +27,10 @@ export interface RejectEmployeeResponse {
     user?: User;
     account_deleted: boolean;
     account_retained: boolean;
+    account_deletion_failed?: boolean;
+    deletion_error_code?: string;
+    rejection_committed?: boolean;
+    notification_enqueued?: boolean;
     already_rejected: boolean;
 }
 

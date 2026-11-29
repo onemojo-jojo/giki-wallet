@@ -126,7 +126,11 @@ export const useUserStore = create<UserState>((set, get) => ({
                 toast.info('This application was already rejected');
                 return;
             }
-            if (result.account_deleted) {
+            if (result.account_deletion_failed) {
+                toast.success(
+                    'Application rejected. Account deletion failed unexpectedly; the rejected record was retained and may be retried.'
+                );
+            } else if (result.account_deleted) {
                 toast.success('Application rejected and account removed — the applicant may register again');
             } else if (result.account_retained) {
                 toast.success(

@@ -2,17 +2,25 @@ package user
 
 import (
 	"context"
+	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/hash-walker/giki-wallet/internal/audit"
 	authdb "github.com/hash-walker/giki-wallet/internal/auth/auth_db"
 	"github.com/hash-walker/giki-wallet/internal/user/user_db"
 	"github.com/hash-walker/giki-wallet/internal/worker"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,6 +35,8 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, adminID) })
 		result, err := svc.RejectEmployee(ctx, adminID)
 		require.NoError(t, err)
+		require.True(t, result.RejectionCommitted)
+		require.True(t, result.NotificationEnqueued)
 		require.True(t, result.AccountDeleted || result.AccountRetained)
 		require.False(t, result.AlreadyRejected)
 
@@ -60,15 +70,21 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		require.Equal(t, ErrAlreadyVerified.Error(), err.Error())
 	})
 
-	t.Run("case-insensitive role", func(t *testing.T) {
+	t.Run("case-insensitive role with lowercase employee stored", func(t *testing.T) {
 		lowercaseID := insertRejectTestEmployee(t, ctx, pool, "lower-"+uuid.NewString()+"@giki.edu.pk", "03004444444", "employee", false, false)
 		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, lowercaseID) })
+		var storedType string
+		err := pool.QueryRow(ctx, `SELECT user_type FROM giki_wallet.users WHERE id = $1`, lowercaseID).Scan(&storedType)
+		require.NoError(t, err)
+		require.Equal(t, "employee", storedType)
+
 		result, err := svc.RejectEmployee(ctx, lowercaseID)
 		require.NoError(t, err)
+		require.True(t, result.RejectionCommitted)
 		require.False(t, result.AlreadyRejected)
 	})
 
-	t.Run("idempotent reject no duplicate mutation", func(t *testing.T) {
+	t.Run("idempotent reject no duplicate email job", func(t *testing.T) {
 		pendingID := insertRejectTestEmployee(t, ctx, pool, "idem-"+uuid.NewString()+"@giki.edu.pk", "03005555555", "EMPLOYEE", false, false)
 		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, pendingID) })
 		_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, pendingID)
@@ -76,24 +92,36 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		first, err := svc.RejectEmployee(ctx, pendingID)
 		require.NoError(t, err)
 		require.True(t, first.AccountRetained)
+		require.True(t, first.NotificationEnqueued)
+
+		var email string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT email FROM giki_wallet.users WHERE id = $1`, pendingID).Scan(&email))
+		var jobsAfterFirst int
+		require.NoError(t, pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM giki_wallet.jobs
+			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'email' = $1
+		`, email).Scan(&jobsAfterFirst))
+		require.Equal(t, 1, jobsAfterFirst)
+
 		second, err := svc.RejectEmployee(ctx, pendingID)
 		require.NoError(t, err)
 		require.True(t, second.AlreadyRejected)
+		require.False(t, second.NotificationEnqueued)
+
+		var jobsAfterSecond int
+		require.NoError(t, pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM giki_wallet.jobs
+			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'email' = $1
+		`, email).Scan(&jobsAfterSecond))
+		require.Equal(t, 1, jobsAfterSecond)
 	})
 
 	t.Run("approve rejected employee blocked", func(t *testing.T) {
 		rejectedID := insertRejectTestEmployee(t, ctx, pool, "approve-block-"+uuid.NewString()+"@giki.edu.pk", "03006666666", "EMPLOYEE", false, false)
 		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, rejectedID) })
-		_, err := svc.RejectEmployee(ctx, rejectedID)
+		_, err := pool.Exec(ctx, `INSERT INTO giki_wallet.wallets (user_id, name, status) VALUES ($1, 'Retain', 'ACTIVE')`, rejectedID)
 		require.NoError(t, err)
-		userQ := user_db.New(pool)
-		_, err = userQ.GetUserByID(ctx, rejectedID)
-		if err == pgx.ErrNoRows {
-			t.Skip("account deleted; recreate retained rejected user for approve test")
-		}
-		_, err = pool.Exec(ctx, `UPDATE giki_wallet.users SET is_active = FALSE, is_verified = FALSE WHERE id = $1`, rejectedID)
-		require.NoError(t, err)
-		_, err = pool.Exec(ctx, `UPDATE giki_wallet.employee_profiles SET rejected_at = NOW() WHERE user_id = $1`, rejectedID)
+		_, err = svc.RejectEmployee(ctx, rejectedID)
 		require.NoError(t, err)
 		_, err = svc.ApproveEmployee(ctx, rejectedID)
 		require.Error(t, err)
@@ -116,15 +144,7 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		var tokenCount int
 		err = pool.QueryRow(ctx, `SELECT COUNT(*) FROM giki_wallet.access_tokens WHERE user_id = $1`, approvedPendingID).Scan(&tokenCount)
 		require.NoError(t, err)
-		if result.AccountDeleted {
-			require.Equal(t, 0, tokenCount)
-		} else {
-			require.Equal(t, 0, tokenCount)
-			var isActive bool
-			err = pool.QueryRow(ctx, `SELECT is_active FROM giki_wallet.users WHERE id = $1`, approvedPendingID).Scan(&isActive)
-			require.NoError(t, err)
-			require.False(t, isActive)
-		}
+		require.Equal(t, 0, tokenCount)
 	})
 
 	t.Run("delete blocked when wallet exists", func(t *testing.T) {
@@ -136,23 +156,112 @@ func TestRejectEmployeeIntegration(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, result.AccountRetained)
 		require.False(t, result.AccountDeleted)
+		require.False(t, result.AccountDeletionFailed)
 		require.NotNil(t, result.User)
 		require.NotNil(t, result.User.RejectedAt)
 	})
 
-	t.Run("re-register after delete", func(t *testing.T) {
+	t.Run("unexpected delete failure retains rejection", func(t *testing.T) {
+		installUnexpectedDeleteBlocker(t, ctx, pool)
+		id := insertRejectTestEmployee(t, ctx, pool, "delete-fail-"+uuid.NewString()+"@giki.edu.pk", "03009999999", "EMPLOYEE", false, false)
+		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+
+		result, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.True(t, result.RejectionCommitted)
+		require.True(t, result.AccountDeletionFailed)
+		require.True(t, result.AccountRetained)
+		require.False(t, result.AccountDeleted)
+		require.True(t, result.NotificationEnqueued)
+
+		var rejectedAt *time.Time
+		require.NoError(t, pool.QueryRow(ctx, `SELECT rejected_at FROM giki_wallet.employee_profiles WHERE user_id = $1`, id).Scan(&rejectedAt))
+		require.NotNil(t, rejectedAt)
+	})
+
+	t.Run("retry after delete failure recovers without duplicate email", func(t *testing.T) {
+		installUnexpectedDeleteBlocker(t, ctx, pool)
+		id := insertRejectTestEmployee(t, ctx, pool, "retry-"+uuid.NewString()+"@giki.edu.pk", "03001010101", "EMPLOYEE", false, false)
+		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+
+		var email string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT email FROM giki_wallet.users WHERE id = $1`, id).Scan(&email))
+
+		first, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.True(t, first.AccountDeletionFailed)
+		require.True(t, first.NotificationEnqueued)
+
+		second, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.True(t, second.AlreadyRejected)
+		require.True(t, second.AccountDeletionFailed)
+		require.False(t, second.NotificationEnqueued)
+
+		removeUnexpectedDeleteBlocker(t, ctx, pool)
+
+		third, err := svc.RejectEmployee(ctx, id)
+		require.NoError(t, err)
+		require.True(t, third.AlreadyRejected)
+		require.True(t, third.AccountDeleted)
+
+		var jobCount int
+		require.NoError(t, pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM giki_wallet.jobs
+			WHERE job_type = 'SEND_EMPLOYEE_REJECTED_EMAIL' AND payload->>'email' = $1
+		`, email).Scan(&jobCount))
+		require.Equal(t, 1, jobCount)
+	})
+
+	t.Run("re-register email and phone after delete", func(t *testing.T) {
 		email := "reregister-" + uuid.NewString() + "@giki.edu.pk"
 		phone := "03009" + strings.ReplaceAll(uuid.NewString(), "-", "")[:5]
 		userID := insertRejectTestEmployee(t, ctx, pool, email, phone, "EMPLOYEE", false, false)
 		result, err := svc.RejectEmployee(ctx, userID)
 		require.NoError(t, err)
-		if !result.AccountDeleted {
-			t.Skip("account retained in this environment; re-register covered when delete succeeds")
-		}
-		newID := insertRejectTestEmployee(t, ctx, pool, email, phone+"1", "EMPLOYEE", false, false)
+		require.True(t, result.AccountDeleted, "expected delete to release unique constraints")
+
+		var emailCount, phoneCount int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM giki_wallet.users WHERE email = $1`, email).Scan(&emailCount))
+		require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM giki_wallet.users WHERE phone_number = $1`, phone).Scan(&phoneCount))
+		require.Equal(t, 0, emailCount)
+		require.Equal(t, 0, phoneCount)
+
+		newID := insertRejectTestEmployee(t, ctx, pool, email, phone, "EMPLOYEE", false, false)
 		t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, newID) })
 		require.NotEqual(t, userID, newID)
 	})
+}
+
+func TestHandlerRejectEmployeeAuditOnDeleteFailure(t *testing.T) {
+	pool := openRejectTestPool(t)
+	ctx := context.Background()
+	installUnexpectedDeleteBlocker(t, ctx, pool)
+	t.Cleanup(func() { removeUnexpectedDeleteBlocker(t, ctx, pool) })
+
+	jobs := worker.NewWorker(pool, nil)
+	svc := NewService(pool, jobs)
+	auditSvc := audit.NewService(pool)
+	handler := NewHandler(svc, auditSvc)
+
+	id := insertRejectTestEmployee(t, ctx, pool, "audit-"+uuid.NewString()+"@giki.edu.pk", "03001212121", "EMPLOYEE", false, false)
+	t.Cleanup(func() { cleanupRejectUser(t, ctx, pool, id) })
+
+	r := chi.NewRouter()
+	r.Post("/admin/users/{user_id}/reject", handler.HandlerRejectEmployee)
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/users/"+id.String()+"/reject", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var count int
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM giki_wallet.system_audit_logs
+		WHERE action = $1 AND target_id = $2
+	`, audit.ActionAdminRejectEmployee, id).Scan(&count)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, count, 1)
 }
 
 func openRejectTestPool(t *testing.T) *pgxpool.Pool {
@@ -161,6 +270,9 @@ func openRejectTestPool(t *testing.T) *pgxpool.Pool {
 	if databaseURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
+	assertTestDatabaseURL(t, databaseURL)
+	applyTestMigrations(t, databaseURL)
+
 	pool, err := pgxpool.New(context.Background(), databaseURL)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -168,10 +280,79 @@ func openRejectTestPool(t *testing.T) *pgxpool.Pool {
 	defer cancel()
 	require.NoError(t, pool.Ping(ctx))
 
-	// Ensure migration column exists for integration tests.
-	_, err = pool.Exec(ctx, `ALTER TABLE giki_wallet.employee_profiles ADD COLUMN IF NOT EXISTS rejected_at TIMESTAMPTZ`)
+	var rejectedAtColumn bool
+	err = pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.columns
+			WHERE table_schema = 'giki_wallet'
+			  AND table_name = 'employee_profiles'
+			  AND column_name = 'rejected_at'
+		)`).Scan(&rejectedAtColumn)
 	require.NoError(t, err)
+	require.True(t, rejectedAtColumn, "migration 026 must provide employee_profiles.rejected_at")
+
 	return pool
+}
+
+func assertTestDatabaseURL(t *testing.T, databaseURL string) {
+	t.Helper()
+	lower := strings.ToLower(databaseURL)
+	if !strings.Contains(lower, "localhost") &&
+		!strings.Contains(lower, "127.0.0.1") &&
+		!strings.Contains(lower, "test") {
+		t.Fatalf("TEST_DATABASE_URL must target a local or test database")
+	}
+}
+
+func applyTestMigrations(t *testing.T, databaseURL string) {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	backendDir := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+	schemaDir := filepath.Join(backendDir, "sql", "schema")
+
+	cmd := exec.Command(
+		"go", "run", "github.com/pressly/goose/v3/cmd/goose@v3.24.1",
+		"-dir", schemaDir, "postgres", databaseURL, "up",
+	)
+	cmd.Dir = backendDir
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "goose up failed: %s", string(out))
+
+	db, err := sql.Open("pgx", databaseURL)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	var version int64
+	err = db.QueryRow(`SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version`).Scan(&version)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, version, int64(26), "expected migration 026 to be applied")
+}
+
+func installUnexpectedDeleteBlocker(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	_, err := pool.Exec(ctx, `
+		CREATE OR REPLACE FUNCTION giki_wallet.test_block_user_delete()
+		RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'simulated unexpected user delete failure';
+		END;
+		$$ LANGUAGE plpgsql`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_block_user_delete ON giki_wallet.users`)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `
+		CREATE TRIGGER test_block_user_delete
+		BEFORE DELETE ON giki_wallet.users
+		FOR EACH ROW EXECUTE FUNCTION giki_wallet.test_block_user_delete()`)
+	require.NoError(t, err)
+	t.Cleanup(func() { removeUnexpectedDeleteBlocker(t, ctx, pool) })
+}
+
+func removeUnexpectedDeleteBlocker(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_block_user_delete ON giki_wallet.users`)
+	_, _ = pool.Exec(ctx, `DROP FUNCTION IF EXISTS giki_wallet.test_block_user_delete()`)
 }
 
 func insertRejectTestEmployee(t *testing.T, ctx context.Context, pool *pgxpool.Pool, email, phone, userType string, isActive, isVerified bool) uuid.UUID {
@@ -181,7 +362,7 @@ func insertRejectTestEmployee(t *testing.T, ctx context.Context, pool *pgxpool.P
 		INSERT INTO giki_wallet.users (name, email, phone_number, password_hash, password_algo, user_type, is_active, is_verified)
 		VALUES ($1, $2, $3, 'test-hash', 'BCRYPT', $4, $5, $6)
 		RETURNING id
-	`, "Reject Test", email, phone, strings.ToUpper(userType), isActive, isVerified).Scan(&id)
+	`, "Reject Test", email, phone, userType, isActive, isVerified).Scan(&id)
 	require.NoError(t, err)
 	if strings.EqualFold(userType, "EMPLOYEE") {
 		_, err = pool.Exec(ctx, `INSERT INTO giki_wallet.employee_profiles (user_id) VALUES ($1)`, id)
@@ -192,6 +373,7 @@ func insertRejectTestEmployee(t *testing.T, ctx context.Context, pool *pgxpool.P
 
 func cleanupRejectUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) {
 	t.Helper()
+	removeUnexpectedDeleteBlocker(t, ctx, pool)
 	_, _ = pool.Exec(ctx, `DELETE FROM giki_wallet.wallets WHERE user_id = $1`, id)
 	authQ := authdb.New(pool)
 	_ = authQ.RevokeAllRefreshTokensForUser(ctx, id)

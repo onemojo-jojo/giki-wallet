@@ -153,12 +153,16 @@ func (h *Handler) HandlerRejectEmployee(w http.ResponseWriter, r *http.Request) 
 	}
 
 	details := map[string]any{
-		"target_user_id":   userID.String(),
-		"email":            result.Email,
-		"name":             result.Name,
-		"account_deleted":  result.AccountDeleted,
-		"account_retained": result.AccountRetained,
-		"already_rejected": result.AlreadyRejected,
+		"target_user_id":          userID.String(),
+		"email":                   result.Email,
+		"name":                    result.Name,
+		"account_deleted":         result.AccountDeleted,
+		"account_retained":        result.AccountRetained,
+		"account_deletion_failed": result.AccountDeletionFailed,
+		"deletion_error_code":     result.DeletionErrorCode,
+		"rejection_committed":     result.RejectionCommitted,
+		"notification_enqueued":   result.NotificationEnqueued,
+		"already_rejected":        result.AlreadyRejected,
 	}
 	h.logAdminAction(r.Context(), r, audit.ActionAdminRejectEmployee, &userID, details)
 

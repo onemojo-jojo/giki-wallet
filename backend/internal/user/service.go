@@ -21,6 +21,7 @@ import (
 	authdb "github.com/hash-walker/giki-wallet/internal/auth/auth_db"
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
+	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/user/user_db"
 	"github.com/hash-walker/giki-wallet/internal/worker"
 	"github.com/hash-walker/giki-wallet/internal/worker/worker_db"
@@ -452,27 +453,62 @@ func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) (RejectE
 	result.Email = email
 	result.Name = name
 	result.AlreadyRejected = alreadyRejected
+	result.RejectionCommitted = true
+	result.User = &adminUser
 
-	if alreadyRejected {
-		result.User = &adminUser
-		result.AccountRetained = true
-		return result, nil
+	s.applyPostRejectionDelete(ctx, userID, &result)
+
+	if s.shouldEnqueueRejectionEmail(ctx, email, alreadyRejected) {
+		_ = s.enqueueAccountRejectionJob(ctx, email, name)
+		result.NotificationEnqueued = true
 	}
-
-	if deleteErr := s.userQ.DeleteUser(ctx, userID); deleteErr != nil {
-		if pgErr, ok := deleteErr.(*pgconn.PgError); ok && pgErr.Code == "23503" {
-			result.AccountRetained = true
-			result.User = &adminUser
-		} else {
-			return RejectEmployeeResult{}, translateDBError(deleteErr)
-		}
-	} else {
-		result.AccountDeleted = true
-	}
-
-	_ = s.enqueueAccountRejectionJob(ctx, email, name)
 
 	return result, nil
+}
+
+func (s *Service) applyPostRejectionDelete(ctx context.Context, userID uuid.UUID, result *RejectEmployeeResult) {
+	deleteErr := s.userQ.DeleteUser(ctx, userID)
+	if deleteErr == nil {
+		result.AccountDeleted = true
+		result.AccountRetained = false
+		result.AccountDeletionFailed = false
+		result.User = nil
+		return
+	}
+
+	if pgErr, ok := deleteErr.(*pgconn.PgError); ok && pgErr.Code == "23503" {
+		result.AccountRetained = true
+		result.AccountDeleted = false
+		result.AccountDeletionFailed = false
+		return
+	}
+
+	result.AccountRetained = true
+	result.AccountDeleted = false
+	result.AccountDeletionFailed = true
+	if pgErr, ok := deleteErr.(*pgconn.PgError); ok {
+		result.DeletionErrorCode = pgErr.Code
+	}
+	middleware.LogAppError(
+		fmt.Errorf("reject employee: delete user %s after committed rejection: %w", userID, deleteErr),
+		"reject-employee-delete",
+	)
+}
+
+func (s *Service) shouldEnqueueRejectionEmail(ctx context.Context, email string, alreadyRejected bool) bool {
+	if !alreadyRejected {
+		return true
+	}
+	return !s.hasRejectionEmailJob(ctx, email)
+}
+
+func (s *Service) hasRejectionEmailJob(ctx context.Context, email string) bool {
+	var count int64
+	err := s.dbPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM giki_wallet.jobs
+		WHERE job_type = $1 AND payload->>'email' = $2
+	`, "SEND_EMPLOYEE_REJECTED_EMAIL", email).Scan(&count)
+	return err == nil && count > 0
 }
 
 func (s *Service) enqueueAccountCreationJob(ctx context.Context, token string, req RegisterRequest) error {

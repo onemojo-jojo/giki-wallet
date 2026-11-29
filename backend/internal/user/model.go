@@ -114,12 +114,16 @@ type AdminUser struct {
 
 // RejectEmployeeResult describes the outcome of rejecting an employee application.
 type RejectEmployeeResult struct {
-	User            *AdminUser `json:"user,omitempty"`
-	AccountDeleted  bool       `json:"account_deleted"`
-	AccountRetained bool       `json:"account_retained"`
-	AlreadyRejected bool       `json:"already_rejected"`
-	Email           string     `json:"-"`
-	Name            string     `json:"-"`
+	User                  *AdminUser `json:"user,omitempty"`
+	AccountDeleted        bool       `json:"account_deleted"`
+	AccountRetained       bool       `json:"account_retained"`
+	AccountDeletionFailed bool       `json:"account_deletion_failed"`
+	DeletionErrorCode     string     `json:"deletion_error_code,omitempty"`
+	RejectionCommitted    bool       `json:"rejection_committed"`
+	NotificationEnqueued  bool       `json:"notification_enqueued"`
+	AlreadyRejected       bool       `json:"already_rejected"`
+	Email                 string     `json:"-"`
+	Name                  string     `json:"-"`
 }
 
 func mapDBAdminUserToAdminUser(u userdb.ListUsersRow) AdminUser {

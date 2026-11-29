@@ -1,4 +1,5 @@
 import { apiClient } from '@/lib/axios';
+import { hasAuthUserIdentity } from '@/shared/modules/auth/authUserIdentity';
 
 export type SignUpPayload = {
     name: string;
@@ -28,10 +29,32 @@ export type AuthResponse = {
     auth?: AuthTokensPayload;
 };
 
-/** Tokens-only payload from `/auth/refresh` (may include legacy identity fields). */
-export type RefreshTokenResponse = {
+/** Raw `/auth/refresh` payload before client-side identity sanitization. */
+export type RefreshTokenWireResponse = {
     auth: AuthTokensPayload;
 } & Partial<AuthResponse>;
+
+/** Sanitized `/auth/refresh` result: always includes tokens; identity only when valid. */
+export type SanitizedRefreshTokenResponse = {
+    auth: AuthTokensPayload;
+} & Partial<Pick<AuthResponse, 'id' | 'name' | 'email' | 'phone_number' | 'user_type'>>;
+
+export function sanitizeRefreshTokenResponse(
+    raw: RefreshTokenWireResponse,
+): SanitizedRefreshTokenResponse {
+    const auth = raw.auth;
+    if (!hasAuthUserIdentity(raw)) {
+        return { auth };
+    }
+    return {
+        auth,
+        id: raw.id,
+        name: raw.name,
+        email: raw.email,
+        phone_number: raw.phone_number,
+        user_type: raw.user_type,
+    };
+}
 
 export async function signUp(payload: SignUpPayload) {
     const res = await apiClient.post<AuthResponse>('/auth/register', payload);
@@ -61,9 +84,9 @@ export async function signOut() {
     await apiClient.post('/auth/signout');
 }
 
-export async function refreshToken() {
-    const res = await apiClient.post<RefreshTokenResponse>('/auth/refresh');
-    return res.data;
+export async function refreshToken(): Promise<SanitizedRefreshTokenResponse> {
+    const res = await apiClient.post<RefreshTokenWireResponse>('/auth/refresh');
+    return sanitizeRefreshTokenResponse(res.data);
 }
 
 export async function requestPasswordReset(email: string) {

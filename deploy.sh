@@ -5,14 +5,23 @@
 set -euo pipefail
 
 PROJECT_DIR="/opt_2/giki-wallet"
-IMAGES=(
-  "ghcr.io/hash-walker/giki-wallet-backend:latest"
-  "ghcr.io/hash-walker/giki-wallet-frontend:latest"
-  "ghcr.io/hash-walker/giki-wallet-nginx:latest"
-  "ghcr.io/hash-walker/giki-wallet-migrations:latest"
-)
+COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
+# Application images whose digest changes should trigger a deploy (derived from compose).
+APP_IMAGE_PATTERN='giki-wallet-(backend|frontend|nginx|migrations)'
 
 cd "$PROJECT_DIR"
+
+compose_images() {
+  docker compose -f "$COMPOSE_FILE" config --images
+}
+
+mapfile -t IMAGES < <(compose_images | grep -E "$APP_IMAGE_PATTERN" | sort -u)
+if [ "${#IMAGES[@]}" -eq 0 ]; then
+  echo "[$(date)] ERROR: no application images matched in $COMPOSE_FILE (pattern: $APP_IMAGE_PATTERN)" >&2
+  exit 1
+fi
+
+echo "[$(date)] Monitoring ${#IMAGES[@]} image(s): ${IMAGES[*]}"
 
 # Capture current digests
 declare -A OLD_DIGESTS
@@ -21,22 +30,25 @@ for img in "${IMAGES[@]}"; do
 done
 
 # Pull all images
-docker compose pull --quiet
+if ! docker compose -f "$COMPOSE_FILE" pull --quiet; then
+  echo "[$(date)] ERROR: docker compose pull failed; skipping deploy" >&2
+  exit 1
+fi
 
 # Check if anything changed
 CHANGED=false
 for img in "${IMAGES[@]}"; do
   NEW=$(docker inspect --format='{{index .RepoDigests 0}}' "$img" 2>/dev/null || echo "none")
   if [ "${OLD_DIGESTS[$img]}" != "$NEW" ]; then
+    echo "[$(date)] Image changed: $img (${OLD_DIGESTS[$img]} -> $NEW)"
     CHANGED=true
-    break
   fi
 done
 
 if [ "$CHANGED" = true ]; then
     echo "[$(date)] New images detected, deploying..."
-    docker compose up -d --no-deps backend frontend migrations
-    docker compose restart nginx
+    docker compose -f "$COMPOSE_FILE" up -d --no-deps backend frontend migrations
+    docker compose -f "$COMPOSE_FILE" restart nginx
     docker image prune -f
     echo "[$(date)] Deploy complete."
 else

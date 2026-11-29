@@ -15,7 +15,14 @@ compose_images() {
   docker compose -f "$COMPOSE_FILE" config --images
 }
 
-mapfile -t IMAGES < <(compose_images | grep -E "$APP_IMAGE_PATTERN" | sort -u)
+compose_output=""
+if ! compose_output="$(compose_images 2>&1)"; then
+  echo "[$(date)] ERROR: docker compose config --images failed; skipping deploy" >&2
+  printf '%s\n' "$compose_output" >&2
+  exit 1
+fi
+
+mapfile -t IMAGES < <(printf '%s\n' "$compose_output" | grep -E "$APP_IMAGE_PATTERN" | sort -u)
 if [ "${#IMAGES[@]}" -eq 0 ]; then
   echo "[$(date)] ERROR: no application images matched in $COMPOSE_FILE (pattern: $APP_IMAGE_PATTERN)" >&2
   exit 1
@@ -23,10 +30,31 @@ fi
 
 echo "[$(date)] Monitoring ${#IMAGES[@]} image(s): ${IMAGES[*]}"
 
+image_digest() {
+  local img=$1
+  local allow_missing=${2:-0}
+  local digest=""
+
+  if ! digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$img" 2>/dev/null); then
+    if [ "$allow_missing" = 1 ]; then
+      echo "none"
+      return 0
+    fi
+    echo "[$(date)] ERROR: failed to inspect image $img" >&2
+    return 1
+  fi
+
+  if [ -z "$digest" ]; then
+    echo "none"
+  else
+    echo "$digest"
+  fi
+}
+
 # Capture current digests
 declare -A OLD_DIGESTS
 for img in "${IMAGES[@]}"; do
-  OLD_DIGESTS["$img"]=$(docker inspect --format='{{index .RepoDigests 0}}' "$img" 2>/dev/null || echo "none")
+  OLD_DIGESTS["$img"]=$(image_digest "$img" 1)
 done
 
 # Pull all images
@@ -36,21 +64,46 @@ if ! docker compose -f "$COMPOSE_FILE" pull --quiet; then
 fi
 
 # Check if anything changed
-CHANGED=false
+declare -A CHANGED_IMAGES=()
+ANY_CHANGED=false
 for img in "${IMAGES[@]}"; do
-  NEW=$(docker inspect --format='{{index .RepoDigests 0}}' "$img" 2>/dev/null || echo "none")
+  if ! NEW=$(image_digest "$img"); then
+    echo "[$(date)] ERROR: image inspection failed after pull; skipping deploy" >&2
+    exit 1
+  fi
   if [ "${OLD_DIGESTS[$img]}" != "$NEW" ]; then
     echo "[$(date)] Image changed: $img (${OLD_DIGESTS[$img]} -> $NEW)"
-    CHANGED=true
+    CHANGED_IMAGES["$img"]=1
+    ANY_CHANGED=true
   fi
 done
 
-if [ "$CHANGED" = true ]; then
-    echo "[$(date)] New images detected, deploying..."
-    docker compose -f "$COMPOSE_FILE" up -d --no-deps backend frontend migrations
-    docker compose -f "$COMPOSE_FILE" restart nginx
-    docker image prune -f
-    echo "[$(date)] Deploy complete."
-else
-    echo "[$(date)] No changes."
+if [ "$ANY_CHANGED" = false ]; then
+  echo "[$(date)] No changes."
+  exit 0
 fi
+
+echo "[$(date)] New images detected, deploying..."
+
+APP_ROLLOUT=false
+NGINX_IMAGE_CHANGED=false
+for img in "${!CHANGED_IMAGES[@]}"; do
+  if [[ "$img" == *giki-wallet-nginx* ]]; then
+    NGINX_IMAGE_CHANGED=true
+  else
+    APP_ROLLOUT=true
+  fi
+done
+
+if [ "$APP_ROLLOUT" = true ]; then
+  docker compose -f "$COMPOSE_FILE" up -d --no-deps backend frontend migrations
+fi
+
+if [ "$NGINX_IMAGE_CHANGED" = true ]; then
+  docker compose -f "$COMPOSE_FILE" up -d --no-deps nginx
+elif [ "$APP_ROLLOUT" = true ]; then
+  docker compose -f "$COMPOSE_FILE" restart nginx
+fi
+
+docker image prune -f
+echo "[$(date)] Deploy complete."

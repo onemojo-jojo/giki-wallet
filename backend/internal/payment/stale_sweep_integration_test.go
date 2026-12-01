@@ -219,6 +219,69 @@ func TestStaleSweep_OldPendingNeverAutoFailed(t *testing.T) {
 	require.Equal(t, "PENDING", gatewayTxnStatus(t, ctx, pool, txnRefNo))
 }
 
+func TestStaleReview_PreservedOnPendingGatewayResponse(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	ctx := context.Background()
+	q := paymentdb.New(pool)
+	token := strings.ReplaceAll(uuid.New().String(), "-", "")[:24]
+	txnRefNo := "TXN-STALE-KEEP-" + token
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	userID := insertPaymentTestUser(t, ctx, tx, token)
+	insertGatewayTxn(t, ctx, tx, userID, txnRefNo, "PENDING", 14000)
+	require.NoError(t, tx.Commit(ctx))
+	backdateGatewayTxnCreatedAt(t, ctx, pool, txnRefNo, 38*time.Hour)
+	require.NoError(t, q.MarkStalePendingGatewayReview(ctx))
+
+	svc := newPaymentTestService(t, pool)
+	svc.gatewayClient = stubGatewayAt{status: gateway.StatusPending, code: "157"}
+	_, err = svc.finalizeGatewayStatus(ctx, txnRefNo, gateway.StatusPending, "still pending", "157", "", nil)
+	require.NoError(t, err)
+
+	var status, code string
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT status::text, COALESCE(gateway_status_code, '')
+		FROM giki_wallet.gateway_transactions WHERE txn_ref_no = $1
+	`, txnRefNo).Scan(&status, &code))
+	require.Equal(t, "PENDING", status)
+	require.Equal(t, "STALE_REVIEW", code)
+}
+
+func TestStaleReview_ReplacedOnTerminalSuccess(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	ctx := context.Background()
+	q := paymentdb.New(pool)
+	token := strings.ReplaceAll(uuid.New().String(), "-", "")[:24]
+	txnRefNo := "TXN-STALE-TERM-" + token
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	userID := insertPaymentTestUser(t, ctx, tx, token)
+	insertGatewayTxn(t, ctx, tx, userID, txnRefNo, "PENDING", 16000)
+	require.NoError(t, tx.Commit(ctx))
+	backdateGatewayTxnCreatedAt(t, ctx, pool, txnRefNo, 42*time.Hour)
+	require.NoError(t, q.MarkStalePendingGatewayReview(ctx))
+
+	svc := newPaymentTestService(t, pool)
+	_, err = svc.finalizeGatewayStatus(ctx, txnRefNo, gateway.StatusSuccess, "paid", "000", "rrn", nil)
+	require.NoError(t, err)
+
+	var status, code string
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT status::text, COALESCE(gateway_status_code, '')
+		FROM giki_wallet.gateway_transactions WHERE txn_ref_no = $1
+	`, txnRefNo).Scan(&status, &code))
+	require.Equal(t, "SUCCESS", status)
+	require.Equal(t, "000", code)
+
+	credited, err := svc.walletS.HasJazzCashDeposit(ctx, txnRefNo)
+	require.NoError(t, err)
+	require.True(t, credited)
+}
+
 func TestStaleSweep_OldPendingCanFinalizeSuccessOnce(t *testing.T) {
 	pool := openPaymentTestPool(t)
 	ctx := context.Background()

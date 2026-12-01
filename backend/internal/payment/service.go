@@ -757,19 +757,11 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 			return errTerminalStatusProtected
 		}
 
-		if status == PaymentStatusUnknown {
-			middleware.LogAppError(fmt.Errorf(
-				"ignoring non-authoritative UNKNOWN gateway mapping for %s (db=%s code=%s)",
-				txRefNo, existing.Status, statusCode,
-			), "payment-reconciliation")
-			return errTerminalStatusProtected
-		}
-
 		updateParams := payment.UpdateGatewayTransactionStatusParams{
 			Status:            payment.CurrentStatus(status),
 			TxnRefNo:          txRefNo,
 			GatewayMessage:    pgtype.Text{String: message, Valid: message != ""},
-			GatewayStatusCode: pgtype.Text{String: statusCode, Valid: statusCode != ""},
+			GatewayStatusCode: gatewayStatusCodeForUpdate(existing, status, statusCode),
 			GatewayRrn:        pgtype.Text{String: rrn, Valid: rrn != ""},
 			RawResponse:       marshalGatewayResponse(raw),
 		}

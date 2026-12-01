@@ -31,8 +31,8 @@ type Querier interface {
 	GetGatewayTransactions(ctx context.Context, arg GetGatewayTransactionsParams) ([]GetGatewayTransactionsRow, error)
 	GetGatewayTransactionsForExport(ctx context.Context, arg GetGatewayTransactionsForExportParams) ([]GetGatewayTransactionsForExportRow, error)
 	GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error)
-	// Fetch PENDING/UNKNOWN transactions between 3 minutes and 24 hours old,
-	// not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
+	// Fetch PENDING/UNKNOWN transactions older than 3 minutes (no upper age limit),
+	// not actively polled (unless the polling lease expired), and not already having a pending RECONCILE_PAYMENT job.
 	GetStalePendingTransactions(ctx context.Context) ([]GikiWalletGatewayTransaction, error)
 	// SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
 	GetSuccessfulGatewayMissingDepositRefNos(ctx context.Context) ([]string, error)

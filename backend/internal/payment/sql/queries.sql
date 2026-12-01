@@ -231,8 +231,8 @@ JOIN giki_wallet.users u ON gt.user_id = u.id
 WHERE gt.txn_ref_no = $1;
 
 -- name: GetStalePendingTransactions :many
--- Fetch PENDING/UNKNOWN transactions between 3 minutes and 24 hours old,
--- not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
+-- Fetch PENDING/UNKNOWN transactions older than 3 minutes (no upper age limit),
+-- not actively polled (unless the polling lease expired), and not already having a pending RECONCILE_PAYMENT job.
 SELECT gt.* FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
   AND (
@@ -246,7 +246,6 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
     )
   )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
-  AND gt.created_at > NOW() - INTERVAL '24 hours'
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
     WHERE j.job_type = 'RECONCILE_PAYMENT'

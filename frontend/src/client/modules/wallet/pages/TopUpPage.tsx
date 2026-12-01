@@ -37,6 +37,7 @@ const TopUpPage = () => {
         balance,
         fetchBalance,
         formData,
+        status: paymentFlowStatus,
         setAmount,
         setMobileNumber,
         setCnicLastSix,
@@ -44,12 +45,17 @@ const TopUpPage = () => {
         resetFormData
     } = useWalletModuleStore();
 
+    const topUpFormLocked = paymentFlowStatus === 'processing';
+
     useEffect(() => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Initialize form data on page load
+    // Initialize form data on page load (skip while a JazzCash payment is still processing)
     useEffect(() => {
+        if (useWalletModuleStore.getState().status === 'processing') {
+            return;
+        }
         resetFormData();
     }, [resetFormData]);
 
@@ -129,6 +135,7 @@ const TopUpPage = () => {
                         min="1"
                         step="1"
                         value={formData.amount}
+                        disabled={topUpFormLocked}
                         onChange={(e) => setAmount(e.target.value)}
                         placeholder="Enter amount"
                         className="bg-white border-gray-300"
@@ -143,6 +150,7 @@ const TopUpPage = () => {
                                 label="Mobile Number"
                                 type="tel"
                                 value={formData.mobile_number}
+                                disabled={topUpFormLocked}
                                 onChange={(e) => setMobileNumber(e.target.value.replace(/\D/g, ''))}
                                 placeholder="03XX-XXXXXXX"
                                 maxLength={11}
@@ -153,6 +161,7 @@ const TopUpPage = () => {
                                 label="Last 6 Digits of CNIC"
                                 type="text"
                                 value={formData.cnic_last_six}
+                                disabled={topUpFormLocked}
                                 onChange={(e) => setCnicLastSix(e.target.value.replace(/\D/g, '').slice(0, 6))}
                                 placeholder="XXXXXX"
                                 maxLength={6}

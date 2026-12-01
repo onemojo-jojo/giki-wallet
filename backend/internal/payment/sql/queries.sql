@@ -33,18 +33,63 @@ LIMIT 1;
 SELECT * from giki_wallet.gateway_transactions
 WHERE txn_ref_no = $1;
 
+-- name: GetTransactionByTxnRefNoForUpdate :one
+SELECT * FROM giki_wallet.gateway_transactions
+WHERE txn_ref_no = $1
+FOR UPDATE;
+
 --- update polling status
 
 -- name: UpdatePollingStatus :one
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = TRUE
+SET is_polling = TRUE,
+    polling_started_at = NOW(),
+    polling_owner_id = gen_random_uuid(),
+    updated_at = NOW()
 WHERE txn_ref_no = $1 AND is_polling = FALSE
 RETURNING *;
 
--- name: ClearPollingStatus :exec
+-- name: TouchPollingLease :exec
+-- Renews the polling lease while a poller is actively running (see pollingLeaseSeconds in payment service).
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = FALSE
+SET polling_started_at = NOW(),
+    updated_at = NOW()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND is_polling = TRUE
+  AND polling_owner_id = sqlc.arg('polling_owner_id');
+
+-- name: ClearPollingStatus :exec
+-- Unconditional clear (terminal finalization); drops any active poller identity.
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE,
+    polling_started_at = NULL,
+    polling_owner_id = NULL,
+    updated_at = NOW()
 WHERE txn_ref_no = $1;
+
+-- name: ClearPollingStatusForOwner :exec
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE,
+    polling_started_at = NULL,
+    polling_owner_id = NULL,
+    updated_at = NOW()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND polling_owner_id = sqlc.arg('polling_owner_id');
+
+-- name: ClearExpiredPollingLocks :exec
+-- Clears polling locks whose lease expired (crashed poller or rolled-back finalization while is_polling stayed true).
+-- Interval must match payment.pollingLeaseSeconds (150s).
+-- When polling_started_at is NULL, updated_at is used as a conservative fallback (see stale-pending queries).
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE,
+    polling_started_at = NULL,
+    polling_owner_id = NULL,
+    updated_at = NOW()
+WHERE is_polling = TRUE
+  AND (
+    (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
+    OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
+  );
 
 -- =============================================================================
 -- AUDIT LOG QUERIES
@@ -183,7 +228,16 @@ WHERE gt.txn_ref_no = $1;
 -- not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
 SELECT gt.* FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
-  AND gt.is_polling = FALSE
+  AND (
+    gt.is_polling = FALSE
+    OR (
+      gt.is_polling = TRUE
+      AND (
+        (gt.polling_started_at IS NOT NULL AND gt.polling_started_at < NOW() - INTERVAL '150 seconds')
+        OR (gt.polling_started_at IS NULL AND gt.updated_at < NOW() - INTERVAL '150 seconds')
+      )
+    )
+  )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
   AND gt.created_at > NOW() - INTERVAL '24 hours'
   AND NOT EXISTS (
@@ -203,5 +257,33 @@ SET status = 'FAILED',
     gateway_status_code = 'AUTO_FAILED',
     updated_at = NOW()
 WHERE status IN ('PENDING', 'UNKNOWN')
-  AND is_polling = FALSE
+  AND (
+    is_polling = FALSE
+    OR (
+      is_polling = TRUE
+      AND (
+        (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
+        OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
+      )
+    )
+  )
   AND created_at < NOW() - INTERVAL '24 hours';
+
+-- name: GetSuccessfulGatewayMissingDepositRefNos :many
+-- SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
+SELECT gt.txn_ref_no
+FROM giki_wallet.gateway_transactions gt
+WHERE gt.status = 'SUCCESS'
+  AND gt.created_at > NOW() - INTERVAL '90 days'
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.transactions t
+    WHERE t.type = 'JAZZCASH_DEPOSIT' AND t.reference_id = gt.txn_ref_no
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.jobs j
+    WHERE j.job_type = 'RECONCILE_PAYMENT'
+      AND j.status = 'PENDING'
+      AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
+  )
+ORDER BY gt.created_at ASC
+LIMIT 200;

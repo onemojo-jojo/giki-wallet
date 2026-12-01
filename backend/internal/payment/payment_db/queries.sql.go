@@ -13,33 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const autoFailStalePendingTransactions = `-- name: AutoFailStalePendingTransactions :exec
-UPDATE giki_wallet.gateway_transactions
-SET status = 'FAILED',
-    gateway_message = 'Automatically failed: payment abandoned after 24 hours',
-    gateway_status_code = 'AUTO_FAILED',
-    updated_at = NOW()
-WHERE status IN ('PENDING', 'UNKNOWN')
-  AND (
-    is_polling = FALSE
-    OR (
-      is_polling = TRUE
-      AND (
-        (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
-        OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
-      )
-    )
-  )
-  AND created_at < NOW() - INTERVAL '24 hours'
-`
-
-// Mark transactions older than 24 hours that are still PENDING/UNKNOWN as FAILED.
-// These are permanently abandoned payments that will never resolve.
-func (q *Queries) AutoFailStalePendingTransactions(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, autoFailStalePendingTransactions)
-	return err
-}
-
 const clearExpiredPollingLocks = `-- name: ClearExpiredPollingLocks :exec
 UPDATE giki_wallet.gateway_transactions
 SET is_polling = FALSE,
@@ -832,6 +805,32 @@ func (q *Queries) MarkAuditProcessed(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
+const markStalePendingGatewayReview = `-- name: MarkStalePendingGatewayReview :exec
+UPDATE giki_wallet.gateway_transactions
+SET gateway_message = 'Payment unresolved for 24+ hours — needs JazzCash verification (status unchanged)',
+    gateway_status_code = 'STALE_REVIEW',
+    updated_at = NOW()
+WHERE status IN ('PENDING', 'UNKNOWN')
+  AND (
+    is_polling = FALSE
+    OR (
+      is_polling = TRUE
+      AND (
+        (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
+        OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
+      )
+    )
+  )
+  AND created_at < NOW() - INTERVAL '24 hours'
+  AND COALESCE(gateway_status_code, '') <> 'STALE_REVIEW'
+`
+
+// Flag long-unresolved PENDING/UNKNOWN rows for admin attention without asserting gateway failure.
+func (q *Queries) MarkStalePendingGatewayReview(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, markStalePendingGatewayReview)
+	return err
+}
+
 const touchPollingLease = `-- name: TouchPollingLease :exec
 UPDATE giki_wallet.gateway_transactions
 SET polling_started_at = NOW(),
@@ -852,7 +851,7 @@ func (q *Queries) TouchPollingLease(ctx context.Context, arg TouchPollingLeasePa
 	return err
 }
 
-const updateGatewayTransactionStatus = `-- name: UpdateGatewayTransactionStatus :exec
+const updateGatewayTransactionStatus = `-- name: UpdateGatewayTransactionStatus :one
 UPDATE giki_wallet.gateway_transactions 
 SET status = $1::current_status, 
     gateway_message = $2, 
@@ -861,6 +860,12 @@ SET status = $1::current_status,
     raw_response = $5,
     updated_at = NOW()
 WHERE txn_ref_no = $6
+  AND CASE status
+    WHEN 'SUCCESS' THEN $1::current_status = 'SUCCESS'
+    WHEN 'FAILED' THEN $1::current_status IN ('FAILED', 'SUCCESS')
+    ELSE TRUE
+  END
+RETURNING id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code, polling_started_at, polling_owner_id
 `
 
 type UpdateGatewayTransactionStatusParams struct {
@@ -872,8 +877,9 @@ type UpdateGatewayTransactionStatusParams struct {
 	TxnRefNo          string        `json:"txn_ref_no"`
 }
 
-func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) error {
-	_, err := q.db.Exec(ctx, updateGatewayTransactionStatus,
+// Prevents overwriting terminal SUCCESS and prevents downgrading SUCCESS/FAILED without gateway recovery rules.
+func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (GikiWalletGatewayTransaction, error) {
+	row := q.db.QueryRow(ctx, updateGatewayTransactionStatus,
 		arg.Status,
 		arg.GatewayMessage,
 		arg.GatewayStatusCode,
@@ -881,7 +887,27 @@ func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg Update
 		arg.RawResponse,
 		arg.TxnRefNo,
 	)
-	return err
+	var i GikiWalletGatewayTransaction
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.IdempotencyKey,
+		&i.BillRefID,
+		&i.TxnRefNo,
+		&i.PaymentMethod,
+		&i.GatewayRrn,
+		&i.Status,
+		&i.Amount,
+		&i.RawResponse,
+		&i.IsPolling,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.GatewayMessage,
+		&i.GatewayStatusCode,
+		&i.PollingStartedAt,
+		&i.PollingOwnerID,
+	)
+	return i, err
 }
 
 const updatePollingStatus = `-- name: UpdatePollingStatus :one

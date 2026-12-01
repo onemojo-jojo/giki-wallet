@@ -3,7 +3,8 @@ INSERT INTO giki_wallet.gateway_transactions(user_id, idempotency_key, bill_ref_
 VALUES ($1, $2,$3,$4, $5, $6, $7)
 RETURNING *;
 
--- name: UpdateGatewayTransactionStatus :exec
+-- name: UpdateGatewayTransactionStatus :one
+-- Prevents overwriting terminal SUCCESS and prevents downgrading SUCCESS/FAILED without gateway recovery rules.
 UPDATE giki_wallet.gateway_transactions 
 SET status = sqlc.arg('status')::current_status, 
     gateway_message = sqlc.narg('gateway_message'), 
@@ -11,7 +12,13 @@ SET status = sqlc.arg('status')::current_status,
     gateway_rrn = sqlc.narg('gateway_rrn'),
     raw_response = sqlc.narg('raw_response'),
     updated_at = NOW()
-WHERE txn_ref_no = sqlc.arg('txn_ref_no');
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND CASE status
+    WHEN 'SUCCESS' THEN sqlc.arg('status')::current_status = 'SUCCESS'
+    WHEN 'FAILED' THEN sqlc.arg('status')::current_status IN ('FAILED', 'SUCCESS')
+    ELSE TRUE
+  END
+RETURNING *;
 
 
 
@@ -248,13 +255,11 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
   )
 ORDER BY gt.created_at ASC;
 
--- name: AutoFailStalePendingTransactions :exec
--- Mark transactions older than 24 hours that are still PENDING/UNKNOWN as FAILED.
--- These are permanently abandoned payments that will never resolve.
+-- name: MarkStalePendingGatewayReview :exec
+-- Flag long-unresolved PENDING/UNKNOWN rows for admin attention without asserting gateway failure.
 UPDATE giki_wallet.gateway_transactions
-SET status = 'FAILED',
-    gateway_message = 'Automatically failed: payment abandoned after 24 hours',
-    gateway_status_code = 'AUTO_FAILED',
+SET gateway_message = 'Payment unresolved for 24+ hours — needs JazzCash verification (status unchanged)',
+    gateway_status_code = 'STALE_REVIEW',
     updated_at = NOW()
 WHERE status IN ('PENDING', 'UNKNOWN')
   AND (
@@ -267,7 +272,8 @@ WHERE status IN ('PENDING', 'UNKNOWN')
       )
     )
   )
-  AND created_at < NOW() - INTERVAL '24 hours';
+  AND created_at < NOW() - INTERVAL '24 hours'
+  AND COALESCE(gateway_status_code, '') <> 'STALE_REVIEW';
 
 -- name: GetSuccessfulGatewayMissingDepositRefNos :many
 -- SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).

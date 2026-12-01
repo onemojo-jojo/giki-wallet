@@ -440,6 +440,14 @@ func (c *JazzCashClient) buildInquiryFields(txnRefNo string) JazzCashFields {
 
 // mapResponseCodeToStatus maps JazzCash response code to Status enum
 
+// IsDefinitiveFailureResponseCode reports whether JazzCash returned a response code mapped to FAILED.
+func IsDefinitiveFailureResponseCode(responseCode string) bool {
+	if responseCode == "" {
+		return false
+	}
+	return mapResponseCodeToStatus(responseCode) == StatusFailed
+}
+
 func mapResponseCodeToStatus(responseCode string) Status {
 	// Key success codes
 	switch responseCode {

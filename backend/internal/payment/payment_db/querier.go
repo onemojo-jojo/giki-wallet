@@ -12,9 +12,6 @@ import (
 )
 
 type Querier interface {
-	// Mark transactions older than 24 hours that are still PENDING/UNKNOWN as FAILED.
-	// These are permanently abandoned payments that will never resolve.
-	AutoFailStalePendingTransactions(ctx context.Context) error
 	// Clears polling locks whose lease expired (crashed poller or rolled-back finalization while is_polling stayed true).
 	// Interval must match payment.pollingLeaseSeconds (150s).
 	// When polling_started_at is NULL, updated_at is used as a conservative fallback (see stale-pending queries).
@@ -44,9 +41,12 @@ type Querier interface {
 	GetUnprocessedAudits(ctx context.Context, arg GetUnprocessedAuditsParams) ([]GikiWalletPaymentAuditLog, error)
 	MarkAuditFailed(ctx context.Context, arg MarkAuditFailedParams) error
 	MarkAuditProcessed(ctx context.Context, id uuid.UUID) error
+	// Flag long-unresolved PENDING/UNKNOWN rows for admin attention without asserting gateway failure.
+	MarkStalePendingGatewayReview(ctx context.Context) error
 	// Renews the polling lease while a poller is actively running (see pollingLeaseSeconds in payment service).
 	TouchPollingLease(ctx context.Context, arg TouchPollingLeaseParams) error
-	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) error
+	// Prevents overwriting terminal SUCCESS and prevents downgrading SUCCESS/FAILED without gateway recovery rules.
+	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (GikiWalletGatewayTransaction, error)
 	//- update polling status
 	UpdatePollingStatus(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error)
 }

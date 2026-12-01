@@ -44,6 +44,7 @@ FOR UPDATE;
 UPDATE giki_wallet.gateway_transactions
 SET is_polling = TRUE,
     polling_started_at = NOW(),
+    polling_owner_id = gen_random_uuid(),
     updated_at = NOW()
 WHERE txn_ref_no = $1 AND is_polling = FALSE
 RETURNING *;
@@ -53,25 +54,42 @@ RETURNING *;
 UPDATE giki_wallet.gateway_transactions
 SET polling_started_at = NOW(),
     updated_at = NOW()
-WHERE txn_ref_no = $1 AND is_polling = TRUE;
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND is_polling = TRUE
+  AND polling_owner_id = sqlc.arg('polling_owner_id');
 
 -- name: ClearPollingStatus :exec
+-- Unconditional clear (terminal finalization); drops any active poller identity.
 UPDATE giki_wallet.gateway_transactions
 SET is_polling = FALSE,
     polling_started_at = NULL,
+    polling_owner_id = NULL,
     updated_at = NOW()
 WHERE txn_ref_no = $1;
+
+-- name: ClearPollingStatusForOwner :exec
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE,
+    polling_started_at = NULL,
+    polling_owner_id = NULL,
+    updated_at = NOW()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND polling_owner_id = sqlc.arg('polling_owner_id');
 
 -- name: ClearExpiredPollingLocks :exec
 -- Clears polling locks whose lease expired (crashed poller or rolled-back finalization while is_polling stayed true).
 -- Interval must match payment.pollingLeaseSeconds (150s).
+-- When polling_started_at is NULL, updated_at is used as a conservative fallback (see stale-pending queries).
 UPDATE giki_wallet.gateway_transactions
 SET is_polling = FALSE,
     polling_started_at = NULL,
+    polling_owner_id = NULL,
     updated_at = NOW()
 WHERE is_polling = TRUE
-  AND polling_started_at IS NOT NULL
-  AND polling_started_at < NOW() - INTERVAL '150 seconds';
+  AND (
+    (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
+    OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
+  );
 
 -- =============================================================================
 -- AUDIT LOG QUERIES
@@ -214,8 +232,10 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
     gt.is_polling = FALSE
     OR (
       gt.is_polling = TRUE
-      AND gt.polling_started_at IS NOT NULL
-      AND gt.polling_started_at < NOW() - INTERVAL '150 seconds'
+      AND (
+        (gt.polling_started_at IS NOT NULL AND gt.polling_started_at < NOW() - INTERVAL '150 seconds')
+        OR (gt.polling_started_at IS NULL AND gt.updated_at < NOW() - INTERVAL '150 seconds')
+      )
     )
   )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
@@ -241,8 +261,10 @@ WHERE status IN ('PENDING', 'UNKNOWN')
     is_polling = FALSE
     OR (
       is_polling = TRUE
-      AND polling_started_at IS NOT NULL
-      AND polling_started_at < NOW() - INTERVAL '150 seconds'
+      AND (
+        (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
+        OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
+      )
     )
   )
   AND created_at < NOW() - INTERVAL '24 hours';

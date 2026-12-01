@@ -270,7 +270,10 @@ func TestPollTransactionOnce_KeepsPollingOnFinalizeError(t *testing.T) {
 		return fmt.Errorf("simulated credit failure")
 	}
 
-	done := svc.pollTransactionOnce(ctx, txnRefNo)
+	q := paymentdb.New(pool)
+	acquired, err := q.UpdatePollingStatus(ctx, txnRefNo)
+	require.NoError(t, err)
+	done := svc.pollTransactionOnce(ctx, txnRefNo, acquired.PollingOwnerID)
 	require.False(t, done, "poller should continue when finalize fails")
 	require.Equal(t, "PENDING", gatewayTxnStatus(t, ctx, pool, txnRefNo))
 }

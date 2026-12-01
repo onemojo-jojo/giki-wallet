@@ -656,17 +656,25 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 
 	paymentQ := payment.New(conn)
 
-	// Acquire polling lock
-	_, err = paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
+	// Acquire polling lock (new polling_owner_id is the lease identity for this goroutine).
+	acquired, err := paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
 	if err != nil {
 		// polling already started or transaction not found
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling already started or transaction not found: %w", err)), "polling-"+txRefNo)
 		return
 	}
+	if !acquired.PollingOwnerID.Valid {
+		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling lock acquired without owner id for %s", txRefNo)), "polling-"+txRefNo)
+		return
+	}
+	pollingOwnerID := acquired.PollingOwnerID
 
 	defer func() {
 		cleanupCtx := context.Background()
-		if clearErr := paymentQ.ClearPollingStatus(cleanupCtx, txRefNo); clearErr != nil {
+		if clearErr := paymentQ.ClearPollingStatusForOwner(cleanupCtx, payment.ClearPollingStatusForOwnerParams{
+			TxnRefNo:       txRefNo,
+			PollingOwnerID: pollingOwnerID,
+		}); clearErr != nil {
 			middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status on exit: %w", clearErr)), "polling-"+txRefNo)
 		}
 	}()
@@ -683,14 +691,14 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 			return
 
 		case <-ticker.C:
-			if done := s.pollTransactionOnce(pollCtx, txRefNo); done {
+			if done := s.pollTransactionOnce(pollCtx, txRefNo, pollingOwnerID); done {
 				return
 			}
 		}
 	}
 }
 
-func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string) bool {
+func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string, pollingOwnerID pgtype.UUID) bool {
 	// 1. Acquire Rate Limiter
 	if err := s.rateLimiter.Acquire(ctx); err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("rate limiter acquire failed: %w", err)), "polling-"+txRefNo)
@@ -699,7 +707,10 @@ func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string) bool 
 	// Guaranteed release on exit
 	defer s.rateLimiter.Release()
 
-	if touchErr := s.q.TouchPollingLease(ctx, txRefNo); touchErr != nil {
+	if touchErr := s.q.TouchPollingLease(ctx, payment.TouchPollingLeaseParams{
+		TxnRefNo:       txRefNo,
+		PollingOwnerID: pollingOwnerID,
+	}); touchErr != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("touch polling lease: %w", touchErr)), "polling-"+txRefNo)
 	}
 

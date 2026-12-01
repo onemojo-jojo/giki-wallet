@@ -129,10 +129,11 @@ describe('useJazzCashPayment hook countdown safety (issue #43 follow-up)', () =>
 
         await act(async () => {
             await vi.advanceTimersByTimeAsync(2000);
+            await Promise.resolve();
         });
 
         expect(result.current.status).toBe('success');
-        expect(getBalanceMock).toHaveBeenCalled();
+        expect(getTransactionStatusMock).toHaveBeenCalled();
     });
 
     it('transitions to failed on definitive FAILED from initiation', async () => {

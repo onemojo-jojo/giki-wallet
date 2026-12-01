@@ -12,6 +12,10 @@ import {
     resolveUncertainStatusMessage,
     tickMpinCountdown,
 } from './jazzCashInitiation';
+import {
+    clearJazzCashStatusPolling,
+    scheduleJazzCashStatusPoll,
+} from './jazzCashPolling';
 
 export const JAZZCASH_PAYMENT_TIMEOUT_SECONDS = 180;
 const JAZZCASH_URGENT_PHASE_SECONDS = 60;
@@ -35,9 +39,10 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     } = useWalletModuleStore();
 
     const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
-    const pollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const isActive = useRef(false);
+    const isHookMountedRef = useRef(false);
+    const startPollingRef = useRef<() => void>(() => undefined);
     const paymentOutcomeUncertain = paymentUncertainReason !== null;
 
     // --- Derived State for UI ---
@@ -71,8 +76,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
 
     const clearAllTimers = useCallback(() => {
         clearCountdownTimer();
-        if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-        pollTimeoutRef.current = null;
+        clearJazzCashStatusPolling();
 
         if (abortControllerRef.current) {
             abortControllerRef.current.abort();
@@ -115,24 +119,23 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     }, [handleSuccess, handleFailure]);
 
     const startPolling = useCallback(() => {
-        if (pollTimeoutRef.current) return;
+        const { status: currentStatus, txnRefNo: currentTxnRefNo } = useWalletModuleStore.getState();
+        if (currentStatus !== 'processing' || !currentTxnRefNo) {
+            return;
+        }
 
-        const tick = async () => {
-            pollTimeoutRef.current = null;
-
-            const { status: currentStatus, txnRefNo: currentTxnRefNo } = useWalletModuleStore.getState();
-            if (currentStatus !== 'processing' || !currentTxnRefNo) return;
-
-            await pollOnce(currentTxnRefNo);
-
-            const { status: nextStatus, txnRefNo: nextTxnRefNo } = useWalletModuleStore.getState();
-            if (nextStatus === 'processing' && nextTxnRefNo) {
-                pollTimeoutRef.current = setTimeout(tick, 1000);
+        scheduleJazzCashStatusPoll(async () => {
+            const { status: flowStatus, txnRefNo: ref } = useWalletModuleStore.getState();
+            if (flowStatus !== 'processing' || !ref) {
+                clearJazzCashStatusPolling();
+                return;
             }
-        };
 
-        pollTimeoutRef.current = setTimeout(tick, 1000);
+            await pollOnce(ref);
+        });
     }, [pollOnce]);
+
+    startPollingRef.current = startPolling;
 
     const markPaymentOutcomeUncertain = useCallback((reason: PaymentUncertainReason) => {
         clearCountdownTimer();
@@ -189,6 +192,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
             );
 
             const initiationAction = resolveInitiationAction(result);
+            const hookStillMounted = isHookMountedRef.current;
 
             switch (initiationAction.type) {
                 case 'success':
@@ -203,10 +207,17 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 }
                 case 'continue_polling':
                     setTxnRefNo(initiationAction.txnRefNo);
-                    startPolling();
+                    if (hookStillMounted) {
+                        startPolling();
+                    }
                     break;
                 case 'initiation_uncertain':
-                    markPaymentOutcomeUncertain('initiation_timeout');
+                    if (hookStillMounted) {
+                        markPaymentOutcomeUncertain('initiation_timeout');
+                    } else {
+                        setPaymentUncertainReason('initiation_timeout');
+                        setTimeLeft(0);
+                    }
                     break;
                 case 'failed':
                     handleFailure(initiationAction.message);
@@ -222,7 +233,13 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 return;
             }
             if (isTopUpInitiationTimeout(err)) {
-                markPaymentOutcomeUncertain('initiation_timeout');
+                if (isHookMountedRef.current) {
+                    markPaymentOutcomeUncertain('initiation_timeout');
+                } else {
+                    clearCountdownTimer();
+                    setPaymentUncertainReason('initiation_timeout');
+                    setTimeLeft(0);
+                }
                 return;
             }
             handleFailure(getErrorMessage(err));
@@ -243,19 +260,19 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     }, [status, startPolling]);
 
     useEffect(() => {
+        isHookMountedRef.current = true;
+
         const { status: flowStatus, txnRefNo: existingRef } = useWalletModuleStore.getState();
         if (flowStatus === 'processing' && existingRef) {
-            startPolling();
+            startPollingRef.current();
         }
 
         return () => {
+            isHookMountedRef.current = false;
             clearCountdownTimer();
-            if (pollTimeoutRef.current) {
-                clearTimeout(pollTimeoutRef.current);
-                pollTimeoutRef.current = null;
-            }
+            clearJazzCashStatusPolling();
         };
-    }, [clearCountdownTimer, startPolling]);
+    }, [clearCountdownTimer]);
 
     return {
         status,

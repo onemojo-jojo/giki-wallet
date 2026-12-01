@@ -6,6 +6,7 @@ export default defineConfig({
     test: {
         environment: 'happy-dom',
         include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+        setupFiles: ['src/client/modules/wallet/hooks/jazzCashPolling.testSetup.ts'],
     },
     plugins: [react(), tailwindcss()],
     resolve: {

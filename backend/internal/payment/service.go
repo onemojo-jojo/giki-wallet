@@ -43,12 +43,19 @@ type Service struct {
 	configS       *config_management.Service
 	AppURL        string
 	workerS       workerEnqueuer
+
+	// creditWalletHook is set only by tests to simulate credit failures.
+	creditWalletHook func(ctx context.Context, tx pgx.Tx, userID uuid.UUID, amount int64, paymentTxnRefNo string) error
 }
 
 // workerEnqueuer is the minimal interface the payment service needs from the worker.
 type workerEnqueuer interface {
 	EnqueueIn(ctx context.Context, jobType string, payload interface{}, delay time.Duration) error
 }
+
+// pollingLeaseSeconds must match INTERVAL '150 seconds' in payment SQL (ClearExpiredPollingLocks, GetStalePendingTransactions).
+// Set to MWallet poll timeout (120s) plus buffer for graceful teardown.
+const pollingLeaseSeconds = 150
 
 // RateLimiter limits concurrent API calls to external services
 type RateLimiter struct {
@@ -335,7 +342,7 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 	}
 
 	if !alreadySuccessful {
-		err = paymentQ.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
+		_, err = paymentQ.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
 			Status:            payment.CurrentStatus(paymentStatus),
 			TxnRefNo:          callback.TxnRefNo,
 			GatewayMessage:    pgtype.Text{String: callback.Message, Valid: callback.Message != ""},
@@ -345,6 +352,10 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 		})
 
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				middleware.LogAppError(fmt.Errorf("card callback blocked status overwrite for %s", callback.TxnRefNo), "payment-integrity")
+				return MapCardCallbackToTopUpResult(gatewayTxn, callback), nil
+			}
 			return nil, commonerrors.Wrap(ErrTransactionUpdate, err)
 		}
 	}
@@ -480,6 +491,9 @@ func (s *Service) GetTransactionStatus(ctx context.Context, txnRefNo string) (*T
 }
 
 func (s *Service) creditWalletFromPayment(ctx context.Context, tx pgx.Tx, userID uuid.UUID, amount int64, paymentTxnRefNo string) error {
+	if s.creditWalletHook != nil {
+		return s.creditWalletHook(ctx, tx, userID, amount, paymentTxnRefNo)
+	}
 
 	// get user's wallet
 	userWallet, err := s.walletS.GetOrCreateWallet(ctx, tx, userID)
@@ -488,7 +502,7 @@ func (s *Service) creditWalletFromPayment(ctx context.Context, tx pgx.Tx, userID
 	}
 
 	// get system liability wallet (where top-up money comes from)
-	systemLiabilityWalletID, err := s.walletS.GetSystemWalletByName(ctx, wallet.GikiWallet, wallet.SystemWalletLiability)
+	systemLiabilityWalletID, err := s.walletS.GetSystemWalletByNameInTx(ctx, tx, wallet.GikiWallet, wallet.SystemWalletLiability)
 	if err != nil {
 		return fmt.Errorf("failed to get system liability wallet: %w", err)
 	}
@@ -535,6 +549,24 @@ func (s *Service) handleExistingTransaction(
 ) (*TopUpResult, error) {
 	switch existing.Status {
 	case payment.CurrentStatus(PaymentStatusSuccess):
+		credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, existing.TxnRefNo)
+		if depositErr != nil {
+			return nil, commonerrors.Wrap(ErrDatabaseQuery, depositErr)
+		}
+		if credited {
+			return &TopUpResult{
+				ID:            existing.ID,
+				TxnRefNo:      existing.TxnRefNo,
+				Status:        PaymentStatusSuccess,
+				Message:       "Transaction has already completed",
+				PaymentMethod: PaymentMethod(existing.PaymentMethod),
+				Amount:        float64(existing.Amount),
+			}, nil
+		}
+		middleware.LogAppError(fmt.Errorf("ORPHANED_SUCCESS_PAYMENT: %s marked SUCCESS without JAZZCASH_DEPOSIT", existing.TxnRefNo), "payment-integrity")
+		if recoverErr := s.recoverMissingWalletCredit(ctx, existing.TxnRefNo, 1); recoverErr != nil {
+			return nil, recoverErr
+		}
 		return &TopUpResult{
 			ID:            existing.ID,
 			TxnRefNo:      existing.TxnRefNo,
@@ -579,25 +611,27 @@ func (s *Service) checkTransactionStatus(
 	switch paymentStatus {
 	case PaymentStatusSuccess, PaymentStatusFailed:
 		success, finalizeErr := s.finalizeTransaction(ctx, existing.TxnRefNo, inquiryResult)
-		if !success && paymentStatus == PaymentStatusSuccess {
-			if finalizeErr != nil {
-				err := commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("failed to finalize success transaction: %w", finalizeErr))
-				err = err.WithDetails("internal_error", finalizeErr.Error())
-				return nil, err
-			}
+		if finalizeErr != nil {
+			err := commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("failed to finalize transaction: %w", finalizeErr))
+			err = err.WithDetails("internal_error", finalizeErr.Error())
+			return nil, err
+		}
+		if paymentStatus == PaymentStatusSuccess && !success {
+			// Gateway reports SUCCESS but DB is not terminal (credit rolled back with status).
+			result := MapInquiryToTopUpResult(existing, *inquiryResult)
+			result.Status = PaymentStatusPending
+			result.Message = "Payment is still being processed. Please wait."
+			return result, nil
 		}
 
 		return MapInquiryToTopUpResult(existing, *inquiryResult), nil
 
 	case PaymentStatusPending, PaymentStatusUnknown:
 		if time.Since(existing.CreatedAt) > 180*time.Second {
-			// Cosmetic only: tell the user it timed out.
-			// DB stays PENDING so the background reconciler can
-			// verify the real status with JazzCash via retries.
-			s.finalizeTransaction(ctx, existing.TxnRefNo, inquiryResult)
+			// User-facing "taking longer" messaging only; DB status unchanged for reconciliation.
 			result := MapInquiryToTopUpResult(existing, *inquiryResult)
-			result.Status = PaymentStatusFailed
-			result.Message = "Transaction has timed out. Please try again."
+			result.Status = PaymentStatusPending
+			result.Message = "Payment is still being processed. Please wait or check again shortly."
 			return result, nil
 		}
 		return MapInquiryToTopUpResult(existing, *inquiryResult), nil
@@ -623,13 +657,28 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 
 	paymentQ := payment.New(conn)
 
-	// Acquire polling lock
-	_, err = paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
+	// Acquire polling lock (new polling_owner_id is the lease identity for this goroutine).
+	acquired, err := paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
 	if err != nil {
 		// polling already started or transaction not found
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling already started or transaction not found: %w", err)), "polling-"+txRefNo)
 		return
 	}
+	if !acquired.PollingOwnerID.Valid {
+		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling lock acquired without owner id for %s", txRefNo)), "polling-"+txRefNo)
+		return
+	}
+	pollingOwnerID := acquired.PollingOwnerID
+
+	defer func() {
+		cleanupCtx := context.Background()
+		if clearErr := paymentQ.ClearPollingStatusForOwner(cleanupCtx, payment.ClearPollingStatusForOwnerParams{
+			TxnRefNo:       txRefNo,
+			PollingOwnerID: pollingOwnerID,
+		}); clearErr != nil {
+			middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status on exit: %w", clearErr)), "polling-"+txRefNo)
+		}
+	}()
 
 	pollCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
@@ -640,34 +689,31 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	for {
 		select {
 		case <-pollCtx.Done():
-			s.handlePollingTimeout(paymentQ, txRefNo)
 			return
 
 		case <-ticker.C:
-			if done := s.pollTransactionOnce(pollCtx, txRefNo); done {
+			if done := s.pollTransactionOnce(pollCtx, txRefNo, pollingOwnerID); done {
 				return
 			}
 		}
 	}
 }
 
-// handlePollingTimeout handles timeout during polling
-func (s *Service) handlePollingTimeout(paymentQ *payment.Queries, txRefNo string) {
-	cleanupCtx := context.Background()
-
-	if err := paymentQ.ClearPollingStatus(cleanupCtx, txRefNo); err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status: %w", err)), "polling-"+txRefNo)
-	}
-}
-
-func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string) bool {
+func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string, pollingOwnerID pgtype.UUID) bool {
 	// 1. Acquire Rate Limiter
 	if err := s.rateLimiter.Acquire(ctx); err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("rate limiter acquire failed: %w", err)), "polling-"+txRefNo)
-		return true
+		return false
 	}
 	// Guaranteed release on exit
 	defer s.rateLimiter.Release()
+
+	if touchErr := s.q.TouchPollingLease(ctx, payment.TouchPollingLeaseParams{
+		TxnRefNo:       txRefNo,
+		PollingOwnerID: pollingOwnerID,
+	}); touchErr != nil {
+		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("touch polling lease: %w", touchErr)), "polling-"+txRefNo)
+	}
 
 	// 2. Inquiry API Call
 	inquiryResult, err := s.gatewayClient.Inquiry(ctx, gateway.InquiryRequest{TxnRefNo: txRefNo})
@@ -677,7 +723,11 @@ func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string) bool 
 	}
 
 	// 3. Database Transaction Block
-	done, _ := s.finalizeTransaction(ctx, txRefNo, inquiryResult)
+	done, finalizeErr := s.finalizeTransaction(ctx, txRefNo, inquiryResult)
+	if finalizeErr != nil {
+		middleware.LogAppError(fmt.Errorf("finalize failed during poll for %s: %w", txRefNo, finalizeErr), "polling-"+txRefNo)
+		return false
+	}
 	return done
 }
 
@@ -689,29 +739,50 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 	status := GatewayStatusToPaymentStatus(gwStatus)
 	isTerminal := status == PaymentStatusSuccess || status == PaymentStatusFailed
 
-	// 1. PHASE 1: Update Status (PERSISTENT & INDEPENDENT)
-	// We want this to stick even if Phase 2 fails.
-	var existing payment.GikiWalletGatewayTransaction
+	var priorStatus payment.CurrentStatus
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		paymentQ := s.q.WithTx(tx)
 
-		var err error
-		existing, err = paymentQ.GetTransactionByTxnRefNo(ctx, txRefNo)
+		existing, err := paymentQ.GetTransactionByTxnRefNoForUpdate(ctx, txRefNo)
 		if err != nil {
 			return err
 		}
+		priorStatus = existing.Status
 
-		// Update Status & Clear Polling ONLY IF terminal
-		updateErr := paymentQ.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
+		if status == PaymentStatusUnknown {
+			middleware.LogAppError(fmt.Errorf(
+				"ignoring non-authoritative UNKNOWN gateway mapping for %s (db=%s code=%s)",
+				txRefNo, existing.Status, statusCode,
+			), "payment-reconciliation")
+			return errTerminalStatusProtected
+		}
+
+		gwCode, gwMessage := gatewayMetadataForUpdate(existing, status, statusCode, message)
+		updateParams := payment.UpdateGatewayTransactionStatusParams{
 			Status:            payment.CurrentStatus(status),
 			TxnRefNo:          txRefNo,
-			GatewayMessage:    pgtype.Text{String: message, Valid: message != ""},
-			GatewayStatusCode: pgtype.Text{String: statusCode, Valid: statusCode != ""},
+			GatewayMessage:    gwMessage,
+			GatewayStatusCode: gwCode,
 			GatewayRrn:        pgtype.Text{String: rrn, Valid: rrn != ""},
 			RawResponse:       marshalGatewayResponse(raw),
-		})
+		}
+		_, updateErr := paymentQ.UpdateGatewayTransactionStatus(ctx, updateParams)
 		if updateErr != nil {
-			return updateErr
+			if errors.Is(updateErr, pgx.ErrNoRows) {
+				if status == PaymentStatusSuccess && existing.Status == payment.CurrentStatusSUCCESS {
+					// Row already SUCCESS — proceed to wallet credit idempotency below.
+				} else if status == PaymentStatusFailed && existing.Status == payment.CurrentStatusFAILED {
+					return nil
+				} else {
+					middleware.LogAppError(fmt.Errorf(
+						"blocked gateway status overwrite for %s: db=%s gateway=%s code=%s",
+						txRefNo, existing.Status, status, statusCode,
+					), "payment-integrity")
+					return errTerminalStatusProtected
+				}
+			} else {
+				return updateErr
+			}
 		}
 
 		if isTerminal {
@@ -720,40 +791,27 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 			}
 		}
 
-		return nil
-	})
-
-	if err != nil {
-		middleware.LogAppError(fmt.Errorf("status update failed for %s: %w", txRefNo, err), "finalizer-phase1")
-		return false, err
-	}
-
-	// 2. PHASE 2: Credit Wallet (ONLY IF Success & Terminal)
-	// This runs in a SEPARATE transaction. If this fails (e.g. unique constraint),
-	// it won't roll back the Status Update from Phase 1.
-	if isTerminal && status == PaymentStatusSuccess {
-		creditErr := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
-			// Check for recovery logging inside the credit transaction
-			if existing.Status != payment.CurrentStatusSUCCESS {
-				middleware.LogAppError(fmt.Errorf("RECONCILIATION RECOVERY: Transaction %s recovered to SUCCESS from %s", txRefNo, existing.Status), "reconciliation-recovery")
+		if status == PaymentStatusSuccess {
+			if priorStatus != payment.CurrentStatusSUCCESS {
+				middleware.LogAppError(fmt.Errorf("RECONCILIATION RECOVERY: Transaction %s recovered to SUCCESS from %s", txRefNo, priorStatus), "reconciliation-recovery")
 			}
-
 			if creditErr := s.creditWalletFromPayment(ctx, tx, existing.UserID, existing.Amount, existing.TxnRefNo); creditErr != nil {
-				// Don't treat idempotent success as an error
 				if errors.Is(creditErr, ErrIdempotentSuccess) {
 					return nil
 				}
 				return creditErr
 			}
-			return nil
-		})
-
-		if creditErr != nil {
-			middleware.LogAppError(fmt.Errorf("wallet credit failed for %s: %w", txRefNo, creditErr), "finalizer-phase2")
-			// We return true (it's terminal) but include the error
-			// so the caller knows the credit failed.
-			return true, creditErr
 		}
+
+		return nil
+	})
+
+	if errors.Is(err, errTerminalStatusProtected) {
+		return false, nil
+	}
+	if err != nil {
+		middleware.LogAppError(fmt.Errorf("gateway finalization failed for %s: %w", txRefNo, err), "payment-finalizer")
+		return false, err
 	}
 
 	return isTerminal, nil
@@ -1042,12 +1100,16 @@ func (s *Service) GetTransactionAuditLogs(ctx context.Context, txnRefNo string) 
 // RECONCILIATION METHODS
 // =============================================================================
 
-// StalePendingRefNos returns the TxnRefNo of all stale PENDING/UNKNOWN transactions.
-// This is called by the worker's 5-minute sweep to decide what to enqueue.
+// StalePendingRefNos returns gateway txn refs needing reconciliation:
+// stale PENDING/UNKNOWN rows and SUCCESS rows missing a JAZZCASH_DEPOSIT header.
 func (s *Service) StalePendingRefNos(ctx context.Context) []string {
+	if err := s.q.ClearExpiredPollingLocks(ctx); err != nil {
+		middleware.LogAppError(fmt.Errorf("[reconciliation] ClearExpiredPollingLocks failed: %w", err), "reconciliation-polling")
+	}
+
 	// First: auto-fail any transactions older than 24h — they are permanently abandoned.
-	if err := s.q.AutoFailStalePendingTransactions(ctx); err != nil {
-		middleware.LogAppError(fmt.Errorf("[reconciliation] AutoFailStalePendingTransactions failed: %w", err), "reconciliation-autofail")
+	if err := s.q.MarkStalePendingGatewayReview(ctx); err != nil {
+		middleware.LogAppError(fmt.Errorf("[reconciliation] MarkStalePendingGatewayReview failed: %w", err), "reconciliation-autofail")
 	}
 
 	txns, err := s.q.GetStalePendingTransactions(ctx)
@@ -1057,9 +1119,26 @@ func (s *Service) StalePendingRefNos(ctx context.Context) []string {
 	}
 
 	refs := make([]string, 0, len(txns))
+	seen := make(map[string]struct{}, len(txns))
 	for _, t := range txns {
 		refs = append(refs, t.TxnRefNo)
+		seen[t.TxnRefNo] = struct{}{}
 	}
+
+	orphanRefs, orphanErr := s.q.GetSuccessfulGatewayMissingDepositRefNos(ctx)
+	if orphanErr != nil {
+		middleware.LogAppError(fmt.Errorf("[reconciliation] GetSuccessfulGatewayMissingDepositRefNos failed: %w", orphanErr), "reconciliation-orphan-sweep")
+	} else if len(orphanRefs) > 0 {
+		middleware.LogAppError(fmt.Errorf("ORPHANED_SUCCESS_PAYMENTS: found %d gateway SUCCESS row(s) without JAZZCASH_DEPOSIT", len(orphanRefs)), "payment-integrity")
+		for _, ref := range orphanRefs {
+			if _, ok := seen[ref]; ok {
+				continue
+			}
+			refs = append(refs, ref)
+			seen[ref] = struct{}{}
+		}
+	}
+
 	return refs
 }
 
@@ -1075,8 +1154,21 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 		return fmt.Errorf("[reconciliation] GetTransactionByTxnRefNo failed for %s: %w", txnRefNo, err)
 	}
 
-	if txn.Status == payment.CurrentStatusSUCCESS || txn.Status == payment.CurrentStatusFAILED {
-		log.Printf("[reconciliation] %s is already terminal (%s), skipping", txnRefNo, txn.Status)
+	if txn.Status == payment.CurrentStatusSUCCESS {
+		credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, txnRefNo)
+		if depositErr != nil {
+			return fmt.Errorf("[reconciliation] HasJazzCashDeposit failed for %s: %w", txnRefNo, depositErr)
+		}
+		if credited {
+			log.Printf("[reconciliation] %s SUCCESS with wallet credit, skipping", txnRefNo)
+			return nil
+		}
+		middleware.LogAppError(fmt.Errorf("ORPHANED_SUCCESS_PAYMENT: recovering wallet credit for %s", txnRefNo), "payment-integrity")
+		return s.recoverMissingWalletCredit(ctx, txnRefNo, attempt)
+	}
+
+	if txn.Status == payment.CurrentStatusFAILED {
+		log.Printf("[reconciliation] %s is already FAILED, skipping", txnRefNo)
 		return nil
 	}
 
@@ -1092,8 +1184,10 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 				Attempt:  attempt + 1,
 			}, delay)
 		}
-		log.Printf("[reconciliation] %s gateway unreachable after %d attempts, marking FAILED", txnRefNo, maxAttempts)
-		s.forceFailTransaction(ctx, txnRefNo, fmt.Sprintf("Reconciliation failed: gateway unreachable after %d attempts", maxAttempts))
+		middleware.LogAppError(fmt.Errorf(
+			"[reconciliation] %s gateway unreachable after %d job attempt(s); keeping recoverable status",
+			txnRefNo, maxAttempts,
+		), "payment-reconciliation")
 		return nil
 	}
 
@@ -1101,6 +1195,20 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 	isTerminal, finalizeErr := s.finalizeTransaction(ctx, txnRefNo, inquiryResult)
 	if finalizeErr != nil {
 		log.Printf("[reconciliation] %s finalize error: %v", txnRefNo, finalizeErr)
+		gwSuccess := GatewayStatusToPaymentStatus(inquiryResult.Status) == PaymentStatusSuccess
+		if gwSuccess && attempt < maxAttempts && s.workerS != nil {
+			delay := reconcileBackoff(attempt)
+			log.Printf("[reconciliation] %s gateway SUCCESS but finalize failed — retrying in %s", txnRefNo, delay)
+			return s.workerS.EnqueueIn(ctx, "RECONCILE_PAYMENT", ReconcilePaymentRef{
+				TxnRefNo: txnRefNo,
+				Attempt:  attempt + 1,
+			}, delay)
+		}
+		if gwSuccess {
+			middleware.LogAppError(fmt.Errorf("ORPHANED_SUCCESS_PAYMENT: gateway SUCCESS but finalize failed for %s: %v", txnRefNo, finalizeErr), "payment-integrity")
+			return nil
+		}
+		return finalizeErr
 	}
 
 	if isTerminal {
@@ -1119,9 +1227,79 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 	}
 
 	gwStatus := GatewayStatusToPaymentStatus(inquiryResult.Status)
-	log.Printf("[reconciliation] %s still %s after %d attempts, marking FAILED", txnRefNo, gwStatus, maxAttempts)
-	s.forceFailTransaction(ctx, txnRefNo, fmt.Sprintf("Reconciliation exhausted: gateway returned %s after %d attempts", gwStatus, maxAttempts))
+	if gwStatus == PaymentStatusSuccess {
+		log.Printf("[reconciliation] %s gateway SUCCESS but not finalized after %d attempts — keeping retryable", txnRefNo, maxAttempts)
+		if attempt < maxAttempts && s.workerS != nil {
+			delay := reconcileBackoff(attempt)
+			return s.workerS.EnqueueIn(ctx, "RECONCILE_PAYMENT", ReconcilePaymentRef{
+				TxnRefNo: txnRefNo,
+				Attempt:  attempt + 1,
+			}, delay)
+		}
+		middleware.LogAppError(fmt.Errorf("ORPHANED_SUCCESS_PAYMENT: gateway SUCCESS for %s but finalization not complete after %d attempts", txnRefNo, maxAttempts), "payment-integrity")
+		return nil
+	}
+	if gwStatus == PaymentStatusFailed && authoritativeGatewayFailure(inquiryResult) {
+		log.Printf("[reconciliation] %s definitive gateway failure — marking FAILED", txnRefNo)
+		s.markDefinitiveGatewayFailure(ctx, txnRefNo, inquiryResult)
+		return nil
+	}
+	middleware.LogAppError(fmt.Errorf(
+		"[reconciliation] %s still %s after %d job attempt(s); not marking FAILED without authoritative gateway failure",
+		txnRefNo, gwStatus, maxAttempts,
+	), "payment-reconciliation")
 	return nil
+}
+
+const orphanCreditMaxAttempts = 5
+
+// recoverMissingWalletCredit credits the wallet for a gateway row already marked SUCCESS.
+func (s *Service) recoverMissingWalletCredit(ctx context.Context, txnRefNo string, attempt int) error {
+	credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, txnRefNo)
+	if depositErr != nil {
+		return fmt.Errorf("[reconciliation] HasJazzCashDeposit failed for %s: %w", txnRefNo, depositErr)
+	}
+	if credited {
+		return nil
+	}
+
+	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		paymentQ := s.q.WithTx(tx)
+		existing, err := paymentQ.GetTransactionByTxnRefNoForUpdate(ctx, txnRefNo)
+		if err != nil {
+			return err
+		}
+		if existing.Status != payment.CurrentStatusSUCCESS {
+			return nil
+		}
+		creditErr := s.creditWalletFromPayment(ctx, tx, existing.UserID, existing.Amount, existing.TxnRefNo)
+		if creditErr != nil {
+			if errors.Is(creditErr, ErrIdempotentSuccess) {
+				return nil
+			}
+			return creditErr
+		}
+		return nil
+	})
+
+	if err == nil {
+		log.Printf("[reconciliation] Recovered wallet credit for orphaned SUCCESS %s", txnRefNo)
+		return nil
+	}
+
+	middleware.LogAppError(fmt.Errorf("wallet credit recovery failed for %s (attempt %d): %w", txnRefNo, attempt, err), "payment-integrity")
+
+	if attempt < orphanCreditMaxAttempts && s.workerS != nil {
+		delay := reconcileBackoff(attempt)
+		log.Printf("[reconciliation] scheduling orphan credit retry for %s in %s", txnRefNo, delay)
+		return s.workerS.EnqueueIn(ctx, "RECONCILE_PAYMENT", ReconcilePaymentRef{
+			TxnRefNo: txnRefNo,
+			Attempt:  attempt + 1,
+		}, delay)
+	}
+
+	middleware.LogAppError(fmt.Errorf("ORPHANED_SUCCESS_PAYMENT_ALERT: exhausted orphan credit retries for %s", txnRefNo), "payment-integrity")
+	return fmt.Errorf("[reconciliation] orphan credit recovery exhausted for %s: %w", txnRefNo, err)
 }
 
 // reconcileBackoff returns exponential delay: attempt 1→3m, 2→6m, 3→12m.
@@ -1133,19 +1311,27 @@ func reconcileBackoff(attempt int) time.Duration {
 	return base
 }
 
-// forceFailTransaction marks a non-terminal transaction as FAILED so the
-// reconciliation sweep does not re-enqueue it indefinitely.
-func (s *Service) forceFailTransaction(ctx context.Context, txnRefNo string, reason string) {
-	err := s.q.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
+// markDefinitiveGatewayFailure sets FAILED only when JazzCash returned an authoritative failure mapping.
+func (s *Service) markDefinitiveGatewayFailure(ctx context.Context, txnRefNo string, inquiry *gateway.InquiryResponse) {
+	if !authoritativeGatewayFailure(inquiry) {
+		middleware.LogAppError(fmt.Errorf("[reconciliation] refused non-authoritative failure for %s", txnRefNo), "payment-integrity")
+		return
+	}
+	code := inquiryStatusCode(inquiry)
+	_, err := s.q.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
 		Status:            payment.CurrentStatus(PaymentStatusFailed),
 		TxnRefNo:          txnRefNo,
-		GatewayMessage:    pgtype.Text{String: reason, Valid: true},
-		GatewayStatusCode: pgtype.Text{String: "RECONCILIATION_EXHAUSTED", Valid: true},
-		GatewayRrn:        pgtype.Text{},
-		RawResponse:       nil,
+		GatewayMessage:    pgtype.Text{String: inquiry.Message, Valid: inquiry.Message != ""},
+		GatewayStatusCode: pgtype.Text{String: code, Valid: code != ""},
+		GatewayRrn:        pgtype.Text{String: inquiry.RRN, Valid: inquiry.RRN != ""},
+		RawResponse:       marshalGatewayResponse(inquiry.Raw),
 	})
 	if err != nil {
-		middleware.LogAppError(fmt.Errorf("[reconciliation] failed to force-fail %s: %w", txnRefNo, err), "reconciliation-force-fail")
+		if errors.Is(err, pgx.ErrNoRows) {
+			middleware.LogAppError(fmt.Errorf("[reconciliation] failure write blocked for terminal row %s", txnRefNo), "payment-integrity")
+			return
+		}
+		middleware.LogAppError(fmt.Errorf("[reconciliation] failed to mark definitive failure for %s: %w", txnRefNo, err), "reconciliation-force-fail")
 	}
 }
 

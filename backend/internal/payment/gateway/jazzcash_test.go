@@ -9,6 +9,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIsDefinitiveFailureResponseCode(t *testing.T) {
+	if !IsDefinitiveFailureResponseCode("004") {
+		t.Fatal("expected 004 to be definitive failure")
+	}
+	if IsDefinitiveFailureResponseCode("157") {
+		t.Fatal("pending code must not be definitive failure")
+	}
+	if IsDefinitiveFailureResponseCode("") {
+		t.Fatal("empty code must not be definitive failure")
+	}
+	if IsDefinitiveFailureResponseCode("888") {
+		t.Fatal("unknown code must not be definitive failure")
+	}
+}
+
 func TestMapResponseCodeToStatus(t *testing.T) {
 	tests := []struct {
 		name string

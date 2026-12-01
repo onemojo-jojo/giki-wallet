@@ -31,6 +31,11 @@ func openPaymentTestPool(t *testing.T) *pgxpool.Pool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, pool.Ping(ctx))
+
+	// System wallets are created lazily in production; seed for wallet credit paths.
+	walletSvc := wallet.NewService(pool, "integration-test-ledger-secret")
+	_, err = walletSvc.GetSystemWalletByName(ctx, wallet.GikiWallet, wallet.SystemWalletLiability)
+	require.NoError(t, err)
 	return pool
 }
 
@@ -172,6 +177,8 @@ func TestRecoverMissingWalletCredit_ExactlyOnce(t *testing.T) {
 	require.NoError(t, tx.Commit(ctx))
 
 	svc := newPaymentTestService(t, pool)
+
+	require.NoError(t, svc.recoverMissingWalletCredit(ctx, txnRefNo, 1))
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 2)

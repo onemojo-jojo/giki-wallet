@@ -53,6 +53,10 @@ type workerEnqueuer interface {
 	EnqueueIn(ctx context.Context, jobType string, payload interface{}, delay time.Duration) error
 }
 
+// pollingLeaseSeconds must match INTERVAL '150 seconds' in payment SQL (ClearExpiredPollingLocks, GetStalePendingTransactions).
+// Set to MWallet poll timeout (120s) plus buffer for graceful teardown.
+const pollingLeaseSeconds = 150
+
 // RateLimiter limits concurrent API calls to external services
 type RateLimiter struct {
 	tokens chan struct{}
@@ -660,6 +664,13 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 		return
 	}
 
+	defer func() {
+		cleanupCtx := context.Background()
+		if clearErr := paymentQ.ClearPollingStatus(cleanupCtx, txRefNo); clearErr != nil {
+			middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status on exit: %w", clearErr)), "polling-"+txRefNo)
+		}
+	}()
+
 	pollCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
@@ -669,7 +680,6 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	for {
 		select {
 		case <-pollCtx.Done():
-			s.handlePollingTimeout(paymentQ, txRefNo)
 			return
 
 		case <-ticker.C:
@@ -680,23 +690,18 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	}
 }
 
-// handlePollingTimeout handles timeout during polling
-func (s *Service) handlePollingTimeout(paymentQ *payment.Queries, txRefNo string) {
-	cleanupCtx := context.Background()
-
-	if err := paymentQ.ClearPollingStatus(cleanupCtx, txRefNo); err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status: %w", err)), "polling-"+txRefNo)
-	}
-}
-
 func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string) bool {
 	// 1. Acquire Rate Limiter
 	if err := s.rateLimiter.Acquire(ctx); err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("rate limiter acquire failed: %w", err)), "polling-"+txRefNo)
-		return true
+		return false
 	}
 	// Guaranteed release on exit
 	defer s.rateLimiter.Release()
+
+	if touchErr := s.q.TouchPollingLease(ctx, txRefNo); touchErr != nil {
+		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("touch polling lease: %w", touchErr)), "polling-"+txRefNo)
+	}
 
 	// 2. Inquiry API Call
 	inquiryResult, err := s.gatewayClient.Inquiry(ctx, gateway.InquiryRequest{TxnRefNo: txRefNo})
@@ -1059,6 +1064,10 @@ func (s *Service) GetTransactionAuditLogs(ctx context.Context, txnRefNo string) 
 // StalePendingRefNos returns gateway txn refs needing reconciliation:
 // stale PENDING/UNKNOWN rows and SUCCESS rows missing a JAZZCASH_DEPOSIT header.
 func (s *Service) StalePendingRefNos(ctx context.Context) []string {
+	if err := s.q.ClearExpiredPollingLocks(ctx); err != nil {
+		middleware.LogAppError(fmt.Errorf("[reconciliation] ClearExpiredPollingLocks failed: %w", err), "reconciliation-polling")
+	}
+
 	// First: auto-fail any transactions older than 24h — they are permanently abandoned.
 	if err := s.q.AutoFailStalePendingTransactions(ctx); err != nil {
 		middleware.LogAppError(fmt.Errorf("[reconciliation] AutoFailStalePendingTransactions failed: %w", err), "reconciliation-autofail")
@@ -1198,6 +1207,14 @@ const orphanCreditMaxAttempts = 5
 
 // recoverMissingWalletCredit credits the wallet for a gateway row already marked SUCCESS.
 func (s *Service) recoverMissingWalletCredit(ctx context.Context, txnRefNo string, attempt int) error {
+	credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, txnRefNo)
+	if depositErr != nil {
+		return fmt.Errorf("[reconciliation] HasJazzCashDeposit failed for %s: %w", txnRefNo, depositErr)
+	}
+	if credited {
+		return nil
+	}
+
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		paymentQ := s.q.WithTx(tx)
 		existing, err := paymentQ.GetTransactionByTxnRefNoForUpdate(ctx, txnRefNo)

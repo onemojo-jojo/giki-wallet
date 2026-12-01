@@ -42,14 +42,36 @@ FOR UPDATE;
 
 -- name: UpdatePollingStatus :one
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = TRUE
+SET is_polling = TRUE,
+    polling_started_at = NOW(),
+    updated_at = NOW()
 WHERE txn_ref_no = $1 AND is_polling = FALSE
 RETURNING *;
 
+-- name: TouchPollingLease :exec
+-- Renews the polling lease while a poller is actively running (see pollingLeaseSeconds in payment service).
+UPDATE giki_wallet.gateway_transactions
+SET polling_started_at = NOW(),
+    updated_at = NOW()
+WHERE txn_ref_no = $1 AND is_polling = TRUE;
+
 -- name: ClearPollingStatus :exec
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = FALSE
+SET is_polling = FALSE,
+    polling_started_at = NULL,
+    updated_at = NOW()
 WHERE txn_ref_no = $1;
+
+-- name: ClearExpiredPollingLocks :exec
+-- Clears polling locks whose lease expired (crashed poller or rolled-back finalization while is_polling stayed true).
+-- Interval must match payment.pollingLeaseSeconds (150s).
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE,
+    polling_started_at = NULL,
+    updated_at = NOW()
+WHERE is_polling = TRUE
+  AND polling_started_at IS NOT NULL
+  AND polling_started_at < NOW() - INTERVAL '150 seconds';
 
 -- =============================================================================
 -- AUDIT LOG QUERIES
@@ -188,7 +210,14 @@ WHERE gt.txn_ref_no = $1;
 -- not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
 SELECT gt.* FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
-  AND gt.is_polling = FALSE
+  AND (
+    gt.is_polling = FALSE
+    OR (
+      gt.is_polling = TRUE
+      AND gt.polling_started_at IS NOT NULL
+      AND gt.polling_started_at < NOW() - INTERVAL '150 seconds'
+    )
+  )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
   AND gt.created_at > NOW() - INTERVAL '24 hours'
   AND NOT EXISTS (
@@ -208,7 +237,14 @@ SET status = 'FAILED',
     gateway_status_code = 'AUTO_FAILED',
     updated_at = NOW()
 WHERE status IN ('PENDING', 'UNKNOWN')
-  AND is_polling = FALSE
+  AND (
+    is_polling = FALSE
+    OR (
+      is_polling = TRUE
+      AND polling_started_at IS NOT NULL
+      AND polling_started_at < NOW() - INTERVAL '150 seconds'
+    )
+  )
   AND created_at < NOW() - INTERVAL '24 hours';
 
 -- name: GetSuccessfulGatewayMissingDepositRefNos :many

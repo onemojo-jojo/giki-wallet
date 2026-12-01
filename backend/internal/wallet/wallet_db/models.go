@@ -206,6 +206,17 @@ type GikiTransportTripStop struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+type GikiTransportUserQuotaOverride struct {
+	UserID        uuid.UUID   `json:"user_id"`
+	Direction     string      `json:"direction"`
+	WeekStart     pgtype.Date `json:"week_start"`
+	ExtraBookings int16       `json:"extra_bookings"`
+	ExpiresAt     time.Time   `json:"expires_at"`
+	Reason        string      `json:"reason"`
+	GrantedBy     pgtype.UUID `json:"granted_by"`
+	CreatedAt     time.Time   `json:"created_at"`
+}
+
 type GikiWalletAccessToken struct {
 	TokenHash string    `json:"token_hash"`
 	UserID    uuid.UUID `json:"user_id"`
@@ -230,21 +241,22 @@ type GikiWalletFeedback struct {
 }
 
 type GikiWalletGatewayTransaction struct {
-	ID                uuid.UUID     `json:"id"`
-	UserID            uuid.UUID     `json:"user_id"`
-	IdempotencyKey    uuid.UUID     `json:"idempotency_key"`
-	BillRefID         string        `json:"bill_ref_id"`
-	TxnRefNo          string        `json:"txn_ref_no"`
-	PaymentMethod     string        `json:"payment_method"`
-	GatewayRrn        pgtype.Text   `json:"gateway_rrn"`
-	Status            CurrentStatus `json:"status"`
-	Amount            int64         `json:"amount"`
-	RawResponse       []byte        `json:"raw_response"`
-	IsPolling         pgtype.Bool   `json:"is_polling"`
-	CreatedAt         time.Time     `json:"created_at"`
-	UpdatedAt         time.Time     `json:"updated_at"`
-	GatewayMessage    pgtype.Text   `json:"gateway_message"`
-	GatewayStatusCode pgtype.Text   `json:"gateway_status_code"`
+	ID                uuid.UUID          `json:"id"`
+	UserID            uuid.UUID          `json:"user_id"`
+	IdempotencyKey    uuid.UUID          `json:"idempotency_key"`
+	BillRefID         string             `json:"bill_ref_id"`
+	TxnRefNo          string             `json:"txn_ref_no"`
+	PaymentMethod     string             `json:"payment_method"`
+	GatewayRrn        pgtype.Text        `json:"gateway_rrn"`
+	Status            CurrentStatus      `json:"status"`
+	Amount            int64              `json:"amount"`
+	RawResponse       []byte             `json:"raw_response"`
+	IsPolling         pgtype.Bool        `json:"is_polling"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
+	GatewayMessage    pgtype.Text        `json:"gateway_message"`
+	GatewayStatusCode pgtype.Text        `json:"gateway_status_code"`
+	PollingStartedAt  pgtype.Timestamptz `json:"polling_started_at"`
 }
 
 type GikiWalletJob struct {

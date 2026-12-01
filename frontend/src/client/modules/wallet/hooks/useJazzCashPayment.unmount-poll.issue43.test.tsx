@@ -83,6 +83,7 @@ describe('useJazzCashPayment async initiation / unmount polling (issue #43)', ()
 
         const second = renderHook(() => useJazzCashPayment(500, '03001234567', '123456'));
 
+        expect(second.result.current.status).toBe('processing');
         expect(isJazzCashStatusPollingActive()).toBe(true);
 
         await act(async () => {

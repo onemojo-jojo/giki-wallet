@@ -757,11 +757,12 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 			return errTerminalStatusProtected
 		}
 
+		gwCode, gwMessage := gatewayMetadataForUpdate(existing, status, statusCode, message)
 		updateParams := payment.UpdateGatewayTransactionStatusParams{
 			Status:            payment.CurrentStatus(status),
 			TxnRefNo:          txRefNo,
-			GatewayMessage:    pgtype.Text{String: message, Valid: message != ""},
-			GatewayStatusCode: gatewayStatusCodeForUpdate(existing, status, statusCode),
+			GatewayMessage:    gwMessage,
+			GatewayStatusCode: gwCode,
 			GatewayRrn:        pgtype.Text{String: rrn, Valid: rrn != ""},
 			RawResponse:       marshalGatewayResponse(raw),
 		}

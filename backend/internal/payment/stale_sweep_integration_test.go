@@ -240,13 +240,44 @@ func TestStaleReview_PreservedOnPendingGatewayResponse(t *testing.T) {
 	_, err = svc.finalizeGatewayStatus(ctx, txnRefNo, gateway.StatusPending, "still pending", "157", "", nil)
 	require.NoError(t, err)
 
-	var status, code string
+	var status, code, msg string
 	require.NoError(t, pool.QueryRow(ctx, `
-		SELECT status::text, COALESCE(gateway_status_code, '')
+		SELECT status::text, COALESCE(gateway_status_code, ''), COALESCE(gateway_message, '')
 		FROM giki_wallet.gateway_transactions WHERE txn_ref_no = $1
-	`, txnRefNo).Scan(&status, &code))
+	`, txnRefNo).Scan(&status, &code, &msg))
 	require.Equal(t, "PENDING", status)
 	require.Equal(t, "STALE_REVIEW", code)
+	require.Contains(t, msg, "needs JazzCash verification")
+}
+
+func TestStaleReview_ReplacedOnAuthoritativeFailure(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	ctx := context.Background()
+	q := paymentdb.New(pool)
+	token := strings.ReplaceAll(uuid.New().String(), "-", "")[:24]
+	txnRefNo := "TXN-STALE-FAIL-" + token
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	userID := insertPaymentTestUser(t, ctx, tx, token)
+	insertGatewayTxn(t, ctx, tx, userID, txnRefNo, "PENDING", 17000)
+	require.NoError(t, tx.Commit(ctx))
+	backdateGatewayTxnCreatedAt(t, ctx, pool, txnRefNo, 44*time.Hour)
+	require.NoError(t, q.MarkStalePendingGatewayReview(ctx))
+
+	svc := newPaymentTestService(t, pool)
+	svc.gatewayClient = stubGatewayAt{status: gateway.StatusFailed, code: "004"}
+	require.NoError(t, svc.ReconcileTransaction(ctx, txnRefNo, 1))
+
+	var status, code, msg string
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT status::text, COALESCE(gateway_status_code, ''), COALESCE(gateway_message, '')
+		FROM giki_wallet.gateway_transactions WHERE txn_ref_no = $1
+	`, txnRefNo).Scan(&status, &code, &msg))
+	require.Equal(t, "FAILED", status)
+	require.Equal(t, "004", code)
+	require.NotContains(t, msg, "needs JazzCash verification")
 }
 
 func TestStaleReview_ReplacedOnTerminalSuccess(t *testing.T) {
@@ -269,13 +300,14 @@ func TestStaleReview_ReplacedOnTerminalSuccess(t *testing.T) {
 	_, err = svc.finalizeGatewayStatus(ctx, txnRefNo, gateway.StatusSuccess, "paid", "000", "rrn", nil)
 	require.NoError(t, err)
 
-	var status, code string
+	var status, code, msg string
 	require.NoError(t, pool.QueryRow(ctx, `
-		SELECT status::text, COALESCE(gateway_status_code, '')
+		SELECT status::text, COALESCE(gateway_status_code, ''), COALESCE(gateway_message, '')
 		FROM giki_wallet.gateway_transactions WHERE txn_ref_no = $1
-	`, txnRefNo).Scan(&status, &code))
+	`, txnRefNo).Scan(&status, &code, &msg))
 	require.Equal(t, "SUCCESS", status)
 	require.Equal(t, "000", code)
+	require.Equal(t, "paid", msg)
 
 	credited, err := svc.walletS.HasJazzCashDeposit(ctx, txnRefNo)
 	require.NoError(t, err)

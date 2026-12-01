@@ -1,8 +1,16 @@
-import { useEffect, useCallback, useRef, useMemo } from 'react';
-import { useWalletModuleStore, PaymentFlowStatus } from '../store';
+import { useEffect, useCallback, useRef, useMemo, useState } from 'react';
+import { useWalletModuleStore } from '../store';
 import { topUp, getTransactionStatus } from '../api';
 import { getErrorMessage } from '@/lib/errors';
 import { TopUpRequest } from '../types';
+import {
+    INITIATION_UNCERTAIN_MESSAGE,
+    MWALLET_TOPUP_TIMEOUT_MS,
+    isTopUpInitiationTimeout,
+    pollFailureMessage,
+    resolveInitiationAction,
+    resolvePollAction,
+} from './jazzCashInitiation';
 
 export const JAZZCASH_PAYMENT_TIMEOUT_SECONDS = 180;
 const JAZZCASH_URGENT_PHASE_SECONDS = 60;
@@ -27,6 +35,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     const pollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const isActive = useRef(false);
+    const [initiationUncertain, setInitiationUncertain] = useState(false);
 
     // --- Derived State for UI ---
 
@@ -40,12 +49,16 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     const statusMessage = useMemo(() => {
         if (status !== 'processing') return '';
 
+        if (initiationUncertain) {
+            return INITIATION_UNCERTAIN_MESSAGE;
+        }
+
         if (!isUrgentPhase) {
             return "Request is sent. Please approve the payment request by entering your MPIN in the JazzCash app.";
         } else {
             return "Please hurry up and approve the payment!";
         }
-    }, [status, isUrgentPhase]);
+    }, [status, isUrgentPhase, initiationUncertain]);
 
 
     const clearAllTimers = useCallback(() => {
@@ -77,8 +90,12 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     const pollOnce = useCallback(async (currentTxnRefNo: string) => {
         try {
             const result = await getTransactionStatus(currentTxnRefNo);
-            if (result.status === 'SUCCESS') handleSuccess();
-            else if (result.status === 'FAILED') handleFailure(result.message || "Transaction failed");
+            const pollAction = resolvePollAction(result.status);
+            if (pollAction === 'success') {
+                handleSuccess();
+            } else if (pollAction === 'failed') {
+                handleFailure(pollFailureMessage(result.message));
+            }
         } catch (err) {
             // Silently ignore poll errors, wait for next cycle
         }
@@ -111,6 +128,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         isActive.current = true;
 
         reset();
+        setInitiationUncertain(false);
 
         // IMMEDIATELY show the "Payment Request Sent" state
         setStatus('processing');
@@ -137,24 +155,46 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 cnic_last6: formData.cnic_last_six
             };
 
-            // This awaits the initial API response (the "res" you mentioned)
-            const result = await topUp(request, abortControllerRef.current.signal);
+            const result = await topUp(
+                { ...request, timeout: MWALLET_TOPUP_TIMEOUT_MS },
+                abortControllerRef.current.signal
+            );
 
-            if (result.status === 'SUCCESS') {
-                handleSuccess();
-            } else if (result.redirect) {
-                const url = result.redirect.startsWith('/') ? window.location.origin + result.redirect : result.redirect;
-                window.location.assign(url);
-            } else if (result.status === 'PENDING') {
-                setTxnRefNo(result.txn_ref_no || null);
-                // Even if this returns quickly (e.g., in 2s), the timer is still at ~98s.
-                // The UI will continue showing "Request sent" until the timer naturally hits 60s.
-                startPolling();
-            } else {
-                handleFailure(result.message || "Initiation failed");
+            const initiationAction = resolveInitiationAction(result);
+
+            switch (initiationAction.type) {
+                case 'success':
+                    handleSuccess();
+                    break;
+                case 'redirect': {
+                    const url = initiationAction.url.startsWith('/')
+                        ? window.location.origin + initiationAction.url
+                        : initiationAction.url;
+                    window.location.assign(url);
+                    break;
+                }
+                case 'continue_polling':
+                    setTxnRefNo(initiationAction.txnRefNo);
+                    startPolling();
+                    break;
+                case 'initiation_uncertain':
+                    setInitiationUncertain(true);
+                    break;
+                case 'failed':
+                    handleFailure(initiationAction.message);
+                    break;
             }
-        } catch (err: any) {
-            if (err.code === 'ERR_CANCELED' || err.name === 'CanceledError') {
+        } catch (err: unknown) {
+            if (
+                typeof err === 'object' &&
+                err !== null &&
+                (('code' in err && (err as { code?: string }).code === 'ERR_CANCELED') ||
+                    ('name' in err && (err as { name?: string }).name === 'CanceledError'))
+            ) {
+                return;
+            }
+            if (isTopUpInitiationTimeout(err)) {
+                setInitiationUncertain(true);
                 return;
             }
             handleFailure(getErrorMessage(err));

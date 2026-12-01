@@ -262,17 +262,20 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     useEffect(() => {
         isHookMountedRef.current = true;
 
-        const { status: flowStatus, txnRefNo: existingRef } = useWalletModuleStore.getState();
-        if (flowStatus === 'processing' && existingRef) {
-            startPollingRef.current();
-        }
-
         return () => {
             isHookMountedRef.current = false;
             clearCountdownTimer();
             clearJazzCashStatusPolling();
         };
     }, [clearCountdownTimer]);
+
+    // Resume polling when a txn reference appears while this hook instance is mounted
+    // (e.g. stale initiation from a prior instance completes after remount).
+    useEffect(() => {
+        if (status === 'processing' && txnRefNo) {
+            startPollingRef.current();
+        }
+    }, [status, txnRefNo]);
 
     return {
         status,

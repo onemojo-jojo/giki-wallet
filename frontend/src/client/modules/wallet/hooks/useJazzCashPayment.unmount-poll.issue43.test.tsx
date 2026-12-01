@@ -60,7 +60,7 @@ describe('useJazzCashPayment async initiation / unmount polling (issue #43)', ()
         vi.clearAllMocks();
     });
 
-    it('runs a single polling chain when initiation resolves after unmount and remount', async () => {
+    it('Case A: starts polling when initiation resolves after unmount then remount', async () => {
         const first = renderHook(() => useJazzCashPayment(500, '03001234567', '123456'));
 
         await act(async () => {
@@ -93,5 +93,69 @@ describe('useJazzCashPayment async initiation / unmount polling (issue #43)', ()
         expect(getTransactionStatusMock.mock.calls.length).toBeLessThanOrEqual(3);
         expect(getTransactionStatusMock.mock.calls.length).toBeGreaterThanOrEqual(2);
         expect(topUpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('Case B: starts a single polling chain when remount happens before initiation resolves', async () => {
+        const first = renderHook(() => useJazzCashPayment(500, '03001234567', '123456'));
+
+        await act(async () => {
+            void first.result.current.initiatePayment();
+        });
+
+        first.unmount();
+
+        const second = renderHook(() => useJazzCashPayment(500, '03001234567', '123456'));
+
+        expect(useWalletModuleStore.getState().txnRefNo).toBeNull();
+        expect(isJazzCashStatusPollingActive()).toBe(false);
+
+        await act(async () => {
+            resolveTopUp({
+                id: 'gw-1',
+                txn_ref_no: 'REF-REMOUNT-FIRST-43',
+                status: 'PENDING',
+                paymentMethod: 'MWALLET',
+            });
+        });
+
+        expect(useWalletModuleStore.getState().txnRefNo).toBe('REF-REMOUNT-FIRST-43');
+        expect(isJazzCashStatusPollingActive()).toBe(true);
+
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(2500);
+        });
+
+        expect(getTransactionStatusMock).toHaveBeenCalled();
+        expect(getTransactionStatusMock.mock.calls.length).toBeLessThanOrEqual(3);
+        expect(topUpMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not start polling when initiation times out without a reference after remount', async () => {
+        let rejectTopUp!: (error: Error) => void;
+        topUpMock.mockReset();
+        topUpMock.mockImplementation(
+            () =>
+                new Promise((_resolve, reject) => {
+                    rejectTopUp = reject;
+                })
+        );
+
+        const first = renderHook(() => useJazzCashPayment(500, '03001234567', '123456'));
+
+        await act(async () => {
+            void first.result.current.initiatePayment();
+        });
+
+        first.unmount();
+        renderHook(() => useJazzCashPayment(500, '03001234567', '123456'));
+
+        await act(async () => {
+            rejectTopUp(new Error('timeout of 95000ms exceeded'));
+        });
+
+        expect(useWalletModuleStore.getState().txnRefNo).toBeNull();
+        expect(useWalletModuleStore.getState().paymentUncertainReason).toBe('initiation_timeout');
+        expect(isJazzCashStatusPollingActive()).toBe(false);
+        expect(getTransactionStatusMock).not.toHaveBeenCalled();
     });
 });

@@ -4,12 +4,14 @@ import { topUp, getTransactionStatus } from '../api';
 import { getErrorMessage } from '@/lib/errors';
 import { TopUpRequest } from '../types';
 import {
-    INITIATION_UNCERTAIN_MESSAGE,
     MWALLET_TOPUP_TIMEOUT_MS,
+    type PaymentUncertainReason,
     isTopUpInitiationTimeout,
     pollFailureMessage,
     resolveInitiationAction,
     resolvePollAction,
+    resolveUncertainStatusMessage,
+    tickMpinCountdown,
 } from './jazzCashInitiation';
 
 export const JAZZCASH_PAYMENT_TIMEOUT_SECONDS = 180;
@@ -35,7 +37,8 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     const pollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const isActive = useRef(false);
-    const [initiationUncertain, setInitiationUncertain] = useState(false);
+    const [uncertainReason, setUncertainReason] = useState<PaymentUncertainReason | null>(null);
+    const paymentOutcomeUncertain = uncertainReason !== null;
 
     // --- Derived State for UI ---
 
@@ -43,14 +46,14 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     const isUrgentPhase = timeLeft <= JAZZCASH_URGENT_PHASE_SECONDS;
 
     // 2. Logic to hide the timer during the buffer, show it only for the urgent phase
-    const showTimer = status === 'processing' && isUrgentPhase;
+    const showTimer = status === 'processing' && isUrgentPhase && !paymentOutcomeUncertain;
 
     // 3. Dynamic Message based on the phase
     const statusMessage = useMemo(() => {
         if (status !== 'processing') return '';
 
-        if (initiationUncertain) {
-            return INITIATION_UNCERTAIN_MESSAGE;
+        if (uncertainReason) {
+            return resolveUncertainStatusMessage(uncertainReason);
         }
 
         if (!isUrgentPhase) {
@@ -58,22 +61,27 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         } else {
             return "Please hurry up and approve the payment!";
         }
-    }, [status, isUrgentPhase, initiationUncertain]);
+    }, [status, isUrgentPhase, uncertainReason]);
 
+
+    const clearCountdownTimer = useCallback(() => {
+        if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+        timerIntervalRef.current = null;
+    }, []);
 
     const clearAllTimers = useCallback(() => {
-        if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+        clearCountdownTimer();
         if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-        timerIntervalRef.current = null;
         pollTimeoutRef.current = null;
 
         if (abortControllerRef.current) {
             abortControllerRef.current.abort();
             abortControllerRef.current = null;
         }
-    }, []);
+    }, [clearCountdownTimer]);
 
     const handleSuccess = useCallback(() => {
+        setUncertainReason(null);
         clearAllTimers();
         setStatus('success');
         fetchBalance();
@@ -121,14 +129,30 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         pollTimeoutRef.current = setTimeout(tick, 1000);
     }, [pollOnce]);
 
+    const markPaymentOutcomeUncertain = useCallback((reason: PaymentUncertainReason) => {
+        clearCountdownTimer();
+        setUncertainReason(reason);
+        setTimeLeft(0);
+
+        const { txnRefNo: currentTxnRefNo } = useWalletModuleStore.getState();
+        if (currentTxnRefNo) {
+            startPolling();
+        }
+    }, [clearCountdownTimer, setTimeLeft, startPolling]);
+
     const initiatePayment = async () => {
         if (isActive.current) return;
+
+        const { status: currentFlowStatus } = useWalletModuleStore.getState();
+        if (currentFlowStatus === 'processing') {
+            return;
+        }
 
         abortControllerRef.current = new AbortController();
         isActive.current = true;
 
         reset();
-        setInitiationUncertain(false);
+        setUncertainReason(null);
 
         // IMMEDIATELY show the "Payment Request Sent" state
         setStatus('processing');
@@ -137,13 +161,12 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
 
         // Start countdown immediately
         timerIntervalRef.current = setInterval(() => {
-            setTimeLeft((prev: number) => {
-                if (prev <= 1) {
-                    handleFailure("Payment timed out. Please try again.");
-                    return 0;
-                }
-                return prev - 1;
-            });
+            const prev = useWalletModuleStore.getState().timeLeft;
+            const tick = tickMpinCountdown(prev);
+            setTimeLeft(tick.next);
+            if (tick.expired) {
+                markPaymentOutcomeUncertain('mpin_window_expired');
+            }
         }, 1000);
 
         try {
@@ -178,7 +201,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                     startPolling();
                     break;
                 case 'initiation_uncertain':
-                    setInitiationUncertain(true);
+                    markPaymentOutcomeUncertain('initiation_timeout');
                     break;
                 case 'failed':
                     handleFailure(initiationAction.message);
@@ -194,7 +217,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 return;
             }
             if (isTopUpInitiationTimeout(err)) {
-                setInitiationUncertain(true);
+                markPaymentOutcomeUncertain('initiation_timeout');
                 return;
             }
             handleFailure(getErrorMessage(err));
@@ -224,8 +247,8 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         errorMessage,
         initiatePayment,
         reset,
-        // New helper props for your UI
         statusMessage,
-        showTimer
+        showTimer,
+        paymentOutcomeUncertain,
     };
 };

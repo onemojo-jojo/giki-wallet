@@ -6,6 +6,7 @@ import {
     isTopUpInitiationTimeout,
     resolveInitiationAction,
     resolvePollAction,
+    tickMpinCountdown,
 } from './jazzCashInitiation';
 
 const baseResult = (overrides: Partial<TopUpResult>): TopUpResult => ({
@@ -67,5 +68,10 @@ describe('JazzCash MWallet initiation (issue #43)', () => {
     it('uses guidance that does not urge an immediate retry', () => {
         expect(INITIATION_UNCERTAIN_MESSAGE.toLowerCase()).not.toContain('try again');
         expect(INITIATION_UNCERTAIN_MESSAGE.toLowerCase()).toContain('do not submit another payment');
+    });
+
+    it('marks MPIN countdown expiry without implying payment failure', () => {
+        expect(tickMpinCountdown(2)).toEqual({ next: 1, expired: false });
+        expect(tickMpinCountdown(1)).toEqual({ next: 0, expired: true });
     });
 });

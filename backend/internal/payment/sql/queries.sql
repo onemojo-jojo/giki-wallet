@@ -33,6 +33,11 @@ LIMIT 1;
 SELECT * from giki_wallet.gateway_transactions
 WHERE txn_ref_no = $1;
 
+-- name: GetTransactionByTxnRefNoForUpdate :one
+SELECT * FROM giki_wallet.gateway_transactions
+WHERE txn_ref_no = $1
+FOR UPDATE;
+
 --- update polling status
 
 -- name: UpdatePollingStatus :one
@@ -205,3 +210,22 @@ SET status = 'FAILED',
 WHERE status IN ('PENDING', 'UNKNOWN')
   AND is_polling = FALSE
   AND created_at < NOW() - INTERVAL '24 hours';
+
+-- name: GetSuccessfulGatewayMissingDepositRefNos :many
+-- SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
+SELECT gt.txn_ref_no
+FROM giki_wallet.gateway_transactions gt
+WHERE gt.status = 'SUCCESS'
+  AND gt.created_at > NOW() - INTERVAL '90 days'
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.transactions t
+    WHERE t.type = 'JAZZCASH_DEPOSIT' AND t.reference_id = gt.txn_ref_no
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.jobs j
+    WHERE j.job_type = 'RECONCILE_PAYMENT'
+      AND j.status = 'PENDING'
+      AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
+  )
+ORDER BY gt.created_at ASC
+LIMIT 200;

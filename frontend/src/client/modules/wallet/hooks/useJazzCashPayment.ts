@@ -1,11 +1,10 @@
-import { useEffect, useCallback, useRef, useMemo, useState } from 'react';
+import { useEffect, useCallback, useRef, useMemo } from 'react';
 import { useWalletModuleStore } from '../store';
 import { topUp, getTransactionStatus } from '../api';
 import { getErrorMessage } from '@/lib/errors';
-import { TopUpRequest } from '../types';
+import { TopUpRequest, type PaymentUncertainReason } from '../types';
 import {
     MWALLET_TOPUP_TIMEOUT_MS,
-    type PaymentUncertainReason,
     isTopUpInitiationTimeout,
     pollFailureMessage,
     resolveInitiationAction,
@@ -29,16 +28,17 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         setTimeLeft,
         setTxnRefNo,
         setErrorMessage,
+        paymentUncertainReason,
+        setPaymentUncertainReason,
         fetchBalance,
-        resetPaymentState: reset
+        resetPaymentState,
     } = useWalletModuleStore();
 
     const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
     const pollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const isActive = useRef(false);
-    const [uncertainReason, setUncertainReason] = useState<PaymentUncertainReason | null>(null);
-    const paymentOutcomeUncertain = uncertainReason !== null;
+    const paymentOutcomeUncertain = paymentUncertainReason !== null;
 
     // --- Derived State for UI ---
 
@@ -52,8 +52,8 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     const statusMessage = useMemo(() => {
         if (status !== 'processing') return '';
 
-        if (uncertainReason) {
-            return resolveUncertainStatusMessage(uncertainReason);
+        if (paymentUncertainReason) {
+            return resolveUncertainStatusMessage(paymentUncertainReason);
         }
 
         if (!isUrgentPhase) {
@@ -61,7 +61,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         } else {
             return "Please hurry up and approve the payment!";
         }
-    }, [status, isUrgentPhase, uncertainReason]);
+    }, [status, isUrgentPhase, paymentUncertainReason]);
 
 
     const clearCountdownTimer = useCallback(() => {
@@ -81,19 +81,24 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     }, [clearCountdownTimer]);
 
     const handleSuccess = useCallback(() => {
-        setUncertainReason(null);
+        setPaymentUncertainReason(null);
         clearAllTimers();
         setStatus('success');
         fetchBalance();
-    }, [clearAllTimers, setStatus, fetchBalance]);
+    }, [clearAllTimers, setPaymentUncertainReason, setStatus, fetchBalance]);
 
     const handleFailure = useCallback((msg: string) => {
         if (msg === 'canceled' || msg === 'Canceled') return;
 
         clearAllTimers();
+        setPaymentUncertainReason(null);
         setStatus('failed');
         setErrorMessage(msg);
-    }, [clearAllTimers, setStatus, setErrorMessage]);
+    }, [clearAllTimers, setPaymentUncertainReason, setStatus, setErrorMessage]);
+
+    const safeReset = useCallback(() => {
+        resetPaymentState();
+    }, [resetPaymentState]);
 
     const pollOnce = useCallback(async (currentTxnRefNo: string) => {
         try {
@@ -131,14 +136,14 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
 
     const markPaymentOutcomeUncertain = useCallback((reason: PaymentUncertainReason) => {
         clearCountdownTimer();
-        setUncertainReason(reason);
+        setPaymentUncertainReason(reason);
         setTimeLeft(0);
 
         const { txnRefNo: currentTxnRefNo } = useWalletModuleStore.getState();
         if (currentTxnRefNo) {
             startPolling();
         }
-    }, [clearCountdownTimer, setTimeLeft, startPolling]);
+    }, [clearCountdownTimer, setPaymentUncertainReason, setTimeLeft, startPolling]);
 
     const initiatePayment = async () => {
         if (isActive.current) return;
@@ -151,8 +156,8 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         abortControllerRef.current = new AbortController();
         isActive.current = true;
 
-        reset();
-        setUncertainReason(null);
+        resetPaymentState();
+        setPaymentUncertainReason(null);
 
         // IMMEDIATELY show the "Payment Request Sent" state
         setStatus('processing');
@@ -238,15 +243,26 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
     }, [status, startPolling]);
 
     useEffect(() => {
-        return () => clearAllTimers();
-    }, [clearAllTimers]);
+        const { status: flowStatus, txnRefNo: existingRef } = useWalletModuleStore.getState();
+        if (flowStatus === 'processing' && existingRef) {
+            startPolling();
+        }
+
+        return () => {
+            clearCountdownTimer();
+            if (pollTimeoutRef.current) {
+                clearTimeout(pollTimeoutRef.current);
+                pollTimeoutRef.current = null;
+            }
+        };
+    }, [clearCountdownTimer, startPolling]);
 
     return {
         status,
         timeLeft,
         errorMessage,
         initiatePayment,
-        reset,
+        reset: safeReset,
         statusMessage,
         showTimer,
         paymentOutcomeUncertain,

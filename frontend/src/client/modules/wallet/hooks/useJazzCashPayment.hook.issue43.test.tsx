@@ -31,6 +31,7 @@ function seedWalletForm() {
         timeLeft: 120,
         txnRefNo: null,
         errorMessage: null,
+        paymentUncertainReason: null,
     });
 }
 

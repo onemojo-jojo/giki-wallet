@@ -1,5 +1,7 @@
 import type { TopUpResult } from '../api';
-import type { PaymentStatus } from '../types';
+import type { PaymentStatus, PaymentUncertainReason } from '../types';
+
+export type { PaymentUncertainReason };
 
 /** JazzCash HTTP client timeout (45s) plus a follow-up inquiry on initiation (up to 45s). */
 export const MWALLET_TOPUP_TIMEOUT_MS = 95_000;
@@ -9,8 +11,6 @@ export const INITIATION_UNCERTAIN_MESSAGE =
 
 export const MPIN_WINDOW_EXPIRED_UNCERTAIN_MESSAGE =
     'The JazzCash approval window has ended, but your payment may still be processing. Please wait and do not submit another payment.';
-
-export type PaymentUncertainReason = 'initiation_timeout' | 'mpin_window_expired';
 
 export function resolveUncertainStatusMessage(reason: PaymentUncertainReason): string {
     return reason === 'mpin_window_expired'

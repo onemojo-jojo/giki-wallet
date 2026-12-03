@@ -68,8 +68,8 @@ SELECT
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
         WHEN t.available_seats <= 0 THEN 'FULL'
         WHEN t.manual_status = 'CLOSED' THEN 'CLOSED'
-        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() >= (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute')) THEN 'CLOSED'
+        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END as status,
@@ -127,8 +127,8 @@ SELECT
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
         WHEN t.available_seats <= 0 THEN 'FULL'
         WHEN t.manual_status = 'CLOSED' THEN 'CLOSED'
-        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() >= (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute')) THEN 'CLOSED'
+        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END::TEXT as computed_status

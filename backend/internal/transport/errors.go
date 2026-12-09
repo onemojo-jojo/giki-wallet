@@ -23,8 +23,12 @@ var (
 
 	ErrQuotaExceeded        = errors.New("QUOTA_EXCEEDED", http.StatusConflict, "Weekly booking quota exceeded")
 	ErrNoQuotaPolicy        = errors.New("NO_QUOTA_POLICY", http.StatusInternalServerError, "No quota policy found for user role")
-	ErrInvalidPassengerName = errors.New("INVALID_PASSENGER_NAME", http.StatusBadRequest, "Passenger name is required")
-	ErrCancellationClosed   = errors.New("CANCELLATION_CLOSED", http.StatusConflict, "Cancellation window has closed")
+	ErrInvalidPassengerName       = errors.New("INVALID_PASSENGER_NAME", http.StatusBadRequest, "Passenger name is required")
+	ErrInvalidPassengerRelation   = errors.New("INVALID_PASSENGER_RELATION", http.StatusBadRequest, "Passenger relation is invalid")
+	ErrDependentBookingNotAllowed = errors.New("DEPENDENT_BOOKING_NOT_ALLOWED", http.StatusBadRequest, "Dependent bookings are not allowed for this role")
+	ErrInvalidTripStop            = errors.New("INVALID_TRIP_STOP", http.StatusBadRequest, "Pickup and dropoff must be valid stops on this trip")
+	ErrInvalidHoldCount           = errors.New("INVALID_HOLD_COUNT", http.StatusBadRequest, "Hold count must be at least 1")
+	ErrCancellationClosed         = errors.New("CANCELLATION_CLOSED", http.StatusConflict, "Cancellation window has closed")
 
 	ErrBusTypeMismatch = errors.New("BUS_TYPE_MISMATCH", http.StatusForbidden, "User role must match trip bus type")
 	ErrTripNotOpen     = errors.New("TRIP_NOT_OPEN", http.StatusConflict, "Trip is not open for booking")

@@ -979,6 +979,24 @@ func (q *Queries) GetTripPrice(ctx context.Context, id uuid.UUID) (int32, error)
 	return base_price, err
 }
 
+const getTripStopSequence = `-- name: GetTripStopSequence :one
+SELECT sequence_order
+FROM giki_transport.trip_stops
+WHERE trip_id = $1 AND stop_id = $2
+`
+
+type GetTripStopSequenceParams struct {
+	TripID uuid.UUID `json:"trip_id"`
+	StopID uuid.UUID `json:"stop_id"`
+}
+
+func (q *Queries) GetTripStopSequence(ctx context.Context, arg GetTripStopSequenceParams) (int32, error) {
+	row := q.db.QueryRow(ctx, getTripStopSequence, arg.TripID, arg.StopID)
+	var sequence_order int32
+	err := row.Scan(&sequence_order)
+	return sequence_order, err
+}
+
 const getTripsForExport = `-- name: GetTripsForExport :many
 SELECT
     t.id as trip_id,

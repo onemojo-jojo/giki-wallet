@@ -51,6 +51,11 @@ RETURNING id;
 INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order)
 VALUES ($1, $2, $3);
 
+-- name: GetTripStopSequence :one
+SELECT sequence_order
+FROM giki_transport.trip_stops
+WHERE trip_id = $1 AND stop_id = $2;
+
 -- name: GetTripsForWeekWithStops :many
 
 SELECT

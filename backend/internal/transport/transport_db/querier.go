@@ -52,6 +52,7 @@ type Querier interface {
 	GetTripForUpdate(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	GetTripInfoForExport(ctx context.Context, dollar_1 []uuid.UUID) ([]GetTripInfoForExportRow, error)
 	GetTripPrice(ctx context.Context, id uuid.UUID) (int32, error)
+	GetTripStopSequence(ctx context.Context, arg GetTripStopSequenceParams) (int32, error)
 	GetTripsForExport(ctx context.Context, dollar_1 []uuid.UUID) ([]GetTripsForExportRow, error)
 	GetTripsForWeekWithStops(ctx context.Context, arg GetTripsForWeekWithStopsParams) ([]GetTripsForWeekWithStopsRow, error)
 	GetUserEmailAndName(ctx context.Context, id uuid.UUID) (GetUserEmailAndNameRow, error)

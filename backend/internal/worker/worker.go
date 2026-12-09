@@ -112,7 +112,10 @@ func (w *JobWorker) StartStatusTicker(ctx context.Context) {
 				middleware.LogAppError(err, "Error pruning jobs")
 			}
 			if err := w.q.PruneExpiredTokens(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning tokens")
+				middleware.LogAppError(err, "Error pruning access tokens")
+			}
+			if err := w.q.PruneExpiredRefreshTokens(ctx); err != nil {
+				middleware.LogAppError(err, "Error pruning refresh tokens")
 			}
 		case <-reconcileTicker.C:
 			w.runReconciliationSweep(ctx)

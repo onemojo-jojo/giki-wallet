@@ -35,6 +35,20 @@ func openTestPool(t *testing.T, maxConns int32) *pgxpool.Pool {
 	return pool
 }
 
+func requireAcquiredConnsEventually(t *testing.T, pool *pgxpool.Pool, want int32, wait time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	var last int32
+	for time.Now().Before(deadline) {
+		last = pool.Stat().AcquiredConns()
+		if last == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("AcquiredConns()=%d want %d within %s", last, want, wait)
+}
+
 func TestCappedPoolQueryReleasesOnClose(t *testing.T) {
 	raw := openTestPool(t, 2)
 	capped := NewCapped(raw, DefaultAcquireTimeout)
@@ -116,7 +130,10 @@ func TestCappedPoolAcquireTimeoutClassified(t *testing.T) {
 	var appErr *commonerrors.AppError
 	require.True(t, errors.As(err, &appErr))
 	require.Equal(t, ErrDBPoolTimeout.Code, appErr.Code)
-	require.Equal(t, int32(0), raw.Stat().AcquiredConns())
+	require.Equal(t, int32(1), raw.Stat().AcquiredConns(), "only the intentional pool hold should remain checked out")
+
+	conn.Release()
+	requireAcquiredConnsEventually(t, raw, 0, 2*time.Second)
 }
 
 func TestCappedPoolRequestDeadlineClassified(t *testing.T) {
@@ -159,7 +176,7 @@ func TestCappedPoolExecClassifiesExecutionDeadline(t *testing.T) {
 	var appErr *commonerrors.AppError
 	require.True(t, errors.As(err, &appErr))
 	require.Equal(t, ErrRequestTimeout.Code, appErr.Code)
-	require.Equal(t, int32(0), raw.Stat().AcquiredConns())
+	requireAcquiredConnsEventually(t, raw, 0, 2*time.Second)
 }
 
 func TestCappedPoolQueryClassifiesExecutionDeadline(t *testing.T) {
@@ -170,12 +187,18 @@ func TestCappedPoolQueryClassifiesExecutionDeadline(t *testing.T) {
 	defer cancel()
 
 	rows, err := capped.Query(ctx, `SELECT pg_sleep(5)`)
-	require.Error(t, err)
+	if rows != nil {
+		defer rows.Close()
+	}
+	require.NoError(t, err)
+
+	rows.Next()
+	execErr := rows.Err()
+	require.Error(t, execErr)
 	var appErr *commonerrors.AppError
-	require.True(t, errors.As(err, &appErr))
+	require.True(t, errors.As(execErr, &appErr))
 	require.Equal(t, ErrRequestTimeout.Code, appErr.Code)
-	require.Equal(t, int32(0), raw.Stat().AcquiredConns())
-	rows.Close()
+	requireAcquiredConnsEventually(t, raw, 0, 2*time.Second)
 }
 
 func TestCappedPoolQueryErrorStillReleases(t *testing.T) {

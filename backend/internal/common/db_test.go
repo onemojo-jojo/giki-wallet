@@ -86,5 +86,22 @@ func TestWithTransactionPropagatesDBPoolTimeout(t *testing.T) {
 	var appErr *commonerrors.AppError
 	require.True(t, errors.As(err, &appErr))
 	require.Equal(t, dbpool.ErrDBPoolTimeout.Code, appErr.Code)
-	require.Equal(t, int32(0), raw.Stat().AcquiredConns())
+	require.Equal(t, int32(1), raw.Stat().AcquiredConns(), "failed Begin must not add a checkout beyond the intentional hold")
+
+	conn.Release()
+	requireDBAcquiredConnsEventually(t, raw, 0, 2*time.Second)
+}
+
+func requireDBAcquiredConnsEventually(t *testing.T, pool *pgxpool.Pool, want int32, wait time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(wait)
+	var last int32
+	for time.Now().Before(deadline) {
+		last = pool.Stat().AcquiredConns()
+		if last == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("AcquiredConns()=%d want %d within %s", last, want, wait)
 }

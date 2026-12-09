@@ -45,7 +45,7 @@ func ClassifyAcquireError(parent context.Context, err error) error {
 		return err
 	}
 
-	if errors.Is(parent.Err(), context.DeadlineExceeded) {
+	if parentRequestDeadlineExpired(parent) {
 		return commonerrors.Wrap(ErrRequestTimeout, err)
 	}
 
@@ -54,4 +54,18 @@ func ClassifyAcquireError(parent context.Context, err error) error {
 	}
 
 	return err
+}
+
+// parentRequestDeadlineExpired reports whether the parent request deadline has passed.
+// It checks the deadline timestamp as well as parent.Err() so request-timeout classification
+// does not lose to an acquisition-context race where err is already DeadlineExceeded.
+func parentRequestDeadlineExpired(parent context.Context) bool {
+	if errors.Is(parent.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	deadline, ok := parent.Deadline()
+	if !ok {
+		return false
+	}
+	return !time.Now().Before(deadline)
 }

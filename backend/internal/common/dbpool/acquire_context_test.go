@@ -58,6 +58,43 @@ func TestClassifyAcquireErrorPoolCap(t *testing.T) {
 	}
 }
 
+func TestParentRequestDeadlineExpiredByTimestamp(t *testing.T) {
+	deadline := time.Now().Add(-10 * time.Millisecond)
+	parent, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	if !parentRequestDeadlineExpired(parent) {
+		t.Fatal("expected parent to be expired by deadline timestamp")
+	}
+
+	err := ClassifyAcquireError(parent, context.DeadlineExceeded)
+	var appErr *commonerrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected AppError, got %v", err)
+	}
+	if appErr.Code != ErrRequestTimeout.Code {
+		t.Fatalf("code=%s want %s", appErr.Code, ErrRequestTimeout.Code)
+	}
+}
+
+func TestParentRequestDeadlineExpiredWhileParentStillValid(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+
+	if parentRequestDeadlineExpired(parent) {
+		t.Fatal("expected parent request deadline to still be valid")
+	}
+
+	err := ClassifyAcquireError(parent, context.DeadlineExceeded)
+	var appErr *commonerrors.AppError
+	if !errors.As(err, &appErr) {
+		t.Fatalf("expected AppError, got %v", err)
+	}
+	if appErr.Code != ErrDBPoolTimeout.Code {
+		t.Fatalf("code=%s want %s", appErr.Code, ErrDBPoolTimeout.Code)
+	}
+}
+
 func TestClassifyAcquireErrorPropagatesParentCanceled(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	cancel()

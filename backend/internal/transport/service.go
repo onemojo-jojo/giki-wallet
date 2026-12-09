@@ -318,7 +318,7 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			// Decrement seat
 			_, decErr := qtx.DecreaseTripSeat(ctx, req.TripID)
 			if decErr != nil {
-				if common.IsUniqueConstraintViolation(decErr) || strings.Contains(decErr.Error(), "available_seats") {
+				if common.IsUniqueConstraintViolation(decErr) || strings.Contains(decErr.Error(), "available_seats") || errors.Is(decErr, pgx.ErrNoRows) {
 					return ErrTripFull
 				}
 				return commonerrors.Wrap(commonerrors.ErrDatabase, decErr)
@@ -402,6 +402,9 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			// Use FOR UPDATE to lock holds first (consistent lock order with reaper to prevent deadlocks)
 			hold, err := qtx.GetHoldForUpdate(ctx, item.HoldID)
 			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrHoldExpired
+				}
 				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 			}
 			// Verify hold belongs to requesting user

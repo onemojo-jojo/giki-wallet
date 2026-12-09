@@ -24,7 +24,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 )
@@ -37,7 +37,7 @@ import (
 type Service struct {
 	q             *payment.Queries
 	walletS       *wallet.Service
-	dbPool        *pgxpool.Pool
+	dbPool        *dbpool.CappedPool
 	gatewayClient gateway.Gateway
 	rateLimiter   *RateLimiter
 	configS       *config_management.Service
@@ -60,7 +60,7 @@ type RateLimiter struct {
 // =============================================================================
 
 // NewService creates a new payment service
-func NewService(dbPool *pgxpool.Pool, gatewayClient gateway.Gateway, walletS *wallet.Service, rateLimiter *RateLimiter, configS *config_management.Service, appURL string, workerS workerEnqueuer) *Service {
+func NewService(dbPool *dbpool.CappedPool, gatewayClient gateway.Gateway, walletS *wallet.Service, rateLimiter *RateLimiter, configS *config_management.Service, appURL string, workerS workerEnqueuer) *Service {
 	return &Service{
 		q:             payment.New(dbPool),
 		dbPool:        dbPool,
@@ -110,6 +110,11 @@ func (rl *RateLimiter) Release() {
 // =============================================================================
 // PUBLIC SERVICE METHODS
 // =============================================================================
+
+// BeginTx starts a database transaction with capped pool acquisition.
+func (s *Service) BeginTx(ctx context.Context) (pgx.Tx, error) {
+	return s.dbPool.Begin(ctx)
+}
 
 func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*TopUpResult, error) {
 	idempotencyKey := payload.IdempotencyKey
@@ -613,7 +618,7 @@ func (s *Service) checkTransactionStatus(
 
 // startPollingForTransaction polls gateway for transaction status updates
 func (s *Service) startPollingForTransaction(txRefNo string) {
-	conn, err := s.dbPool.Acquire(context.Background())
+	conn, err := s.dbPool.Underlying().Acquire(context.Background())
 	if err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to acquire db connection for polling: %w", err)), "polling-"+txRefNo)
 		return

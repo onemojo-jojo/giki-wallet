@@ -17,16 +17,16 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 )
 
 type Service struct {
 	q            *wallet.Queries
-	dbPool       *pgxpool.Pool
+	dbPool       *dbpool.CappedPool
 	ledgerSecret string
 }
 
-func NewService(dbPool *pgxpool.Pool, ledgerSecret string) *Service {
+func NewService(dbPool *dbpool.CappedPool, ledgerSecret string) *Service {
 	return &Service{
 		q:            wallet.New(dbPool),
 		dbPool:       dbPool,

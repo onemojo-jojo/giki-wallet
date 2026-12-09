@@ -38,39 +38,36 @@ func HandleError(w http.ResponseWriter, err error, requestID string) {
 	LogAppError(err, requestID)
 
 	var appErr *errors.AppError
-	if std_errors.As(err, &appErr) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(appErr.StatusCode)
-
-		response := common.APIResponse{
-			Success: false,
-			Error: map[string]interface{}{
-				"code":    appErr.Code,
-				"message": appErr.Message,
-				"details": appErr.Details,
-			},
-			Meta: common.ResponseMeta{
-				RequestID: requestID,
-			},
-		}
-
-		_ = json.NewEncoder(w).Encode(response)
+	if resolved, ok := errors.ResolveForResponse(err); ok {
+		appErr = resolved
+	} else if std_errors.As(err, &appErr) {
+		writeAppError(w, appErr, requestID)
+		return
+	} else {
+		appErr = errors.ErrInternal
+		writeAppError(w, appErr, requestID)
 		return
 	}
 
-	appErr = errors.ErrInternal
+	writeAppError(w, appErr, requestID)
+}
+
+func writeAppError(w http.ResponseWriter, appErr *errors.AppError, requestID string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(appErr.StatusCode)
+
 	response := common.APIResponse{
 		Success: false,
-		Error: map[string]string{
+		Error: map[string]interface{}{
 			"code":    appErr.Code,
 			"message": appErr.Message,
+			"details": appErr.Details,
 		},
 		Meta: common.ResponseMeta{
 			RequestID: requestID,
 		},
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(appErr.StatusCode)
+
 	_ = json.NewEncoder(w).Encode(response)
 }
 

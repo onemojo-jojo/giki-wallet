@@ -23,19 +23,19 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/worker"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 	"golang.org/x/crypto/bcrypt"
 )
 
 type Service struct {
 	userQ     *user_db.Queries
 	authQ     *auth.Queries
-	dbPool    *pgxpool.Pool
+	dbPool    *dbpool.CappedPool
 	jobs      *worker.JobWorker
 	jwtSecret string
 }
 
-func NewService(dbPool *pgxpool.Pool, jwtSecret string, jobs *worker.JobWorker) *Service {
+func NewService(dbPool *dbpool.CappedPool, jwtSecret string, jobs *worker.JobWorker) *Service {
 	return &Service{
 		authQ:     auth.New(dbPool),
 		userQ:     user_db.New(dbPool),

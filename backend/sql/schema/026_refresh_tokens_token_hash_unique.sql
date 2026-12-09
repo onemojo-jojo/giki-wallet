@@ -9,6 +9,7 @@
 --   HAVING COUNT(*) > 1;
 
 -- Remove invalid index left by a failed CREATE INDEX CONCURRENTLY (no-op when missing or valid).
+-- +goose StatementBegin
 DO $$
 BEGIN
     IF EXISTS (
@@ -23,6 +24,7 @@ BEGIN
         EXECUTE 'DROP INDEX giki_wallet.idx_refresh_tokens_token_hash_unique';
     END IF;
 END $$;
+-- +goose StatementEnd
 
 CREATE UNIQUE INDEX CONCURRENTLY idx_refresh_tokens_token_hash_unique
 ON giki_wallet.refresh_tokens (token_hash);

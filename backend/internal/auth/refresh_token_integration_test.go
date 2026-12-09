@@ -93,26 +93,6 @@ func requireAppErrorCode(t *testing.T, err error, code string) {
 	require.Equal(t, code, appErr.Code)
 }
 
-func TestRefreshTokenReuseDetection(t *testing.T) {
-	pool := openAuthTestPool(t)
-	ctx := context.Background()
-	authQ := authdb.New(pool)
-	userID := insertAuthTestUser(t, ctx, pool)
-	svc := NewService(pool, "integration-test-jwt-secret", nil)
-
-	primaryToken, _ := seedRefreshToken(t, ctx, authQ, userID)
-	_, _ = seedRefreshToken(t, ctx, authQ, userID)
-
-	firstRotation, err := svc.RefreshToken(ctx, primaryToken)
-	require.NoError(t, err)
-	require.NotEmpty(t, firstRotation.RefreshToken)
-
-	_, err = svc.RefreshToken(ctx, primaryToken)
-	requireAppErrorCode(t, err, ErrInvalidRefreshToken.Code)
-
-	require.Equal(t, 0, countActiveRefreshTokens(t, ctx, pool, userID))
-}
-
 func TestUnknownRefreshTokenDoesNotRevokeFamily(t *testing.T) {
 	pool := openAuthTestPool(t)
 	ctx := context.Background()

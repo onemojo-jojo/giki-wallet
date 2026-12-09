@@ -48,6 +48,7 @@ INSERT INTO giki_transport.tickets (
     status, passenger_name, passenger_relation, price_paid
 )
 VALUES ($1, $2, COALESCE((SELECT MAX(serial_no) FROM giki_transport.tickets WHERE trip_id = $1), 0) + 1, $3, $4, $5, 'CONFIRMED', $6, $7, $8)
+ON CONFLICT (trip_id, ticket_code) DO NOTHING
 RETURNING id, serial_no, price_paid
 `
 

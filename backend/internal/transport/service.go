@@ -460,7 +460,7 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			var finalCode string
 
 			for range 5 {
-				code := GenerateRandomCode()
+				code := ticketCodeForConfirm()
 				ticketRow, bookingErr = qtx.ConfirmBookingWithDetails(ctx, transport_db.ConfirmBookingWithDetailsParams{
 					TripID:            hold.TripID,
 					UserID:            userID,
@@ -477,9 +477,12 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 					break
 				}
 
-				if !common.IsUniqueConstraintViolation(bookingErr) {
-					return commonerrors.Wrap(commonerrors.ErrDatabase, bookingErr)
+				// ON CONFLICT DO NOTHING yields no row when (trip_id, ticket_code) already exists.
+				if errors.Is(bookingErr, pgx.ErrNoRows) {
+					continue
 				}
+
+				return commonerrors.Wrap(commonerrors.ErrDatabase, bookingErr)
 			}
 
 			if bookingErr != nil {
@@ -822,6 +825,16 @@ func (s *Service) GetUserTickets(ctx context.Context, userID uuid.UUID) ([]MyTic
 		return nil, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 	return mapDBTicketsToResponse(rows), nil
+}
+
+// confirmTicketCodeGen is set by integration tests to deterministically exercise code collisions.
+var confirmTicketCodeGen func() string
+
+func ticketCodeForConfirm() string {
+	if confirmTicketCodeGen != nil {
+		return confirmTicketCodeGen()
+	}
+	return GenerateRandomCode()
 }
 
 func GenerateRandomCode() string {

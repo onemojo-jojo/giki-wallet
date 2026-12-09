@@ -8,15 +8,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/audit/audit_db"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 )
 
 type Service struct {
-	db      *pgxpool.Pool
+	db      *dbpool.CappedPool
 	queries *audit_db.Queries
 }
 
-func NewService(db *pgxpool.Pool) *Service {
+func NewService(db *dbpool.CappedPool) *Service {
 	return &Service{
 		db:      db,
 		queries: audit_db.New(db),

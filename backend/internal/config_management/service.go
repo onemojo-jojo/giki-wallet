@@ -6,7 +6,7 @@ import (
 
 	config "github.com/hash-walker/giki-wallet/internal/config_management/config_db"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 )
 
 const (
@@ -17,7 +17,7 @@ type Service struct {
 	q *config.Queries
 }
 
-func NewService(dbPool *pgxpool.Pool) *Service {
+func NewService(dbPool *dbpool.CappedPool) *Service {
 	s := &Service{
 		q: config.New(dbPool),
 	}

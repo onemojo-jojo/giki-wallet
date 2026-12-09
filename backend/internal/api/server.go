@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/hash-walker/giki-wallet/internal/audit"
@@ -58,7 +59,16 @@ func NewServer(
 	}
 }
 
-func (s *Server) MountRoutes() {
+const (
+	defaultRequestDeadline     = 30 * time.Second
+	paymentTopUpDeadline       = 120 * time.Second
+	paymentStatusDeadline      = 45 * time.Second
+	paymentCallbackDeadline    = 90 * time.Second
+	adminGatewayVerifyDeadline = 90 * time.Second
+)
+
+// MountRoutes registers handlers and cooperative per-route request deadlines.
+func (s *Server) MountRoutes(appURL string) {
 
 	r := s.Router
 
@@ -78,58 +88,71 @@ func (s *Server) MountRoutes() {
 		}
 	})
 
-	r.Post("/auth/register", s.User.HandlerRegister)
-
-	// Login rate limit: raised for campus NAT (all users share one IP).
-	r.With(middleware.RateLimit(50, 200)).Post("/auth/signin", s.Auth.Login)
-
-	r.Post("/auth/refresh", s.Auth.RefreshToken)
-	r.Post("/auth/signout", s.Auth.Logout)
-	r.Get("/auth/verify", s.Auth.VerifyEmail)
-	r.With(middleware.RateLimit(10, 50)).Post("/auth/forgot-password", s.Auth.ForgotPassword)
-	r.With(middleware.RateLimit(10, 50)).Post("/auth/reset-password", s.Auth.ResetPassword)
-	r.With(s.Auth.Authenticate).Get("/auth/me", s.Auth.Me)
-	r.With(s.Auth.Authenticate).Get("/auth/me", s.Auth.Me)
-
-	r.With(s.Auth.Authenticate).Post("/feedback", s.Feedback.CreateFeedback)
-
 	r.Route("/payment", func(r chi.Router) {
-		r.Group(func(r chi.Router) {
+		r.With(middleware.RequestDeadline(paymentStatusDeadline)).Get("/page/{txnRefNo}", s.Payment.CardPaymentPage)
+
+		r.With(middleware.RequestDeadline(paymentStatusDeadline)).Group(func(r chi.Router) {
 			r.Use(s.Auth.Authenticate)
-			r.Post("/topup", s.Payment.TopUp)
 			r.Get("/status/{txnRefNo}", s.Payment.CheckStatus)
 			r.Get("/limit", s.Config.GetMaxTopUpLimit)
 		})
-		// Make this public so window.location.assign can access it without headers
-		r.Get("/page/{txnRefNo}", s.Payment.CardPaymentPage)
-	})
 
-	r.Post("/booking/payment/response", s.Payment.CardCallBack)
-	r.Post("/booking/payment/response/", s.Payment.CardCallBack)
-
-	r.Route("/transport", func(r chi.Router) {
-
-		r.Get("/weekly-summary", s.Transport.HandleWeeklyTrips)
-		r.Get("/routes", s.Transport.ListRoutes)
-
-		r.Group(func(r chi.Router) {
+		r.With(middleware.RequestDeadline(paymentTopUpDeadline)).Group(func(r chi.Router) {
 			r.Use(s.Auth.Authenticate)
-			r.Get("/quota", s.Transport.GetQuota)
-			r.Post("/holds", s.Transport.HoldSeats)
-			r.Get("/holds/active", s.Transport.GetActiveHolds)
-			r.Delete("/holds/active", s.Transport.ReleaseAllActiveHolds)
-			r.Get("/tickets", s.Transport.GetUserTickets)
-			r.Delete("/tickets/{ticket_id}", s.Transport.CancelTicket)
-			r.Post("/confirm", s.Transport.ConfirmBatch)
+			r.Post("/topup", s.Payment.TopUp)
 		})
 	})
 
-	r.Route("/wallet", func(r chi.Router) {
-		r.Use(s.Auth.Authenticate)
-		r.Get("/balance", s.Wallet.GetBalance)
-		r.Get("/history", s.Wallet.GetHistory)
+	callbackDeadline := middleware.RequestDeadline(paymentCallbackDeadline, middleware.WithRedirectPending())
+	r.With(middleware.WithPaymentAppURL(appURL), callbackDeadline).Post("/booking/payment/response", s.Payment.CardCallBack)
+	r.With(middleware.WithPaymentAppURL(appURL), callbackDeadline).Post("/booking/payment/response/", s.Payment.CardCallBack)
+
+	r.Route("/admin", func(r chi.Router) {
+		r.Use(s.Auth.RequireLogin("/admin/signin"))
+		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
+		r.With(middleware.RequestDeadline(adminGatewayVerifyDeadline)).Post("/transactions/gateway/{txnRefNo}/verify", s.Payment.VerifyGatewayTransaction)
 	})
 
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.RequestDeadline(defaultRequestDeadline))
+
+		r.Post("/auth/register", s.User.HandlerRegister)
+		r.With(middleware.RateLimit(50, 200)).Post("/auth/signin", s.Auth.Login)
+		r.Post("/auth/refresh", s.Auth.RefreshToken)
+		r.Post("/auth/signout", s.Auth.Logout)
+		r.Get("/auth/verify", s.Auth.VerifyEmail)
+		r.With(middleware.RateLimit(10, 50)).Post("/auth/forgot-password", s.Auth.ForgotPassword)
+		r.With(middleware.RateLimit(10, 50)).Post("/auth/reset-password", s.Auth.ResetPassword)
+		r.With(s.Auth.Authenticate).Get("/auth/me", s.Auth.Me)
+		r.With(s.Auth.Authenticate).Post("/feedback", s.Feedback.CreateFeedback)
+
+		r.Route("/transport", func(r chi.Router) {
+			r.Get("/weekly-summary", s.Transport.HandleWeeklyTrips)
+			r.Get("/routes", s.Transport.ListRoutes)
+
+			r.Group(func(r chi.Router) {
+				r.Use(s.Auth.Authenticate)
+				r.Get("/quota", s.Transport.GetQuota)
+				r.Post("/holds", s.Transport.HoldSeats)
+				r.Get("/holds/active", s.Transport.GetActiveHolds)
+				r.Delete("/holds/active", s.Transport.ReleaseAllActiveHolds)
+				r.Get("/tickets", s.Transport.GetUserTickets)
+				r.Delete("/tickets/{ticket_id}", s.Transport.CancelTicket)
+				r.Post("/confirm", s.Transport.ConfirmBatch)
+			})
+		})
+
+		r.Route("/wallet", func(r chi.Router) {
+			r.Use(s.Auth.Authenticate)
+			r.Get("/balance", s.Wallet.GetBalance)
+			r.Get("/history", s.Wallet.GetHistory)
+		})
+
+		s.mountAdminRoutes(r)
+	})
+}
+
+func (s *Server) mountAdminRoutes(r chi.Router) {
 	r.Route("/admin", func(r chi.Router) {
 		r.Use(s.Auth.RequireLogin("/admin/signin"))
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
@@ -175,7 +198,6 @@ func (s *Server) MountRoutes() {
 			r.Get("/", s.Payment.ListGatewayTransactions)
 			r.Get("/export", s.Payment.HandleExportGatewayTransactions)
 			r.Get("/{txnRefNo}/logs", s.Payment.GetTransactionAuditLogs)
-			r.Post("/{txnRefNo}/verify", s.Payment.VerifyGatewayTransaction)
 		})
 
 		r.Route("/finance", func(r chi.Router) {

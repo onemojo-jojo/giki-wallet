@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -11,19 +12,20 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	worker "github.com/hash-walker/giki-wallet/internal/worker/worker_db"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
+	"github.com/jackc/pgx/v5"
 )
 
 type JobWorker struct {
 	q              *worker.Queries
-	dbPool         *pgxpool.Pool
+	dbPool         *dbpool.CappedPool
 	mailer         *mailer.GraphSender
 	lastHeartbeat  time.Time
 	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
 	staleFetcher   func(ctx context.Context) []string
 }
 
-func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
+func NewWorker(dbPool *dbpool.CappedPool, mailer *mailer.GraphSender) *JobWorker {
 	return &JobWorker{
 		q:             worker.New(dbPool),
 		dbPool:        dbPool,
@@ -150,6 +152,10 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 func (w *JobWorker) processNextJob(ctx context.Context) {
 	job, err := w.q.FetchNextJob(ctx)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return
+		}
+		log.Printf("[worker] FetchNextJob failed: %v", err)
 		return
 	}
 

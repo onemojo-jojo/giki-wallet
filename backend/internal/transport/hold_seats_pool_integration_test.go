@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -46,7 +47,7 @@ func TestHoldSeatsDoesNotNeedSecondPoolConnection(t *testing.T) {
 	require.Equal(t, int32(holdSeatsCallers), testPool.Stat().MaxConns())
 
 	loc := mustKarachi(t)
-	svc := NewService(testPool, nil, nil, loc)
+	svc := NewService(dbpool.NewCapped(testPool, dbpool.DefaultAcquireTimeout), nil, nil, loc)
 
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer seedCancel()

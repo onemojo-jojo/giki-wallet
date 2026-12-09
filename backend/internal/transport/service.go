@@ -22,21 +22,21 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/worker"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 )
 
 type Service struct {
 	q      *transport_db.Queries
 	wallet *wallet.Service
 	worker *worker.JobWorker
-	dbPool *pgxpool.Pool
+	dbPool *dbpool.CappedPool
 
 	dashboardCache map[string]tripCacheEntry
 	cacheMutex     sync.RWMutex
 	loc            *time.Location
 }
 
-func NewService(dbPool *pgxpool.Pool, walletService *wallet.Service, worker *worker.JobWorker, loc *time.Location) *Service {
+func NewService(dbPool *dbpool.CappedPool, walletService *wallet.Service, worker *worker.JobWorker, loc *time.Location) *Service {
 	return &Service{
 		q:              transport_db.New(dbPool),
 		wallet:         walletService,

@@ -26,7 +26,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -34,10 +34,10 @@ type Service struct {
 	userQ   *user_db.Queries
 	workerQ *worker_db.Queries
 	jobs    *worker.JobWorker
-	dbPool  *pgxpool.Pool
+	dbPool  *dbpool.CappedPool
 }
 
-func NewService(dbPool *pgxpool.Pool, jobs *worker.JobWorker) *Service {
+func NewService(dbPool *dbpool.CappedPool, jobs *worker.JobWorker) *Service {
 	return &Service{
 		userQ:   user_db.New(dbPool),
 		workerQ: worker_db.New(dbPool),

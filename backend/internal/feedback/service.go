@@ -6,15 +6,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/feedback/feedback_db"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 )
 
 type Service struct {
 	feedbackQ *feedback_db.Queries
-	dbPool    *pgxpool.Pool
+	dbPool    *dbpool.CappedPool
 }
 
-func NewService(dbPool *pgxpool.Pool) *Service {
+func NewService(dbPool *dbpool.CappedPool) *Service {
 	return &Service{
 		feedbackQ: feedback_db.New(dbPool),
 		dbPool:    dbPool,

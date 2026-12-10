@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,10 +257,19 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		qtx := s.q.WithTx(tx)
 
-		if _, lockErr := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", userID.String()); lockErr != nil {
-			return commonerrors.Wrap(commonerrors.ErrDatabase, lockErr)
+		if err := lockTripAdvisories(ctx, tx, []uuid.UUID{req.TripID}); err != nil {
+			return err
+		}
+		if err := lockUserAdvisory(ctx, tx, userID); err != nil {
+			return err
 		}
 
+		if _, tripErr := qtx.GetTripForUpdate(ctx, req.TripID); tripErr != nil {
+			if errors.Is(tripErr, pgx.ErrNoRows) {
+				return ErrTripNotFound
+			}
+			return commonerrors.Wrap(commonerrors.ErrDatabase, tripErr)
+		}
 		trip, tripErr := qtx.GetTrip(ctx, req.TripID)
 		if tripErr != nil {
 			if errors.Is(tripErr, pgx.ErrNoRows) {
@@ -272,10 +282,11 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			if !strings.EqualFold(trip.BusType, userRole) {
 				return ErrBusTypeMismatch
 			}
-
-			if trip.ComputedStatus != "OPEN" {
+			if !tripIsBookableForRole(userRole, trip.ComputedStatus) {
 				return ErrTripNotOpen
 			}
+		} else if !tripIsBookableForRole(userRole, trip.ComputedStatus) {
+			return ErrTripNotOpen
 		}
 
 		rule, quotaErr := qtx.GetQuotaRule(ctx, transport_db.GetQuotaRuleParams{
@@ -365,62 +376,110 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 
 	shouldChargeWallet := strings.ToUpper(userRole) == "STUDENT" || strings.ToUpper(userRole) == "EMPLOYEE"
 
+	if shouldChargeWallet {
+		if err := s.wallet.EnsurePersonalWallet(ctx, userID); err != nil {
+			return nil, err
+		}
+		if _, err := s.wallet.EnsureSystemWallet(ctx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue); err != nil {
+			return nil, err
+		}
+	}
+
 	var emailDetails []worker.TicketDetail
 	var totalPrice int
 
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		qtx := s.q.WithTx(tx)
 
-		if _, lockErr := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", userID.String()); lockErr != nil {
-			return commonerrors.Wrap(commonerrors.ErrDatabase, lockErr)
+		uniqueTripIDs := make(map[uuid.UUID]struct{})
+		for _, item := range items {
+			holdPeek, peekErr := qtx.GetHold(ctx, item.HoldID)
+			if peekErr != nil {
+				if errors.Is(peekErr, pgx.ErrNoRows) {
+					return ErrHoldExpired
+				}
+				return commonerrors.Wrap(commonerrors.ErrDatabase, peekErr)
+			}
+			uniqueTripIDs[holdPeek.TripID] = struct{}{}
+		}
+
+		sortedTripIDs := collectSortedTripIDsFromSet(uniqueTripIDs)
+		if err := lockTripAdvisories(ctx, tx, sortedTripIDs); err != nil {
+			return err
+		}
+		if TestHookAfterTripAdvisories != nil {
+			TestHookAfterTripAdvisories(sortedTripIDs)
+		}
+		if err := lockUserAdvisory(ctx, tx, userID); err != nil {
+			return err
+		}
+
+		for _, tripID := range collectSortedTripIDsFromSet(uniqueTripIDs) {
+			if _, tripErr := qtx.GetTripForUpdate(ctx, tripID); tripErr != nil {
+				if errors.Is(tripErr, pgx.ErrNoRows) {
+					return ErrTripNotFound
+				}
+				return commonerrors.Wrap(commonerrors.ErrDatabase, tripErr)
+			}
+			if TestHookAfterTripRowForUpdate != nil {
+				TestHookAfterTripRowForUpdate(tripID)
+			}
+			tripLocked, tripErr := qtx.GetTrip(ctx, tripID)
+			if tripErr != nil {
+				return commonerrors.Wrap(commonerrors.ErrDatabase, tripErr)
+			}
+			if !tripIsBookableForRole(userRole, tripLocked.ComputedStatus) {
+				return ErrTripNotOpen
+			}
+			tripCache[tripID] = tripLocked
 		}
 
 		var err error
 
-		var userWalletID, revenueWalletID uuid.UUID
-		if shouldChargeWallet {
-			userWallet, err := s.wallet.GetOrCreateWallet(ctx, tx, userID)
-			if err != nil {
-				return err
-			}
-			userWalletID = userWallet.ID
-
-			revWalletID, err := s.wallet.GetSystemWalletByName(ctx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue)
-			if err != nil {
-				return err
-			}
-			revenueWalletID = revWalletID
-
-			if _, err := s.wallet.GetWalletForUpdate(ctx, tx, revenueWalletID); err != nil {
-				return commonerrors.Wrap(wallet.ErrDatabase, err)
-			}
-		}
-
 		holds := make([]transport_db.GikiTransportTripHold, len(items))
-		uniqueTripIDs := make(map[uuid.UUID]struct{})
-		for i, item := range items {
-			// Use FOR UPDATE to lock holds first (consistent lock order with reaper to prevent deadlocks)
-			hold, err := qtx.GetHoldForUpdate(ctx, item.HoldID)
-			if err != nil {
-				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		sortedHoldIndices := make([]int, len(items))
+		for i := range items {
+			sortedHoldIndices[i] = i
+		}
+		sort.Slice(sortedHoldIndices, func(i, j int) bool {
+			return items[sortedHoldIndices[i]].HoldID.String() < items[sortedHoldIndices[j]].HoldID.String()
+		})
+		for _, idx := range sortedHoldIndices {
+			item := items[idx]
+			hold, holdErr := qtx.GetHoldForUpdate(ctx, item.HoldID)
+			if holdErr != nil {
+				return commonerrors.Wrap(commonerrors.ErrDatabase, holdErr)
 			}
-			// Verify hold belongs to requesting user
 			if hold.UserID != userID {
 				return commonerrors.ErrUnauthorized
 			}
-			holds[i] = hold
-			uniqueTripIDs[hold.TripID] = struct{}{}
+			if time.Now().After(hold.ExpiresAt) {
+				return ErrHoldExpired
+			}
+			holds[idx] = hold
 		}
 
-		sortedTripIDs := make([]uuid.UUID, 0, len(uniqueTripIDs))
-		for id := range uniqueTripIDs {
-			sortedTripIDs = append(sortedTripIDs, id)
-		}
-		common.SortUUIDs(sortedTripIDs)
-
-		for _, tripID := range sortedTripIDs {
-			if _, err := qtx.GetTripForUpdate(ctx, tripID); err != nil {
-				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		var userWalletID, revenueWalletID uuid.UUID
+		if shouldChargeWallet {
+			userWalletID, err = s.wallet.GetWalletIDByUserIDInTx(ctx, tx, userID)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return wallet.ErrWalletNotFound
+				}
+				return err
+			}
+			revenueWalletID, err = s.wallet.RequireSystemWalletInTx(ctx, tx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue)
+			if err != nil {
+				return err
+			}
+			if TestHookBeforeConfirmBatchWalletLock != nil {
+				TestHookBeforeConfirmBatchWalletLock()
+			}
+			if err := s.wallet.LockWalletsForUpdate(ctx, tx, []uuid.UUID{userWalletID, revenueWalletID}); err != nil {
+				return err
+			}
+			if TestHookAfterConfirmBatchWalletLock != nil {
+				TestHookAfterConfirmBatchWalletLock()
 			}
 		}
 
@@ -493,7 +552,7 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			}
 
 			if shouldChargeWallet && price > 0 {
-				err := s.wallet.ExecuteTransaction(
+				err := s.wallet.ApplyDoubleEntryTransaction(
 					ctx,
 					tx,
 					userWalletID,
@@ -533,8 +592,10 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 		return nil, err
 	}
 
-	bgCtx := context.Background()
-	_ = s.enqueueTicketConfirmationJob(bgCtx, userID, emailDetails, totalPrice)
+	if s.worker != nil {
+		bgCtx := context.Background()
+		_ = s.enqueueTicketConfirmationJob(bgCtx, userID, emailDetails, totalPrice)
+	}
 
 	return &ConfirmBatchResponse{Tickets: tickets}, nil
 }
@@ -717,13 +778,42 @@ func (s *Service) ReleaseAllHolds(ctx context.Context, userID uuid.UUID) error {
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		qtx := s.q.WithTx(tx)
 
-		tripIDs, err := qtx.DeleteAllActiveHoldsByUserID(ctx, userID)
+		activeHoldsPeek, err := qtx.ListActiveHoldsByUser(ctx, userID)
 		if err != nil {
 			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
+		tripSet := make(map[uuid.UUID]struct{}, len(activeHoldsPeek))
+		for _, hold := range activeHoldsPeek {
+			tripSet[hold.TripID] = struct{}{}
+		}
+		if len(activeHoldsPeek) == 0 {
+			return nil
+		}
 
-		for _, tripID := range tripIDs {
-			if err = qtx.IncrementTripSeat(ctx, tripID); err != nil {
+		if err := lockTripAdvisories(ctx, tx, collectSortedTripIDsFromSet(tripSet)); err != nil {
+			return err
+		}
+		if err := lockUserAdvisory(ctx, tx, userID); err != nil {
+			return err
+		}
+		for _, tripID := range collectSortedTripIDsFromSet(tripSet) {
+			if _, err := qtx.GetTripForUpdate(ctx, tripID); err != nil {
+				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+			}
+			if TestHookAfterReleaseAllHoldsTripRowForUpdate != nil {
+				TestHookAfterReleaseAllHoldsTripRowForUpdate(tripID)
+			}
+		}
+
+		activeHolds, err := qtx.ListActiveHoldsByUserForUpdate(ctx, userID)
+		if err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+		for _, hold := range activeHolds {
+			if err := qtx.IncrementTripSeat(ctx, hold.TripID); err != nil {
+				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+			}
+			if err := qtx.DeleteHold(ctx, hold.ID); err != nil {
 				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 			}
 		}
@@ -740,10 +830,43 @@ func (s *Service) ReleaseAllHolds(ctx context.Context, userID uuid.UUID) error {
 
 func (s *Service) CancelTicketWithRole(ctx context.Context, requestingUserID uuid.UUID, ticketID uuid.UUID, userRole string) error {
 
+	if strings.ToUpper(userRole) == "STUDENT" || strings.ToUpper(userRole) == "EMPLOYEE" {
+		if err := s.wallet.EnsurePersonalWallet(ctx, requestingUserID); err != nil {
+			return err
+		}
+		if _, err := s.wallet.EnsureSystemWallet(ctx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue); err != nil {
+			return err
+		}
+	}
+
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		qtx := s.q.WithTx(tx)
 
-		ticket, err := qtx.GetTicketForCancellation(ctx, ticketID)
+		peek, err := qtx.GetTicketForCancellation(ctx, ticketID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrCancellationClosed
+			}
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		if err := lockTripAdvisories(ctx, tx, []uuid.UUID{peek.TripID}); err != nil {
+			return err
+		}
+		if TestHookAfterTripAdvisories != nil {
+			TestHookAfterTripAdvisories([]uuid.UUID{peek.TripID})
+		}
+		if err := lockUserAdvisory(ctx, tx, requestingUserID); err != nil {
+			return err
+		}
+		if _, err := qtx.GetTripForUpdate(ctx, peek.TripID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+		if TestHookAfterTripRowForUpdate != nil {
+			TestHookAfterTripRowForUpdate(peek.TripID)
+		}
+
+		ticket, err := qtx.GetTicketForCancellationForUpdate(ctx, ticketID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrCancellationClosed
@@ -758,43 +881,40 @@ func (s *Service) CancelTicketWithRole(ctx context.Context, requestingUserID uui
 			refundAmount := ticket.BasePrice
 
 			if refundAmount > 0 {
-				// SAFETY CHECK: Verify that a corresponding TRANSPORT_BOOKING debit exists
-				// before issuing a refund. This prevents crediting money that was never debited
-				// (e.g., due to race conditions or partial failures).
-				debitExists, verifyErr := s.wallet.VerifyBookingDebitExists(ctx, ticketID.String())
+				debitExists, verifyErr := s.wallet.VerifyBookingDebitExistsInTx(ctx, tx, ticketID.String())
 				if verifyErr != nil {
 					return commonerrors.Wrap(commonerrors.ErrDatabase, verifyErr)
 				}
 
 				if !debitExists {
-					middleware.LogAppError(
-						fmt.Errorf("ALERT: cancel requested for ticket %s but no TRANSPORT_BOOKING debit found, skipping refund", ticketID),
-						"cancel-ticket-no-debit",
-					)
-				} else {
-					userWallet, err := s.wallet.GetOrCreateWallet(ctx, tx, ticket.UserID)
-					if err != nil {
-						return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-					}
-
-					revenueWalletID, err := s.wallet.GetSystemWalletByName(ctx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue)
-					if err != nil {
-						return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-					}
-
-					err = s.wallet.ExecuteTransaction(
-						ctx,
-						tx,
-						revenueWalletID,
-						userWallet.ID,
-						int64(refundAmount),
-						"REFUND",
-						ticketID.String(),
-						"Trip cancellation refund",
-					)
-					if err != nil {
-						return ErrRefundFailed
-					}
+					return ErrMissingBookingDebit
+				}
+				revenueWalletID, revErr := s.wallet.RequireSystemWalletInTx(ctx, tx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue)
+				if revErr != nil {
+					return revErr
+				}
+				walletMap, resolveErr := s.wallet.ResolvePersonalWalletIDsOrMissing(ctx, tx, []uuid.UUID{ticket.UserID})
+				if resolveErr != nil {
+					return resolveErr
+				}
+				userWalletID := walletMap[ticket.UserID]
+				if TestHookBeforeCancelTicketWalletLock != nil {
+					TestHookBeforeCancelTicketWalletLock()
+				}
+				if lockErr := s.wallet.LockWalletsForUpdate(ctx, tx, []uuid.UUID{revenueWalletID, userWalletID}); lockErr != nil {
+					return lockErr
+				}
+				if applyErr := s.wallet.ApplyDoubleEntryTransaction(
+					ctx,
+					tx,
+					revenueWalletID,
+					userWalletID,
+					int64(refundAmount),
+					"REFUND",
+					ticketID.String(),
+					"Trip cancellation refund",
+				); applyErr != nil {
+					return ErrRefundFailed
 				}
 			}
 		}
@@ -1020,6 +1140,9 @@ func (s *Service) AdminGetTickets(ctx context.Context, startDate, endDate time.T
 // =============================================================================
 
 func (s *Service) UpdateTripManualStatus(ctx context.Context, tripID uuid.UUID, manualStatus string) error {
+	if strings.EqualFold(strings.TrimSpace(manualStatus), "CANCELLED") {
+		return ErrManualCancelNotAllowed
+	}
 	return s.q.UpdateTripManualStatus(ctx, transport_db.UpdateTripManualStatusParams{
 		ID:           tripID,
 		ManualStatus: common.StringToText(manualStatus),
@@ -1027,82 +1150,11 @@ func (s *Service) UpdateTripManualStatus(ctx context.Context, tripID uuid.UUID, 
 }
 
 func (s *Service) BatchUpdateTripManualStatus(ctx context.Context, tripIDs []uuid.UUID, manualStatus string) error {
+	if strings.EqualFold(strings.TrimSpace(manualStatus), "CANCELLED") {
+		return ErrManualCancelNotAllowed
+	}
 	return s.q.BatchUpdateTripManualStatus(ctx, transport_db.BatchUpdateTripManualStatusParams{
 		Column1:      tripIDs,
 		ManualStatus: common.StringToText(manualStatus),
 	})
-}
-
-func (s *Service) CancelTrip(ctx context.Context, tripID uuid.UUID) error {
-	var notifications []worker.TicketCancelledPayload
-
-	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
-		qtx := s.q.WithTx(tx)
-
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "trip-cancel:"+tripID.String()); err != nil {
-			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-		}
-
-		tickets, err := qtx.GetConfirmedTicketsForTrip(ctx, tripID)
-		if err != nil {
-			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-		}
-
-		for _, ticket := range tickets {
-			// Safety: only refund if a debit was actually recorded for this ticket
-			debitExists, verifyErr := s.wallet.VerifyBookingDebitExists(ctx, ticket.TicketID.String())
-			if verifyErr != nil {
-				return commonerrors.Wrap(commonerrors.ErrDatabase, verifyErr)
-			}
-
-			if debitExists {
-				err := s.wallet.RefundTicket(
-					ctx, tx,
-					ticket.UserID,
-					int64(ticket.BasePrice),
-					ticket.TicketID.String(),
-					fmt.Sprintf("Refund for cancelled trip %s", ticket.RouteName),
-				)
-				if err != nil {
-					return commonerrors.Wrap(ErrRefundFailed, err)
-				}
-			}
-
-			userEmailInfo, err := s.q.GetUserEmailAndName(ctx, ticket.UserID)
-			if err == nil {
-				notifications = append(notifications, worker.TicketCancelledPayload{
-					Email:        userEmailInfo.Email,
-					UserName:     userEmailInfo.Name,
-					TicketCode:   ticket.TicketCode,
-					RouteName:    ticket.RouteName,
-					RefundAmount: int(ticket.BasePrice / 100),
-					Reason:       "Administrative Cancellation",
-				})
-			}
-		}
-
-		if err := qtx.CancelTicketsByTripID(ctx, tripID); err != nil {
-			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-		}
-
-		if err := qtx.UpdateTripManualStatus(ctx, transport_db.UpdateTripManualStatusParams{
-			ID:           tripID,
-			ManualStatus: common.StringToText("CANCELLED"),
-		}); err != nil {
-			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	for _, notification := range notifications {
-		if err := s.worker.Enqueue(ctx, "SEND_TICKET_CANCELLED", notification); err != nil {
-			middleware.LogAppError(err, "admin-trip-cancellation-email")
-		}
-	}
-
-	return nil
 }

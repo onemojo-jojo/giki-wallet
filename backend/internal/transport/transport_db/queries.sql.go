@@ -29,6 +29,59 @@ func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpda
 	return err
 }
 
+const cancelConfirmedTicketsByTripReturning = `-- name: CancelConfirmedTicketsByTripReturning :many
+UPDATE giki_transport.tickets t
+SET status = 'CANCELLED_BY_ADMIN', updated_at = NOW()
+FROM giki_transport.trip tr
+JOIN giki_transport.routes r ON tr.route_id = r.id
+WHERE t.trip_id = $1
+  AND t.trip_id = tr.id
+  AND t.status = 'CONFIRMED'
+RETURNING
+    t.id AS ticket_id,
+    t.user_id,
+    t.ticket_code,
+    t.passenger_name,
+    t.price_paid AS base_price,
+    r.name AS route_name
+`
+
+type CancelConfirmedTicketsByTripReturningRow struct {
+	TicketID      uuid.UUID `json:"ticket_id"`
+	UserID        uuid.UUID `json:"user_id"`
+	TicketCode    string    `json:"ticket_code"`
+	PassengerName string    `json:"passenger_name"`
+	BasePrice     int32     `json:"base_price"`
+	RouteName     string    `json:"route_name"`
+}
+
+func (q *Queries) CancelConfirmedTicketsByTripReturning(ctx context.Context, tripID uuid.UUID) ([]CancelConfirmedTicketsByTripReturningRow, error) {
+	rows, err := q.db.Query(ctx, cancelConfirmedTicketsByTripReturning, tripID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CancelConfirmedTicketsByTripReturningRow
+	for rows.Next() {
+		var i CancelConfirmedTicketsByTripReturningRow
+		if err := rows.Scan(
+			&i.TicketID,
+			&i.UserID,
+			&i.TicketCode,
+			&i.PassengerName,
+			&i.BasePrice,
+			&i.RouteName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const cancelTicketsByTripID = `-- name: CancelTicketsByTripID :exec
 UPDATE giki_transport.tickets
 SET status = 'CANCELLED_BY_ADMIN', updated_at = NOW()
@@ -373,38 +426,6 @@ func (q *Queries) GetConfirmedTicketsForTrip(ctx context.Context, tripID uuid.UU
 	return items, nil
 }
 
-const getExpiredHolds = `-- name: GetExpiredHolds :many
-
-SELECT id, trip_id FROM giki_transport.trip_holds
-WHERE expires_at < NOW()
-FOR UPDATE SKIP LOCKED LIMIT 50
-`
-
-type GetExpiredHoldsRow struct {
-	ID     uuid.UUID `json:"id"`
-	TripID uuid.UUID `json:"trip_id"`
-}
-
-func (q *Queries) GetExpiredHolds(ctx context.Context) ([]GetExpiredHoldsRow, error) {
-	rows, err := q.db.Query(ctx, getExpiredHolds)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []GetExpiredHoldsRow
-	for rows.Next() {
-		var i GetExpiredHoldsRow
-		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const getHold = `-- name: GetHold :one
 SELECT id, trip_id, user_id, pickup_stop_id, dropoff_stop_id, passenger_name, passenger_relation, expires_at, created_at FROM giki_transport.trip_holds WHERE id = $1
 `
@@ -608,6 +629,38 @@ type GetTicketForCancellationRow struct {
 func (q *Queries) GetTicketForCancellation(ctx context.Context, id uuid.UUID) (GetTicketForCancellationRow, error) {
 	row := q.db.QueryRow(ctx, getTicketForCancellation, id)
 	var i GetTicketForCancellationRow
+	err := row.Scan(
+		&i.ID,
+		&i.TripID,
+		&i.UserID,
+		&i.Status,
+		&i.BasePrice,
+	)
+	return i, err
+}
+
+const getTicketForCancellationForUpdate = `-- name: GetTicketForCancellationForUpdate :one
+SELECT
+    t.id, t.trip_id, t.user_id, t.status, t.price_paid as base_price
+FROM giki_transport.tickets t
+         JOIN giki_transport.trip tr ON t.trip_id = tr.id
+WHERE t.id = $1
+  AND t.status = 'CONFIRMED'
+  AND NOW() < (tr.departure_time - (tr.booking_close_offset_minutes * INTERVAL '1 minute'))
+FOR UPDATE OF t
+`
+
+type GetTicketForCancellationForUpdateRow struct {
+	ID        uuid.UUID `json:"id"`
+	TripID    uuid.UUID `json:"trip_id"`
+	UserID    uuid.UUID `json:"user_id"`
+	Status    string    `json:"status"`
+	BasePrice int32     `json:"base_price"`
+}
+
+func (q *Queries) GetTicketForCancellationForUpdate(ctx context.Context, id uuid.UUID) (GetTicketForCancellationForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getTicketForCancellationForUpdate, id)
+	var i GetTicketForCancellationForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.TripID,
@@ -1357,6 +1410,134 @@ WHERE id = $1 AND available_seats < total_capacity
 func (q *Queries) IncrementTripSeat(ctx context.Context, id uuid.UUID) error {
 	_, err := q.db.Exec(ctx, incrementTripSeat, id)
 	return err
+}
+
+const listActiveHoldsByUser = `-- name: ListActiveHoldsByUser :many
+SELECT id, trip_id FROM giki_transport.trip_holds
+WHERE user_id = $1 AND expires_at > NOW()
+ORDER BY id
+`
+
+type ListActiveHoldsByUserRow struct {
+	ID     uuid.UUID `json:"id"`
+	TripID uuid.UUID `json:"trip_id"`
+}
+
+func (q *Queries) ListActiveHoldsByUser(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserRow, error) {
+	rows, err := q.db.Query(ctx, listActiveHoldsByUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveHoldsByUserRow
+	for rows.Next() {
+		var i ListActiveHoldsByUserRow
+		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveHoldsByUserForUpdate = `-- name: ListActiveHoldsByUserForUpdate :many
+SELECT id, trip_id FROM giki_transport.trip_holds
+WHERE user_id = $1 AND expires_at > NOW()
+ORDER BY id
+FOR UPDATE
+`
+
+type ListActiveHoldsByUserForUpdateRow struct {
+	ID     uuid.UUID `json:"id"`
+	TripID uuid.UUID `json:"trip_id"`
+}
+
+func (q *Queries) ListActiveHoldsByUserForUpdate(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserForUpdateRow, error) {
+	rows, err := q.db.Query(ctx, listActiveHoldsByUserForUpdate, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveHoldsByUserForUpdateRow
+	for rows.Next() {
+		var i ListActiveHoldsByUserForUpdateRow
+		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveHoldsForTripForUpdate = `-- name: ListActiveHoldsForTripForUpdate :many
+SELECT id, user_id, expires_at FROM giki_transport.trip_holds
+WHERE trip_id = $1 AND expires_at > NOW()
+ORDER BY id
+FOR UPDATE
+`
+
+type ListActiveHoldsForTripForUpdateRow struct {
+	ID        uuid.UUID `json:"id"`
+	UserID    uuid.UUID `json:"user_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func (q *Queries) ListActiveHoldsForTripForUpdate(ctx context.Context, tripID uuid.UUID) ([]ListActiveHoldsForTripForUpdateRow, error) {
+	rows, err := q.db.Query(ctx, listActiveHoldsForTripForUpdate, tripID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActiveHoldsForTripForUpdateRow
+	for rows.Next() {
+		var i ListActiveHoldsForTripForUpdateRow
+		if err := rows.Scan(&i.ID, &i.UserID, &i.ExpiresAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiredHoldCandidates = `-- name: ListExpiredHoldCandidates :many
+SELECT id, trip_id FROM giki_transport.trip_holds
+WHERE expires_at < NOW()
+ORDER BY id
+LIMIT 50
+`
+
+type ListExpiredHoldCandidatesRow struct {
+	ID     uuid.UUID `json:"id"`
+	TripID uuid.UUID `json:"trip_id"`
+}
+
+func (q *Queries) ListExpiredHoldCandidates(ctx context.Context) ([]ListExpiredHoldCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listExpiredHoldCandidates)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListExpiredHoldCandidatesRow
+	for rows.Next() {
+		var i ListExpiredHoldCandidatesRow
+		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const setTicketCancelled = `-- name: SetTicketCancelled :exec

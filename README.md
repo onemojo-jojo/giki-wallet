@@ -166,6 +166,15 @@ make run
 # Run tests
 make test
 
+# Shared-database integration tests (wallet/transport/payment packages that use TEST_DATABASE_URL):
+# Provisioning tests temporarily remove the global "Transport Revenue" and "GIKI Wallet" system-wallet
+# rows to prove greenfield EnsureSystemWallet behavior. Go runs test packages in separate processes, so
+# do not run those packages concurrently against one database. Use serial package execution:
+#   $env:TEST_DATABASE_URL = "<postgres-url>"   # process scope only; see backend integration tests
+#   cd backend
+#   go test -p 1 ./... -count=1
+# Or: make test-shared-db
+
 # Regenerate SQLC type-safe queries
 make sqlc-generate
 

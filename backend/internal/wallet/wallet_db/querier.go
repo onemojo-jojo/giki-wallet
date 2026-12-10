@@ -25,7 +25,9 @@ type Querier interface {
 	GetTransactionHeaderByTypeAndRef(ctx context.Context, arg GetTransactionHeaderByTypeAndRefParams) (GikiWalletTransaction, error)
 	GetWallet(ctx context.Context, userID pgtype.UUID) (GikiWalletWallet, error)
 	GetWalletBalanceSnapshot(ctx context.Context, walletID uuid.UUID) (int64, error)
+	GetWalletByID(ctx context.Context, id uuid.UUID) (GikiWalletWallet, error)
 	GetWalletForUpdate(ctx context.Context, id uuid.UUID) (GikiWalletWallet, error)
+	GetWalletIDByUserID(ctx context.Context, userID pgtype.UUID) (uuid.UUID, error)
 	GetWeeklyWalletStats(ctx context.Context, arg GetWeeklyWalletStatsParams) (GetWeeklyWalletStatsRow, error)
 }
 

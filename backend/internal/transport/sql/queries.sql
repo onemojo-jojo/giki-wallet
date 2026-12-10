@@ -62,7 +62,7 @@ SELECT
     t.departure_time,
     (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute'))::TIMESTAMPTZ as booking_opens_at,
     (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute'))::TIMESTAMPTZ as booking_closes_at,
-    
+
     -- Dynamic Status Calculation
     CASE
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
@@ -73,7 +73,7 @@ SELECT
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END as status,
-    
+
     t.manual_status,
     t.available_seats,
     t.total_capacity,
@@ -229,11 +229,11 @@ UPDATE giki_transport.trip
 SET available_seats = available_seats + 1
 WHERE id = $1 AND available_seats < total_capacity;
 
--- name: GetExpiredHolds :many
-
+-- name: ListExpiredHoldCandidates :many
 SELECT id, trip_id FROM giki_transport.trip_holds
 WHERE expires_at < NOW()
-FOR UPDATE SKIP LOCKED LIMIT 50;
+ORDER BY id
+LIMIT 50;
 
 -- name: GetHoldForUpdate :one
 SELECT * FROM giki_transport.trip_holds WHERE id = $1 FOR UPDATE;
@@ -254,6 +254,16 @@ WHERE t.id = $1
   -- LOGIC: Allow cancel ONLY IF Current Time < (Departure - Close Offset)
   AND NOW() < (tr.departure_time - (tr.booking_close_offset_minutes * INTERVAL '1 minute'));
 
+-- name: GetTicketForCancellationForUpdate :one
+SELECT
+    t.id, t.trip_id, t.user_id, t.status, t.price_paid as base_price
+FROM giki_transport.tickets t
+         JOIN giki_transport.trip tr ON t.trip_id = tr.id
+WHERE t.id = $1
+  AND t.status = 'CONFIRMED'
+  AND NOW() < (tr.departure_time - (tr.booking_close_offset_minutes * INTERVAL '1 minute'))
+FOR UPDATE OF t;
+
 -- name: SetTicketCancelled :exec
 UPDATE giki_transport.tickets
 SET status = 'CANCELLED'
@@ -265,6 +275,23 @@ FROM giki_transport.trip_holds h
 JOIN giki_transport.trip tr ON h.trip_id = tr.id
 JOIN giki_transport.routes r ON tr.route_id = r.id
 WHERE h.user_id = $1 AND h.expires_at > NOW();
+
+-- name: ListActiveHoldsByUser :many
+SELECT id, trip_id FROM giki_transport.trip_holds
+WHERE user_id = $1 AND expires_at > NOW()
+ORDER BY id;
+
+-- name: ListActiveHoldsByUserForUpdate :many
+SELECT id, trip_id FROM giki_transport.trip_holds
+WHERE user_id = $1 AND expires_at > NOW()
+ORDER BY id
+FOR UPDATE;
+
+-- name: ListActiveHoldsForTripForUpdate :many
+SELECT id, user_id, expires_at FROM giki_transport.trip_holds
+WHERE trip_id = $1 AND expires_at > NOW()
+ORDER BY id
+FOR UPDATE;
 
 -- name: DeleteAllActiveHoldsByUserID :many
 DELETE FROM giki_transport.trip_holds
@@ -439,7 +466,7 @@ SET manual_status = $2, updated_at = NOW()
 WHERE id = ANY($1::uuid[]);
 
 -- name: GetConfirmedTicketsForTrip :many
-SELECT 
+SELECT
     t.id as ticket_id,
     t.user_id,
     t.ticket_code,
@@ -472,3 +499,19 @@ WHERE
 UPDATE giki_transport.tickets
 SET status = 'CANCELLED_BY_ADMIN', updated_at = NOW()
 WHERE trip_id = $1 AND status = 'CONFIRMED';
+
+-- name: CancelConfirmedTicketsByTripReturning :many
+UPDATE giki_transport.tickets t
+SET status = 'CANCELLED_BY_ADMIN', updated_at = NOW()
+FROM giki_transport.trip tr
+JOIN giki_transport.routes r ON tr.route_id = r.id
+WHERE t.trip_id = $1
+  AND t.trip_id = tr.id
+  AND t.status = 'CONFIRMED'
+RETURNING
+    t.id AS ticket_id,
+    t.user_id,
+    t.ticket_code,
+    t.passenger_name,
+    t.price_paid AS base_price,
+    r.name AS route_name;

@@ -535,14 +535,15 @@ func (h *Handler) BatchUpdateTripManualStatus(w http.ResponseWriter, r *http.Req
 		tripIDs[i] = id
 	}
 
-	if err := h.service.BatchUpdateTripManualStatus(r.Context(), tripIDs, req.ManualStatus); err != nil {
+	updated, err := h.service.BatchUpdateTripManualStatus(r.Context(), tripIDs, req.ManualStatus)
+	if err != nil {
 		middleware.HandleError(w, err, requestID)
 		return
 	}
 
-	h.logAdminAction(r.Context(), r, audit.ActionAdminUpdateTrip, nil, map[string]interface{}{"batch_update": "status", "count": len(tripIDs), "status": req.ManualStatus})
+	h.logAdminAction(r.Context(), r, audit.ActionAdminUpdateTrip, nil, map[string]interface{}{"batch_update": "status", "count": updated, "status": req.ManualStatus})
 
-	common.ResponseWithJSON(w, http.StatusOK, map[string]string{"message": fmt.Sprintf("%d trips updated", len(tripIDs))}, requestID)
+	common.ResponseWithJSON(w, http.StatusOK, map[string]string{"message": fmt.Sprintf("%d trips updated", updated)}, requestID)
 }
 
 func (h *Handler) CancelTrip(w http.ResponseWriter, r *http.Request) {

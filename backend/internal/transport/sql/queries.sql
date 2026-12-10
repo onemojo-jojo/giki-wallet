@@ -428,15 +428,15 @@ LIMIT $1 OFFSET $2;
 -- name: GetUserEmailAndName :one
 SELECT name, email FROM giki_wallet.users WHERE id = $1;
 
--- name: UpdateTripManualStatus :exec
+-- name: UpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = $1;
+WHERE id = $1 AND manual_status IS DISTINCT FROM 'CANCELLED';
 
--- name: BatchUpdateTripManualStatus :exec
+-- name: BatchUpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = ANY($1::uuid[]);
+WHERE id = ANY($1::uuid[]) AND manual_status IS DISTINCT FROM 'CANCELLED';
 
 -- name: GetConfirmedTicketsForTrip :many
 SELECT 

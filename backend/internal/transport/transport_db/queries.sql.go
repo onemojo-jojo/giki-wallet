@@ -13,10 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const batchUpdateTripManualStatus = `-- name: BatchUpdateTripManualStatus :exec
+const batchUpdateTripManualStatus = `-- name: BatchUpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = ANY($1::uuid[])
+WHERE id = ANY($1::uuid[]) AND manual_status IS DISTINCT FROM 'CANCELLED'
 `
 
 type BatchUpdateTripManualStatusParams struct {
@@ -24,9 +24,12 @@ type BatchUpdateTripManualStatusParams struct {
 	ManualStatus pgtype.Text `json:"manual_status"`
 }
 
-func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) error {
-	_, err := q.db.Exec(ctx, batchUpdateTripManualStatus, arg.Column1, arg.ManualStatus)
-	return err
+func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, batchUpdateTripManualStatus, arg.Column1, arg.ManualStatus)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const cancelTicketsByTripID = `-- name: CancelTicketsByTripID :exec
@@ -1408,10 +1411,10 @@ func (q *Queries) UpdateTrip(ctx context.Context, arg UpdateTripParams) error {
 	return err
 }
 
-const updateTripManualStatus = `-- name: UpdateTripManualStatus :exec
+const updateTripManualStatus = `-- name: UpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = $1
+WHERE id = $1 AND manual_status IS DISTINCT FROM 'CANCELLED'
 `
 
 type UpdateTripManualStatusParams struct {
@@ -1419,7 +1422,10 @@ type UpdateTripManualStatusParams struct {
 	ManualStatus pgtype.Text `json:"manual_status"`
 }
 
-func (q *Queries) UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) error {
-	_, err := q.db.Exec(ctx, updateTripManualStatus, arg.ID, arg.ManualStatus)
-	return err
+func (q *Queries) UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateTripManualStatus, arg.ID, arg.ManualStatus)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

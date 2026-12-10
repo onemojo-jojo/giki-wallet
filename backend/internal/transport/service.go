@@ -22,6 +22,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/worker"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -1019,18 +1020,66 @@ func (s *Service) AdminGetTickets(ctx context.Context, startDate, endDate time.T
 // MANUAL STATUS MANAGEMENT
 // =============================================================================
 
+func validateTripManualStatusOverride(manualStatus string) error {
+	switch manualStatus {
+	case "", "OPEN", "CLOSED":
+		return nil
+	case "CANCELLED":
+		return commonerrors.New(commonerrors.ErrInvalidInput.Code, commonerrors.ErrInvalidInput.StatusCode, "use trip cancellation to cancel trips")
+	default:
+		return commonerrors.New(commonerrors.ErrInvalidInput.Code, commonerrors.ErrInvalidInput.StatusCode, "manual_status must be OPEN, CLOSED, or empty")
+	}
+}
+
 func (s *Service) UpdateTripManualStatus(ctx context.Context, tripID uuid.UUID, manualStatus string) error {
-	return s.q.UpdateTripManualStatus(ctx, transport_db.UpdateTripManualStatusParams{
+	if err := validateTripManualStatusOverride(manualStatus); err != nil {
+		return err
+	}
+
+	rows, err := s.q.UpdateTripManualStatus(ctx, transport_db.UpdateTripManualStatusParams{
 		ID:           tripID,
 		ManualStatus: common.StringToText(manualStatus),
 	})
+	if err != nil {
+		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+	}
+	if rows == 0 {
+		return s.tripManualStatusUpdateBlocked(ctx, tripID)
+	}
+	return nil
 }
 
-func (s *Service) BatchUpdateTripManualStatus(ctx context.Context, tripIDs []uuid.UUID, manualStatus string) error {
-	return s.q.BatchUpdateTripManualStatus(ctx, transport_db.BatchUpdateTripManualStatusParams{
+func (s *Service) BatchUpdateTripManualStatus(ctx context.Context, tripIDs []uuid.UUID, manualStatus string) (int64, error) {
+	if err := validateTripManualStatusOverride(manualStatus); err != nil {
+		return 0, err
+	}
+	if len(tripIDs) == 0 {
+		return 0, commonerrors.ErrInvalidInput
+	}
+
+	rows, err := s.q.BatchUpdateTripManualStatus(ctx, transport_db.BatchUpdateTripManualStatusParams{
 		Column1:      tripIDs,
 		ManualStatus: common.StringToText(manualStatus),
 	})
+	if err != nil {
+		return 0, commonerrors.Wrap(commonerrors.ErrDatabase, err)
+	}
+	return rows, nil
+}
+
+func (s *Service) tripManualStatusUpdateBlocked(ctx context.Context, tripID uuid.UUID) error {
+	var manualStatus pgtype.Text
+	err := s.dbPool.QueryRow(ctx, `SELECT manual_status FROM giki_transport.trip WHERE id = $1`, tripID).Scan(&manualStatus)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return commonerrors.Wrap(commonerrors.ErrNotFound, err)
+		}
+		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+	}
+	if manualStatus.Valid && manualStatus.String == "CANCELLED" {
+		return commonerrors.New(commonerrors.ErrInvalidInput.Code, commonerrors.ErrInvalidInput.StatusCode, "cannot change manual status of a cancelled trip")
+	}
+	return commonerrors.Wrap(commonerrors.ErrNotFound, fmt.Errorf("trip %s", tripID))
 }
 
 func (s *Service) CancelTrip(ctx context.Context, tripID uuid.UUID) error {
@@ -1085,7 +1134,7 @@ func (s *Service) CancelTrip(ctx context.Context, tripID uuid.UUID) error {
 			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
 
-		if err := qtx.UpdateTripManualStatus(ctx, transport_db.UpdateTripManualStatusParams{
+		if _, err := qtx.UpdateTripManualStatus(ctx, transport_db.UpdateTripManualStatusParams{
 			ID:           tripID,
 			ManualStatus: common.StringToText("CANCELLED"),
 		}); err != nil {

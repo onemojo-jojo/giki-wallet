@@ -8,6 +8,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Querier interface {
@@ -17,13 +18,17 @@ type Querier interface {
 	// Moves SCHEDULED -> OPEN
 	// Trigger: Current Time >= (Departure - Open Offset)
 	AutoOpenTrips(ctx context.Context) error
-	CompleteJob(ctx context.Context, id uuid.UUID) error
+	CompleteJob(ctx context.Context, arg CompleteJobParams) (int64, error)
 	CreateJob(ctx context.Context, arg CreateJobParams) (uuid.UUID, error)
-	FailJob(ctx context.Context, arg FailJobParams) error
-	FetchNextJob(ctx context.Context) (GikiWalletJob, error)
+	FailJob(ctx context.Context, arg FailJobParams) (int64, error)
+	FetchNextJob(ctx context.Context, lockedBy pgtype.Text) (GikiWalletJob, error)
 	GetJobStats(ctx context.Context) (GetJobStatsRow, error)
 	PruneCompletedJobs(ctx context.Context) error
 	PruneExpiredTokens(ctx context.Context) error
+	PruneFailedJobs(ctx context.Context) error
+	ReclaimStaleProcessingJobs(ctx context.Context) ([]uuid.UUID, error)
+	ReleaseOwnedJob(ctx context.Context, arg ReleaseOwnedJobParams) (int64, error)
+	RenewJobLease(ctx context.Context, arg RenewJobLeaseParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

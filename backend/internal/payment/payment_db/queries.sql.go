@@ -542,7 +542,7 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
     WHERE j.job_type = 'RECONCILE_PAYMENT'
-      AND j.status = 'PENDING'
+      AND j.status IN ('PENDING', 'PROCESSING')
       AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
   )
 ORDER BY gt.created_at ASC

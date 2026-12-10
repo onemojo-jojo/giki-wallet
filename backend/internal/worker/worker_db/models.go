@@ -206,6 +206,17 @@ type GikiTransportTripStop struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+type GikiTransportUserQuotaOverride struct {
+	UserID        uuid.UUID   `json:"user_id"`
+	Direction     string      `json:"direction"`
+	WeekStart     pgtype.Date `json:"week_start"`
+	ExtraBookings int16       `json:"extra_bookings"`
+	ExpiresAt     time.Time   `json:"expires_at"`
+	Reason        string      `json:"reason"`
+	GrantedBy     pgtype.UUID `json:"granted_by"`
+	CreatedAt     time.Time   `json:"created_at"`
+}
+
 type GikiWalletAccessToken struct {
 	TokenHash string    `json:"token_hash"`
 	UserID    uuid.UUID `json:"user_id"`
@@ -248,16 +259,18 @@ type GikiWalletGatewayTransaction struct {
 }
 
 type GikiWalletJob struct {
-	ID         uuid.UUID   `json:"id"`
-	JobType    string      `json:"job_type"`
-	Payload    []byte      `json:"payload"`
-	Status     string      `json:"status"`
-	RunAt      time.Time   `json:"run_at"`
-	RetryCount int32       `json:"retry_count"`
-	MaxRetries int32       `json:"max_retries"`
-	LastError  pgtype.Text `json:"last_error"`
-	CreatedAt  time.Time   `json:"created_at"`
-	UpdatedAt  time.Time   `json:"updated_at"`
+	ID          uuid.UUID          `json:"id"`
+	JobType     string             `json:"job_type"`
+	Payload     []byte             `json:"payload"`
+	Status      string             `json:"status"`
+	RunAt       time.Time          `json:"run_at"`
+	RetryCount  int32              `json:"retry_count"`
+	MaxRetries  int32              `json:"max_retries"`
+	LastError   pgtype.Text        `json:"last_error"`
+	CreatedAt   time.Time          `json:"created_at"`
+	UpdatedAt   time.Time          `json:"updated_at"`
+	LockedBy    pgtype.Text        `json:"locked_by"`
+	LockedUntil pgtype.Timestamptz `json:"locked_until"`
 }
 
 type GikiWalletLedger struct {

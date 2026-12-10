@@ -2,6 +2,7 @@ package mailer
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -42,7 +43,11 @@ func NewGraphSender(clientID, tenantID, clientSecret, senderEmail string) *Graph
 	}
 }
 
-func (g *GraphSender) SendTemplate(to, subject, templateName string, data interface{}) error {
+func (g *GraphSender) SendTemplate(ctx context.Context, to, subject, templateName string, data interface{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	log.Printf("[MAILER] Parsing templates for %s", templateName)
 
 	tmpl := template.New("mail")
@@ -51,43 +56,46 @@ func (g *GraphSender) SendTemplate(to, subject, templateName string, data interf
 		return fmt.Errorf("failed to parse templates: %w", err)
 	}
 
-	// Debug: list all templates in the set
 	var names []string
 	for _, t := range tmpl.Templates() {
 		names = append(names, t.Name())
 	}
 	log.Printf("[MAILER] Templates in set: %s", strings.Join(names, ", "))
 
-	var body bytes.Buffer
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	// Render HTML - execute the "base" template which includes our specific template
+	var body bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&body, "base", data); err != nil {
 		return fmt.Errorf("failed to render template %s: %w", templateName, err)
 	}
 
-	// Call the low-level Send method
-	return g.Send(to, subject, body.String())
+	return g.Send(ctx, to, subject, body.String())
 }
 
-func (g *GraphSender) Send(to, subject, htmlBody string) error {
-	// get Access Token
-	token, err := g.getAccessToken()
+func (g *GraphSender) Send(ctx context.Context, to, subject, htmlBody string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
+	token, err := g.getAccessToken(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get graph token: %w", err)
 	}
 
-	// prepare Payload
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	payload := graphEmailPayload{
 		SaveToSentItems: false,
-
 		Message: graphMessage{
 			Subject: subject,
 			Body: graphBody{
 				ContentType: "HTML",
 				Content:     htmlBody,
 			},
-
 			ToRecipients: []graphRecipient{
 				{
 					EmailAddress: graphEmailAddress{Address: to},
@@ -101,11 +109,9 @@ func (g *GraphSender) Send(to, subject, htmlBody string) error {
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
-	// 3end Request
+	mailURL := fmt.Sprintf("https://graph.microsoft.com/v1.0/users/%s/sendMail", g.SenderEmail)
 
-	url := fmt.Sprintf("https://graph.microsoft.com/v1.0/users/%s/sendMail", g.SenderEmail)
-
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, mailURL, bytes.NewBuffer(jsonBytes))
 	if err != nil {
 		return err
 	}
@@ -114,7 +120,6 @@ func (g *GraphSender) Send(to, subject, htmlBody string) error {
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := g.httpClient.Do(req)
-
 	if err != nil {
 		return fmt.Errorf("graph api call failed: %w", err)
 	}
@@ -128,20 +133,21 @@ func (g *GraphSender) Send(to, subject, htmlBody string) error {
 	return nil
 }
 
-// getAccessToken returns a cached token while one is still valid, and otherwise
-// fetches a fresh one.
-func (g *GraphSender) getAccessToken() (string, error) {
+func (g *GraphSender) getAccessToken(ctx context.Context) (string, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	if g.cachedToken != "" && time.Now().Before(g.tokenExpiry) {
-		return g.cachedToken, nil
+		token := g.cachedToken
+		g.mu.Unlock()
+		return token, nil
+	}
+	g.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	tokenURL := fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", g.TenantID)
 
-	// Prepare Form Data (Encode URL-escapes every value, so secrets containing
-	// '+', '&' or '%' reach Azure unchanged)
 	data := url.Values{
 		"grant_type":    {"client_credentials"},
 		"client_id":     {g.ClientID},
@@ -149,7 +155,7 @@ func (g *GraphSender) getAccessToken() (string, error) {
 		"scope":         {"https://graph.microsoft.com/.default"},
 	}.Encode()
 
-	req, err := http.NewRequest("POST", tokenURL, strings.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(data))
 	if err != nil {
 		return "", err
 	}
@@ -166,7 +172,6 @@ func (g *GraphSender) getAccessToken() (string, error) {
 		return "", fmt.Errorf("token fetch failed with status: %d", resp.StatusCode)
 	}
 
-	// Decode response
 	var result struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
@@ -175,8 +180,10 @@ func (g *GraphSender) getAccessToken() (string, error) {
 		return "", err
 	}
 
+	g.mu.Lock()
 	g.cachedToken = result.AccessToken
 	g.tokenExpiry = time.Now().Add(time.Duration(result.ExpiresIn)*time.Second - tokenExpiryMargin)
+	g.mu.Unlock()
 
 	return result.AccessToken, nil
 }

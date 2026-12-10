@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hash-walker/giki-wallet/internal/api"
@@ -28,8 +31,16 @@ import (
 	"github.com/joho/godotenv"
 )
 
+// Shutdown budgets (sequential) should fit within a typical 30s supervisor SIGTERM grace.
+const (
+	httpShutdownBudget   = 10 * time.Second
+	workerDrainBudget    = 15 * time.Second
+	cleanupShutdownBudget = 5 * time.Second
+)
+
 func main() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	_ = godotenv.Load()
 
@@ -66,30 +77,24 @@ func main() {
 	dbConfig.HealthCheckPeriod = 1 * time.Minute
 
 	pool, err := pgxpool.NewWithConfig(ctx, dbConfig)
-
 	if err != nil {
 		log.Fatalf("Unable to connect to database: %v", err)
 	}
-	defer pool.Close()
 
 	inquiryRateLimiter := payment.NewRateLimiter(50)
 
-	// Initialize Worker first
 	newWorker := worker.NewWorker(pool, newMailer)
 	go newWorker.StartJobTicker(ctx, 10)
 	go newWorker.StartStatusTicker(ctx)
 
-	// Initialize Services with dependencies
 	auditService := audit.NewService(pool)
 
-	// Config Service (Initialize early for dependencies)
 	configService := config_management.NewService(pool)
 	if err := configService.Initialize(ctx); err != nil {
 		log.Printf("Warning: Failed to initialize system configs: %v", err)
 	}
 	configHandler := config_management.NewHandler(configService)
 
-	// Load App Timezone
 	loc, err := time.LoadLocation(cfg.Server.AppTimezone)
 	if err != nil {
 		log.Fatalf("Critical: Failed to load application timezone %s: %v", cfg.Server.AppTimezone, err)
@@ -107,7 +112,6 @@ func main() {
 	transportService := transport.NewService(pool, walletService, newWorker, loc)
 	transportHandler := transport.NewHandler(transportService, auditService)
 
-	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)
 	newWorker.SetStaleFetcher(paymentService.StalePendingRefNos)
 
@@ -137,17 +141,58 @@ func main() {
 
 	port := os.Getenv("PORT")
 	if port == "" {
-		port = "8080" // Default port
+		port = "8080"
 	}
 
 	server := &http.Server{
 		Addr:    ":" + port,
 		Handler: handler,
 	}
-	// start the worker
-	transport.StartCleanupWorker(pool, 30*time.Second)
+
+	cleanupDone := transport.StartCleanupWorker(ctx, pool, 30*time.Second)
 
 	log.Printf("Server starting on port %s\n", port)
-	log.Fatal(server.ListenAndServe())
 
+	serverErrCh := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErrCh <- err
+		}
+		close(serverErrCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		log.Printf("Shutdown signal received")
+	case err := <-serverErrCh:
+		if err != nil {
+			log.Printf("HTTP server error: %v", err)
+		}
+		stop()
+	}
+
+	newWorker.StartDraining()
+
+	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), httpShutdownBudget)
+	defer httpShutdownCancel()
+	if err := server.Shutdown(httpShutdownCtx); err != nil {
+		log.Printf("HTTP server shutdown error: %v", err)
+	}
+
+	workerShutdownCtx, workerShutdownCancel := context.WithTimeout(context.Background(), workerDrainBudget)
+	defer workerShutdownCancel()
+	if err := newWorker.Shutdown(workerShutdownCtx); err != nil {
+		log.Printf("Worker shutdown could not drain safely: %v", err)
+		log.Printf("Exiting without closing the database pool; in-flight leases remain until expiry and stale-job recovery runs after process termination")
+		os.Exit(1)
+	}
+
+	if err := waitCleanupWorkerExit(cleanupDone, cleanupShutdownBudget); err != nil {
+		log.Printf("Cleanup worker did not exit before shutdown deadline: %v", err)
+		log.Printf("Exiting without closing the database pool; cleanup may still be running")
+		os.Exit(1)
+	}
+
+	pool.Close()
+	log.Printf("Graceful shutdown complete")
 }

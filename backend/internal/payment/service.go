@@ -646,18 +646,8 @@ func (s *Service) checkTransactionStatus(
 
 // startPollingForTransaction polls gateway for transaction status updates
 func (s *Service) startPollingForTransaction(txRefNo string) {
-	conn, err := s.dbPool.Acquire(context.Background())
-	if err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to acquire db connection for polling: %w", err)), "polling-"+txRefNo)
-		return
-	}
-
-	defer conn.Release()
-
-	paymentQ := payment.New(conn)
-
 	// Acquire polling lock (new polling_owner_id is the lease identity for this goroutine).
-	acquired, err := paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
+	acquired, err := s.q.UpdatePollingStatus(context.Background(), txRefNo)
 	if err != nil {
 		// polling already started or transaction not found
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling already started or transaction not found: %w", err)), "polling-"+txRefNo)
@@ -671,7 +661,7 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 
 	defer func() {
 		cleanupCtx := context.Background()
-		if clearErr := paymentQ.ClearPollingStatusForOwner(cleanupCtx, payment.ClearPollingStatusForOwnerParams{
+		if clearErr := s.q.ClearPollingStatusForOwner(cleanupCtx, payment.ClearPollingStatusForOwnerParams{
 			TxnRefNo:       txRefNo,
 			PollingOwnerID: pollingOwnerID,
 		}); clearErr != nil {

@@ -13,6 +13,11 @@ build:
 test:
 	go test ./...
 
+# Run all packages serially (required when integration tests share one DB and system-wallet rows).
+# Set TEST_DATABASE_URL in the shell before running.
+test-shared-db:
+	go test -p 1 ./... -count=1
+
 # Run integration tests (requires running Docker services)
 test-integration:
 	@echo "Running integration tests..."

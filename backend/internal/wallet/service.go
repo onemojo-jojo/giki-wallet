@@ -44,114 +44,10 @@ func (s *Service) executeDoubleEntryTransaction(
 	referenceID string,
 	description string,
 ) error {
-
-	walletQ := s.q
-	if tx != nil {
-		walletQ = s.q.WithTx(tx)
+	if err := s.LockWalletsForUpdate(ctx, tx, []uuid.UUID{senderWalletID, receiverWalletID}); err != nil {
+		return err
 	}
-
-	if amount <= 0 {
-		return commonerrors.Wrap(commonerrors.ErrInvalidInput, fmt.Errorf("transaction amount must be positive"))
-	}
-
-	// Sort IDs to prevent AB/BA deadlocks
-	firstID, secondID := senderWalletID, receiverWalletID
-	if firstID.String() > secondID.String() {
-		firstID, secondID = secondID, firstID
-	}
-
-	// lock both wallets in consistent order
-	firstWallet, err := walletQ.GetWalletForUpdate(ctx, firstID)
-	if err != nil {
-		fmt.Printf("[DEBUG] Failed to lock first wallet (%s): %v\n", firstID, err)
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-
-	secondWallet, err := walletQ.GetWalletForUpdate(ctx, secondID)
-	if err != nil {
-		fmt.Printf("[DEBUG] Failed to lock second wallet (%s): %v\n", secondID, err)
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-
-	// Correctly identify sender/receiver metadata from the locked rows
-	var senderWallet wallet.GikiWalletWallet
-	if firstWallet.ID == senderWalletID {
-		senderWallet = firstWallet
-	} else {
-		senderWallet = secondWallet
-	}
-
-	// get current balances (read once while wallets are locked)
-	senderBalance, err := s.getWalletBalance(ctx, walletQ, senderWalletID)
-	if err != nil {
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-	receiverBalance, err := s.getWalletBalance(ctx, walletQ, receiverWalletID)
-	if err != nil {
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-
-	// check sender balance (if not system wallet)
-	if common.TextToString(senderWallet.Type) != string(SystemWalletLiability) && common.TextToString(senderWallet.Type) != string(SystemWalletRevenue) {
-		if !checkBalance(senderBalance, amount) {
-			return ErrInsufficientFunds
-		}
-	}
-
-	txnHeader, err := walletQ.CreateTransactionHeader(ctx, wallet.CreateTransactionHeaderParams{
-		Type:        txnType,
-		ReferenceID: referenceID,
-		Description: common.StringToText(description),
-	})
-
-	if err != nil {
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-
-	debitHash := s.CalculateRowHash(
-		senderWalletID,
-		-amount,
-		txnHeader.ID,
-		senderBalance-amount,
-		txnHeader.CreatedAt,
-	)
-
-	_, err = walletQ.CreateLedgerEntry(ctx, wallet.CreateLedgerEntryParams{
-		WalletID:      senderWalletID,
-		Amount:        -amount,
-		TransactionID: txnHeader.ID,
-		BalanceAfter:  senderBalance - amount,
-		RowHash:       debitHash,
-	})
-
-	if err != nil {
-		fmt.Printf("[DEBUG] Failed to create debit entry: %v\n", err)
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-
-	creditHash := s.CalculateRowHash(
-		receiverWalletID,
-		amount,
-		txnHeader.ID,
-		receiverBalance+amount,
-		txnHeader.CreatedAt,
-	)
-
-	// create CREDIT entry (receiver gains money)
-	_, err = walletQ.CreateLedgerEntry(ctx, wallet.CreateLedgerEntryParams{
-		WalletID:      receiverWalletID,
-		Amount:        amount,
-		TransactionID: txnHeader.ID,
-		BalanceAfter:  receiverBalance + amount,
-		RowHash:       creditHash,
-	})
-
-	if err != nil {
-		fmt.Printf("[DEBUG] Failed to create credit entry: %v\n", err)
-		return commonerrors.Wrap(ErrDatabase, err)
-	}
-
-	return nil
+	return s.ApplyDoubleEntryTransaction(ctx, tx, senderWalletID, receiverWalletID, amount, txnType, referenceID, description)
 }
 
 func (s *Service) ExecuteTransaction(
@@ -173,26 +69,25 @@ func (s *Service) ExecuteTransaction(
 }
 
 func (s *Service) RefundTicket(ctx context.Context, tx pgx.Tx, userID uuid.UUID, amount int64, referenceID string, description string) error {
-	// 1. Get Transport Revenue Wallet
-	var transportWalletID uuid.UUID
-	var err error
-	if tx != nil {
-		transportWalletID, err = s.GetSystemWalletByNameInTx(ctx, tx, TransportSystemWallet, SystemWalletRevenue)
-	} else {
-		transportWalletID, err = s.GetSystemWalletByName(ctx, TransportSystemWallet, SystemWalletRevenue)
+	if tx == nil {
+		return commonerrors.Wrap(ErrDatabase, fmt.Errorf("transaction is required"))
 	}
+	if _, err := s.EnsureSystemWallet(ctx, TransportSystemWallet, SystemWalletRevenue); err != nil {
+		return err
+	}
+	transportWalletID, err := s.RequireSystemWalletInTx(ctx, tx, TransportSystemWallet, SystemWalletRevenue)
 	if err != nil {
 		return err
 	}
-
-	// 2. Get User Wallet
-	userWallet, err := s.GetOrCreateWallet(ctx, tx, userID)
+	walletMap, err := s.ResolvePersonalWalletIDsOrMissing(ctx, tx, []uuid.UUID{userID})
 	if err != nil {
 		return err
 	}
-
-	// 3. Execute Transaction
-	return s.ExecuteTransaction(ctx, tx, transportWalletID, userWallet.ID, amount, "REFUND", referenceID, description)
+	userWalletID := walletMap[userID]
+	if err := s.LockWalletsForUpdate(ctx, tx, []uuid.UUID{transportWalletID, userWalletID}); err != nil {
+		return err
+	}
+	return s.ApplyDoubleEntryTransaction(ctx, tx, transportWalletID, userWalletID, amount, "REFUND", referenceID, description)
 }
 
 // VerifyBookingDebitExists checks that a TRANSPORT_BOOKING transaction exists for the given ticket ID.
@@ -260,6 +155,9 @@ func (s *Service) GetSystemWalletByNameInTx(ctx context.Context, tx pgx.Tx, wall
 		Type: common.StringToText(string(walletType)),
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, ErrSystemWalletNotFound
+		}
 		return uuid.Nil, commonerrors.Wrap(ErrDatabase, err)
 	}
 

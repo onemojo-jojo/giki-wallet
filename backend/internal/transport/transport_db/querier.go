@@ -12,6 +12,7 @@ import (
 
 type Querier interface {
 	BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) error
+	CancelConfirmedTicketsByTripReturning(ctx context.Context, tripID uuid.UUID) ([]CancelConfirmedTicketsByTripReturningRow, error)
 	CancelTicketsByTripID(ctx context.Context, tripID uuid.UUID) error
 	// =============================================
 	// 4. TICKET CONFIRMATION (Finalizing)
@@ -33,7 +34,6 @@ type Querier interface {
 	// =============================================
 	GetAllRoutes(ctx context.Context) ([]GetAllRoutesRow, error)
 	GetConfirmedTicketsForTrip(ctx context.Context, tripID uuid.UUID) ([]GetConfirmedTicketsForTripRow, error)
-	GetExpiredHolds(ctx context.Context) ([]GetExpiredHoldsRow, error)
 	GetHold(ctx context.Context, id uuid.UUID) (GikiTransportTripHold, error)
 	GetHoldForUpdate(ctx context.Context, id uuid.UUID) (GikiTransportTripHold, error)
 	// =============================================
@@ -44,6 +44,7 @@ type Querier interface {
 	GetRouteStopsDetails(ctx context.Context, id uuid.UUID) ([]GetRouteStopsDetailsRow, error)
 	GetRouteWeeklySchedule(ctx context.Context, routeID uuid.UUID) ([]GikiTransportRouteWeeklySchedule, error)
 	GetTicketForCancellation(ctx context.Context, id uuid.UUID) (GetTicketForCancellationRow, error)
+	GetTicketForCancellationForUpdate(ctx context.Context, id uuid.UUID) (GetTicketForCancellationForUpdateRow, error)
 	GetTicketHistoryForAdmin(ctx context.Context, arg GetTicketHistoryForAdminParams) ([]GetTicketHistoryForAdminRow, error)
 	// Admin query: Get confirmed tickets for a specific week and specific trip filters
 	GetTicketsForAdmin(ctx context.Context, arg GetTicketsForAdminParams) ([]GetTicketsForAdminRow, error)
@@ -63,6 +64,10 @@ type Querier interface {
 	// 5. CANCELLATION & REAPER (Cleanup)
 	// =============================================
 	IncrementTripSeat(ctx context.Context, id uuid.UUID) error
+	ListActiveHoldsByUser(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserRow, error)
+	ListActiveHoldsByUserForUpdate(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserForUpdateRow, error)
+	ListActiveHoldsForTripForUpdate(ctx context.Context, tripID uuid.UUID) ([]ListActiveHoldsForTripForUpdateRow, error)
+	ListExpiredHoldCandidates(ctx context.Context) ([]ListExpiredHoldCandidatesRow, error)
 	SetTicketCancelled(ctx context.Context, id uuid.UUID) error
 	UpdateTrip(ctx context.Context, arg UpdateTripParams) error
 	UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) error

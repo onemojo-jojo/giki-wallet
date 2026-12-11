@@ -30,6 +30,8 @@ Create `.env` file:
 
 ```
 VITE_API_URL=http://localhost:8000/api
+# Cloudflare Turnstile (public site key — see root .env.example for test keys)
+VITE_TURNSTILE_SITE_KEY=1x00000000000000000000AA
 ```
 
 ## Scripts

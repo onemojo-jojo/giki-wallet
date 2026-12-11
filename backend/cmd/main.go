@@ -19,6 +19,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/hash-walker/giki-wallet/internal/transport"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 	"github.com/hash-walker/giki-wallet/internal/user"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/hash-walker/giki-wallet/internal/worker"
@@ -98,7 +99,12 @@ func main() {
 	userService := user.NewService(pool, newWorker)
 	userHandler := user.NewHandler(userService, auditService)
 	authService := auth.NewService(pool, cfg.Secrets.JWTSecret, newWorker)
-	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath)
+	turnstileVerifier := turnstile.NewCloudflareVerifier(turnstile.Config{
+		Secret:           cfg.Turnstile.Secret,
+		ExpectedAction:   turnstile.LoginAction,
+		AllowedHostnames: turnstile.ParseHostnames(cfg.Turnstile.AllowedHostnames),
+	})
+	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath, turnstileVerifier)
 	auditHandler := audit.NewHandler(auditService)
 	walletService := wallet.NewService(pool, cfg.Secrets.LedgerSecret)
 	walletHandler := wallet.NewHandler(walletService)

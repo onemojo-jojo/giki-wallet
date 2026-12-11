@@ -38,5 +38,9 @@
   "include": [
     "src",
     "src/vite-env.d.ts"
+  ],
+  "exclude": [
+    "src/**/*.test.ts",
+    "src/**/*.test.tsx"
   ]
 }

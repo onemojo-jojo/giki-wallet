@@ -1,5 +1,6 @@
 import React from 'react';
-import { Github, Linkedin, Instagram, Globe, Code2, Users, Lightbulb, Heart } from 'lucide-react';
+import { Github, Linkedin, Instagram, Globe, Users, Lightbulb, Heart } from 'lucide-react';
+import { GitHubContributorsSection } from '@/client/pages/GitHubContributorsSection';
 
 const teamMembers = [
     {
@@ -96,6 +97,8 @@ const AboutPage = () => {
                     </div>
                 </div>
             </div>
+
+            <GitHubContributorsSection />
 
             {/* Footer Tag */}
             <div className="text-center pt-8 border-t border-gray-100">

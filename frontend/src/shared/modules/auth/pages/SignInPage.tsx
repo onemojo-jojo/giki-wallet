@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '@/shared/components/ui/button';
 import { Input } from '@/shared/components/ui/Input';
@@ -7,23 +7,24 @@ import { useAuthStore } from '@/shared/stores/authStore';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { signInSchema, type SignInFormData } from '../validators';
+import { LoginTurnstile, type LoginTurnstileHandle } from '../components/LoginTurnstile';
 
 export const SignInPage = () => {
+    const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY ?? '';
     const navigate = useNavigate();
     const location = useLocation();
     const { login, isLoading } = useAuthStore();
+    const turnstileRef = useRef<LoginTurnstileHandle>(null);
+    const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
 
     const redirectTo = useMemo(() => {
-        // 1. Check for 'from' state passed by protection components
-        const from = (location.state as any)?.from?.pathname;
+        const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
         if (from) return from;
 
-        // 2. Check for 'redirect' query parameter
         const params = new URLSearchParams(location.search);
         const queryRedirect = params.get('redirect');
         if (queryRedirect) return queryRedirect;
 
-        // 3. Fallback: If we are on the admin sign-in page, default to admin dashboard
         if (location.pathname.startsWith('/admin')) {
             return '/admin';
         }
@@ -42,14 +43,31 @@ export const SignInPage = () => {
         defaultValues: { email: '', password: '' },
     });
 
+    const clearTurnstile = () => {
+        setTurnstileToken(null);
+        turnstileRef.current?.reset();
+    };
+
+    const isCaptchaReady = Boolean(turnstileSiteKey && turnstileToken);
     const isSubmitting = isLoading;
+    const submitDisabled = isSubmitting || !isCaptchaReady;
 
     const onSubmit = async (data: SignInFormData) => {
+        if (!turnstileToken) {
+            toast.error('Please complete the security check before signing in.');
+            return;
+        }
+
         try {
-            await login({ email: data.email.trim(), password: data.password });
+            await login({
+                email: data.email.trim(),
+                password: data.password,
+                turnstile_token: turnstileToken,
+            });
             toast.success('Signed in');
             navigate(redirectTo, { replace: true });
         } catch (e) {
+            clearTurnstile();
             const msg = e instanceof Error ? e.message : 'Sign in failed. Please try again.';
             toast.error(msg);
         }
@@ -96,7 +114,18 @@ export const SignInPage = () => {
                         </div>
                     </div>
 
-                    <Button className="w-full font-semibold" disabled={isSubmitting} type="submit">
+                    <LoginTurnstile
+                        ref={turnstileRef}
+                        siteKey={turnstileSiteKey}
+                        onToken={(token) => setTurnstileToken(token)}
+                        onExpired={() => setTurnstileToken(null)}
+                        onError={() => {
+                            setTurnstileToken(null);
+                            toast.error('Security verification failed to load. Please try again.');
+                        }}
+                    />
+
+                    <Button className="w-full font-semibold" disabled={submitDisabled} type="submit">
                         {isSubmitting ? 'Signing in...' : 'Sign In'}
                     </Button>
                 </form>
@@ -104,5 +133,3 @@ export const SignInPage = () => {
         </div>
     );
 };
-
-

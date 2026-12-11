@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	std_errors "errors"
 	"net/http"
 	"strings"
 
@@ -12,11 +13,18 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 )
+
+type loginCredentialService interface {
+	Login(ctx context.Context, params LoginParams) (*LoginResult, error)
+}
 
 type Handler struct {
 	service                *Service
+	loginSvc               loginCredentialService
 	audit                  *audit.Service
+	turnstile              turnstile.Verifier
 	refreshTokenCookiePath string
 }
 
@@ -25,10 +33,12 @@ const (
 	refreshTokenMaxAge     = 60 * 24 * 60 * 60
 )
 
-func NewHandler(service *Service, audit *audit.Service, refreshTokenCookiePath string) *Handler {
+func NewHandler(service *Service, audit *audit.Service, refreshTokenCookiePath string, verifier turnstile.Verifier) *Handler {
 	return &Handler{
 		service:                service,
+		loginSvc:               service,
 		audit:                  audit,
+		turnstile:              verifier,
 		refreshTokenCookiePath: refreshTokenCookiePath,
 	}
 }
@@ -131,39 +141,69 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	ip := common.GetClientIP(r)
 	userAgent := r.UserAgent()
 
-	// 1. Log Attempt
-	_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
-		Action:    audit.ActionLoginAttempt,
-		Details:   map[string]interface{}{"email": params.Email},
-		IPAddress: ip,
-		UserAgent: userAgent,
-		Status:    audit.StatusSuccess,
-	})
+	if h.turnstile == nil {
+		middleware.HandleError(w, commonerrors.ErrInternal, requestID)
+		return
+	}
 
-	res, err := h.service.Login(r.Context(), params)
+	if err := h.turnstile.Verify(r.Context(), params.TurnstileToken, ip); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionLoginCaptcha,
+				Details:   map[string]interface{}{"email": params.Email, "code": captchaFailureCode(err)},
+				IPAddress: ip,
+				UserAgent: userAgent,
+				Status:    audit.StatusFailure,
+			})
+		}
+		middleware.HandleError(w, err, requestID)
+		return
+	}
+
+	// 1. Log Attempt
+	if h.audit != nil {
+		_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+			Action:    audit.ActionLoginAttempt,
+			Details:   map[string]interface{}{"email": params.Email},
+			IPAddress: ip,
+			UserAgent: userAgent,
+			Status:    audit.StatusSuccess,
+		})
+	}
+
+	loginSvc := h.loginSvc
+	if loginSvc == nil {
+		loginSvc = h.service
+	}
+
+	res, err := loginSvc.Login(r.Context(), params)
 
 	if err != nil {
 		// 2. Log Failure
-		_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
-			Action:    audit.ActionLoginFailure,
-			Details:   map[string]interface{}{"email": params.Email, "error": err.Error()},
-			IPAddress: ip,
-			UserAgent: userAgent,
-			Status:    audit.StatusFailure,
-		})
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionLoginFailure,
+				Details:   map[string]interface{}{"email": params.Email, "error": err.Error()},
+				IPAddress: ip,
+				UserAgent: userAgent,
+				Status:    audit.StatusFailure,
+			})
+		}
 		middleware.HandleError(w, err, requestID)
 		return
 	}
 
 	// 3. Log Success
-	_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+	if h.audit != nil {
+		_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
 		ActorID:   &res.User.ID,
 		Action:    audit.ActionLoginSuccess,
 		TargetID:  &res.User.ID,
 		IPAddress: ip,
 		UserAgent: userAgent,
 		Status:    audit.StatusSuccess,
-	})
+		})
+	}
 
 	h.setRefreshTokenCookie(w, res.Tokens.RefreshToken, refreshTokenMaxAge)
 
@@ -293,6 +333,14 @@ func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	common.ResponseWithJSON(w, http.StatusOK, map[string]string{"message": "Password has been reset successfully."}, requestID)
+}
+
+func captchaFailureCode(err error) string {
+	var appErr *commonerrors.AppError
+	if std_errors.As(err, &appErr) {
+		return appErr.Code
+	}
+	return "CAPTCHA_FAILED"
 }
 
 func setRefreshTokenCookie(w http.ResponseWriter, token string, maxAge int) {

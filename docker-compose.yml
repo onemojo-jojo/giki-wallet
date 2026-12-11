@@ -69,6 +69,10 @@ services:
       - TOKEN_SECRET=${TOKEN_SECRET}
       - LEDGER_HASH_SECRET=${LEDGER_HASH_SECRET}
 
+      # Cloudflare Turnstile (login CAPTCHA — secret must not reach the frontend)
+      - TURNSTILE_SECRET=${TURNSTILE_SECRET}
+      - TURNSTILE_HOSTNAMES=${TURNSTILE_HOSTNAMES}
+
       # Frontend App URL for payment redirects
       - APP_URL=${APP_URL:-https://giktransport.giki.edu.pk}
       - REFRESH_TOKEN_COOKIE_PATH=${REFRESH_TOKEN_COOKIE_PATH:-/api/auth/refresh}

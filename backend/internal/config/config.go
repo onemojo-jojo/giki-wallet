@@ -7,11 +7,12 @@ import (
 )
 
 type Config struct {
-	Database DatabaseConfig
-	Server   ServerConfig
-	Jazzcash JazzcashConfig
-	Mailer   GraphSenderConfig
-	Secrets  SecretsConfig
+	Database  DatabaseConfig
+	Server    ServerConfig
+	Jazzcash  JazzcashConfig
+	Mailer    GraphSenderConfig
+	Secrets   SecretsConfig
+	Turnstile TurnstileConfig
 }
 
 type DatabaseConfig struct {
@@ -54,6 +55,11 @@ type SecretsConfig struct {
 	LedgerSecret string
 }
 
+type TurnstileConfig struct {
+	Secret           string
+	AllowedHostnames string
+}
+
 func LoadConfig() *Config {
 	cfg := &Config{
 		Database: DatabaseConfig{
@@ -87,9 +93,31 @@ func LoadConfig() *Config {
 			JWTSecret:    getRequiredEnv("TOKEN_SECRET"),
 			LedgerSecret: getRequiredEnv("LEDGER_HASH_SECRET"),
 		},
+		Turnstile: loadTurnstileConfig(),
 	}
 
 	return cfg
+}
+
+func loadTurnstileConfig() TurnstileConfig {
+	secret := os.Getenv("TURNSTILE_SECRET")
+	hostnames := os.Getenv("TURNSTILE_HOSTNAMES")
+	env := os.Getenv("ENV")
+	if env == "" {
+		env = "production"
+	}
+	if env == "production" {
+		if secret == "" {
+			log.Fatalf("Required environment variable TURNSTILE_SECRET is not set")
+		}
+		if hostnames == "" {
+			log.Fatalf("Required environment variable TURNSTILE_HOSTNAMES is not set")
+		}
+	}
+	return TurnstileConfig{
+		Secret:           secret,
+		AllowedHostnames: hostnames,
+	}
 }
 
 func getRequiredEnv(key string) string {

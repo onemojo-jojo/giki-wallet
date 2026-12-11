@@ -147,6 +147,11 @@ Copy `.env.example` to `.env` and configure:
 | `JAZZCASH_PASSWORD` | JazzCash merchant password |
 | `JAZZCASH_INTEGRITY_SALT` | JazzCash HMAC integrity salt |
 | `APP_URL` | Public-facing URL (e.g., `https://giktransport.giki.edu.pk`) |
+| `VITE_TURNSTILE_SITE_KEY` | **Public** Cloudflare Turnstile site key (frontend build-time only) |
+| `TURNSTILE_SECRET` | **Private** Turnstile secret (backend only; required when `ENV=production`) |
+| `TURNSTILE_HOSTNAMES` | Comma-separated hostnames allowed in Siteverify responses (required when `ENV=production`) |
+
+For login CAPTCHA, create a **managed** Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/turnstile) and add every user-facing hostname (e.g. `giktransport.giki.edu.pk`). Use Cloudflare’s [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally (`1x00000000000000000000AA` / `1x0000000000000000000000000000000AA`). Never commit real production secrets.
 
 ---
 
@@ -223,7 +228,7 @@ All endpoints are served under `/api` via the Nginx reverse proxy. Authenticatio
 | :--- | :--- | :--- |
 | `GET` | `/health` | Health check |
 | `POST` | `/auth/register` | User registration |
-| `POST` | `/auth/signin` | Login (rate-limited) |
+| `POST` | `/auth/signin` | Login (rate-limited; requires `turnstile_token`) |
 | `POST` | `/auth/refresh` | Refresh access token |
 | `POST` | `/auth/signout` | Logout / revoke refresh token |
 | `GET` | `/auth/verify` | Email verification |

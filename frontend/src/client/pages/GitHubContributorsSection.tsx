@@ -1,0 +1,94 @@
+import { Loader2 } from 'lucide-react';
+import { ErrorState } from '@/shared/components/ui/ErrorState';
+import { useGitHubContributors } from '@/hooks/useGitHubContributors';
+
+const contributionLabel = (count: number) =>
+    count === 1 ? '1 contribution' : `${count.toLocaleString()} contributions`;
+
+export const GitHubContributorsSection = () => {
+    const { data, isPending, isError, error, refetch, isFetching } = useGitHubContributors();
+
+    return (
+        <section className="pt-8 border-t border-gray-100 space-y-6" aria-labelledby="github-contributors-heading">
+            <div className="space-y-2 text-center md:text-left">
+                <h2 id="github-contributors-heading" className="text-2xl font-bold text-gray-900">
+                    GitHub Contributors
+                </h2>
+                <p className="text-gray-600 max-w-2xl">
+                    Recognizing the people who help build and improve GIKI Wallet.
+                </p>
+            </div>
+
+            {isPending && (
+                <div className="flex items-center justify-center gap-2 py-10 text-gray-500" role="status">
+                    <Loader2 className="w-5 h-5 animate-spin text-primary" aria-hidden />
+                    <span>Loading contributors...</span>
+                </div>
+            )}
+
+            {!isPending && isError && (
+                <ErrorState
+                    message={error instanceof Error ? error.message : 'Failed to load contributors'}
+                    onRetry={() => {
+                        void refetch();
+                    }}
+                />
+            )}
+
+            {!isPending && !isError && data?.length === 0 && (
+                <p className="text-center py-10 text-gray-500">
+                    No GitHub contributors to show yet.
+                </p>
+            )}
+
+            {!isPending && !isError && data && data.length > 0 && (
+                <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 list-none p-0 m-0">
+                    {data.map((contributor) => (
+                        <li key={contributor.login}>
+                            <a
+                                href={contributor.html_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="flex items-center gap-4 p-4 rounded-xl border border-gray-100 bg-white shadow-sm hover:border-primary/30 hover:shadow-md transition-all duration-200 group"
+                            >
+                                <img
+                                    src={contributor.avatar_url}
+                                    alt={`${contributor.login}'s GitHub avatar`}
+                                    width={56}
+                                    height={56}
+                                    className="w-14 h-14 rounded-full object-cover shrink-0 ring-2 ring-transparent group-hover:ring-primary/20 transition-all"
+                                    loading="lazy"
+                                />
+                                <ContributorMeta
+                                    login={contributor.login}
+                                    contributions={contributor.contributions}
+                                />
+                            </a>
+                        </li>
+                    ))}
+                </ul>
+            )}
+
+            {isFetching && !isPending && (
+                <p className="sr-only" role="status">
+                    Refreshing contributors
+                </p>
+            )}
+        </section>
+    );
+};
+
+const ContributorMeta = ({
+    login,
+    contributions,
+}: {
+    login: string;
+    contributions: number;
+}) => (
+    <div className="min-w-0 text-left space-y-0.5">
+        <p className="font-semibold text-gray-900 truncate group-hover:text-primary transition-colors">
+            {login}
+        </p>
+        <p className="text-sm text-gray-500">{contributionLabel(contributions)}</p>
+    </div>
+);

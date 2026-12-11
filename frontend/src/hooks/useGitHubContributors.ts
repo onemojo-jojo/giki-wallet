@@ -1,70 +1,81 @@
 import { useQuery } from '@tanstack/react-query';
 
-interface GitHubContributor {
+export interface GitHubContributor {
     login: string;
     avatar_url: string;
     contributions: number;
     html_url: string;
 }
 
-// Get repo from environment or use default
-const getRepoPath = () => {
-    // Try to get from environment variable
+const DEFAULT_REPO = 'onemojo-jojo/giki-wallet';
+const GITHUB_API = 'https://api.github.com';
+
+export const getGitHubRepoPath = (): string => {
     const repo = import.meta.env.VITE_GITHUB_REPO;
-    if (repo) return repo;
-    
-    // Default based on workspace path structure
-    // Format: owner/repo (e.g., "hash-walker/transport-system")
-    return 'hash-walker/transport-system';
+    if (typeof repo === 'string' && repo.trim()) {
+        return repo.trim();
+    }
+    return DEFAULT_REPO;
 };
 
-const fetchContributors = async (): Promise<GitHubContributor[]> => {
-    const repo = getRepoPath();
-    
-    // Optional: Add GitHub token for private repos
-    // Get token from environment variable
-    const token = import.meta.env.VITE_GITHUB_TOKEN;
-    
-    const headers: HeadersInit = {
-        'Accept': 'application/vnd.github.v3+json',
-    };
-    
-    // Add token if available (for private repos)
-    if (token) {
-        headers['Authorization'] = `token ${token}`;
+const isGitHubContributor = (value: unknown): value is GitHubContributor => {
+    if (!value || typeof value !== 'object') {
+        return false;
     }
-    
-    const response = await fetch(
-        `https://api.github.com/repos/${repo}/contributors?per_page=10`,
-        { headers }
+    const entry = value as Record<string, unknown>;
+    return (
+        typeof entry.login === 'string' &&
+        typeof entry.avatar_url === 'string' &&
+        typeof entry.html_url === 'string' &&
+        typeof entry.contributions === 'number' &&
+        Number.isFinite(entry.contributions)
     );
-    
-    // Handle different error cases
+};
+
+export const fetchGitHubContributors = async (
+    repo: string = getGitHubRepoPath(),
+): Promise<GitHubContributor[]> => {
+    const response = await fetch(
+        `${GITHUB_API}/repos/${repo}/contributors?per_page=100`,
+        {
+            headers: {
+                Accept: 'application/vnd.github+json',
+            },
+        },
+    );
+
     if (response.status === 404) {
-        // Repo not found or is private without token
-        throw new Error('Repository not found or is private');
+        throw new Error('Repository not found');
     }
-    
+
     if (response.status === 403) {
-        // Rate limit or access denied
-        throw new Error('Access denied or rate limit exceeded');
+        throw new Error('GitHub API rate limit exceeded. Please try again later.');
     }
-    
+
     if (!response.ok) {
         throw new Error('Failed to fetch contributors');
     }
-    
-    const data = await response.json();
-    return data;
+
+    let data: unknown;
+    try {
+        data = await response.json();
+    } catch {
+        throw new Error('Invalid response from GitHub');
+    }
+
+    if (!Array.isArray(data)) {
+        throw new Error('Invalid response from GitHub');
+    }
+
+    return data.filter(isGitHubContributor);
 };
 
 export const useGitHubContributors = () => {
+    const repo = getGitHubRepoPath();
+
     return useQuery({
-        queryKey: ['github-contributors'],
-        queryFn: fetchContributors,
-        staleTime: 1000 * 60 * 60, // Cache for 1 hour
-        retry: 1, // Only retry once
-        refetchOnWindowFocus: false, // Don't refetch on window focus
+        queryKey: ['github-contributors', repo],
+        queryFn: () => fetchGitHubContributors(repo),
+        staleTime: 1000 * 60 * 60,
     });
 };
-

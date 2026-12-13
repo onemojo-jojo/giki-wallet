@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -29,24 +33,18 @@ func TestConfirmBatchUsesOnePoolConnection(t *testing.T) {
 	}
 
 	runID := strings.ReplaceAll(uuid.New().String(), "-", "")
+	// The revenue wallet name is global. Run against a private database so this
+	// test can create and remove that row without touching the shared database.
+	databaseURL = provisionIsolatedDatabase(t, databaseURL)
 	adminPool := openConfiguredPool(t, databaseURL, 4, "confirm-admin-"+runID[:12])
 	testPool := openConfiguredPool(t, databaseURL, 1, "confirm-pool-"+runID[:12])
 	require.Equal(t, int32(1), testPool.Stat().MaxConns())
+	requireIsolatedDatabase(t, adminPool)
 
 	loc := mustKarachi(t)
 	svc := NewService(testPool, wallet.NewService(testPool, "confirm-batch-test-secret"), worker.NewWorker(testPool, nil), loc)
 
-	parkCtx, parkCancel := context.WithTimeout(context.Background(), confirmBatchTimeout)
-	defer parkCancel()
-	parkedID := parkRevenueWallet(t, parkCtx, adminPool, runID)
-
 	var createdRevenueID uuid.UUID
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), confirmBatchTimeout)
-		defer cancel()
-		removeRevenueWallet(t, cleanupCtx, adminPool, createdRevenueID)
-		restoreRevenueWallet(t, cleanupCtx, adminPool, parkedID)
-	})
 
 	t.Run("failed confirmation rolls back wallet ticket and ledger", func(t *testing.T) {
 		fixture := seedConfirmFixture(t, adminPool, runID, "rollback", "STUDENT", false)
@@ -307,53 +305,6 @@ func seedConfirmFixture(t *testing.T, pool *pgxpool.Pool, runID, label, userType
 	return fixture
 }
 
-func parkRevenueWallet(t *testing.T, ctx context.Context, pool *pgxpool.Pool, runID string) uuid.UUID {
-	t.Helper()
-	var id uuid.UUID
-	err := pool.QueryRow(ctx, `
-		SELECT id FROM giki_wallet.wallets
-		WHERE name = 'Transport Revenue' AND type = 'SYS_REVENUE'
-	`).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil
-	}
-	require.NoError(t, err)
-
-	tag, err := pool.Exec(ctx, `
-		UPDATE giki_wallet.wallets
-		SET name = $2
-		WHERE id = $1 AND name = 'Transport Revenue' AND type = 'SYS_REVENUE'
-	`, id, "Transport Revenue parked "+runID)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), tag.RowsAffected())
-	return id
-}
-
-func restoreRevenueWallet(t *testing.T, ctx context.Context, pool *pgxpool.Pool, parkedID uuid.UUID) {
-	t.Helper()
-	if parkedID == uuid.Nil {
-		return
-	}
-	tag, err := pool.Exec(ctx, `
-		UPDATE giki_wallet.wallets
-		SET name = 'Transport Revenue'
-		WHERE id = $1 AND type = 'SYS_REVENUE'
-	`, parkedID)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), tag.RowsAffected())
-}
-
-func removeRevenueWallet(t *testing.T, ctx context.Context, pool *pgxpool.Pool, walletID uuid.UUID) {
-	t.Helper()
-	if walletID == uuid.Nil {
-		return
-	}
-	_, err := pool.Exec(ctx, `DELETE FROM giki_wallet.ledger WHERE wallet_id = $1`, walletID)
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `DELETE FROM giki_wallet.wallets WHERE id = $1`, walletID)
-	require.NoError(t, err)
-}
-
 func cleanupConfirmFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fixture confirmFixture) {
 	t.Helper()
 	_, err := pool.Exec(ctx, `DELETE FROM giki_wallet.jobs WHERE payload::text LIKE '%' || $1 || '%'`, fixture.email)
@@ -452,4 +403,145 @@ func walletBalance(t *testing.T, ctx context.Context, pool *pgxpool.Pool, wallet
 	}
 	require.NoError(t, err)
 	return balance
+}
+
+const isolatedDatabasePrefix = "giki_confirm_"
+
+var (
+	gooseUpDirective   = regexp.MustCompile(`(?i)^--\s+\+goose\s+up\b`)
+	gooseDownDirective = regexp.MustCompile(`(?i)^--\s+\+goose\s+down\b`)
+	gooseDirective     = regexp.MustCompile(`(?i)^--\s+\+goose\b`)
+)
+
+// provisionIsolatedDatabase creates an empty database on the same server as
+// databaseURL and applies the repo schema there. Cleanup drops only that
+// database. CREATE DATABASE ... TEMPLATE is not used, because PostgreSQL
+// refuses to copy a database that still has other sessions.
+func provisionIsolatedDatabase(t *testing.T, databaseURL string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cfg, err := pgx.ParseConfig(databaseURL)
+	require.NoError(t, err)
+
+	maintCfg := cfg.Copy()
+	maint, err := connectMaintenance(ctx, maintCfg)
+	require.NoError(t, err)
+	defer maint.Close(ctx)
+
+	dbName := isolatedDatabasePrefix + strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
+	ident := pgx.Identifier{dbName}.Sanitize()
+	_, err = maint.Exec(ctx, "CREATE DATABASE "+ident)
+	require.NoErrorf(t, err, "create isolated database %s", dbName)
+
+	t.Cleanup(func() {
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer dropCancel()
+		dropConn, dropErr := connectMaintenance(dropCtx, maintCfg)
+		if dropErr != nil {
+			t.Errorf("connect to drop isolated database %s: %v", dbName, dropErr)
+			return
+		}
+		defer dropConn.Close(dropCtx)
+		_, dropErr = dropConn.Exec(dropCtx, "DROP DATABASE IF EXISTS "+ident+" WITH (FORCE)")
+		if dropErr != nil {
+			t.Errorf("drop isolated database %s: %v", dbName, dropErr)
+		}
+	})
+
+	appCfg := cfg.Copy()
+	appCfg.Database = dbName
+	app, err := pgx.ConnectConfig(ctx, appCfg)
+	require.NoError(t, err)
+	defer app.Close(ctx)
+	applySchema(t, ctx, app)
+
+	parsed, err := url.Parse(databaseURL)
+	require.NoError(t, err)
+	require.Contains(t, []string{"postgres", "postgresql"}, parsed.Scheme)
+	parsed.Path = "/" + dbName
+	return parsed.String()
+}
+
+func connectMaintenance(ctx context.Context, cfg *pgx.ConnConfig) (*pgx.Conn, error) {
+	primary := cfg.Copy()
+	primary.Database = "postgres"
+	conn, err := pgx.ConnectConfig(ctx, primary)
+	if err == nil {
+		return conn, nil
+	}
+	fallback := cfg.Copy()
+	fallback.Database = "template1"
+	conn, fallbackErr := pgx.ConnectConfig(ctx, fallback)
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("connect to postgres: %w; connect to template1: %v", err, fallbackErr)
+	}
+	return conn, nil
+}
+
+func requireIsolatedDatabase(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), confirmBatchTimeout)
+	defer cancel()
+	var name string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT current_database()`).Scan(&name))
+	require.Truef(t, strings.HasPrefix(name, isolatedDatabasePrefix), "ConfirmBatch test is connected to %s", name)
+}
+
+func applySchema(t *testing.T, ctx context.Context, conn *pgx.Conn) {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	schemaDir := filepath.Join(filepath.Dir(file), "..", "..", "sql", "schema")
+	entries, err := os.ReadDir(schemaDir)
+	require.NoError(t, err)
+
+	applied := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(schemaDir, entry.Name()))
+		require.NoError(t, err)
+		script := gooseUpSQL(string(body))
+		require.NotEmptyf(t, strings.TrimSpace(script), "%s has no goose Up section", entry.Name())
+		require.NoErrorf(t, execScript(ctx, conn, script), "apply %s", entry.Name())
+		applied++
+	}
+	require.NotZero(t, applied)
+}
+
+func gooseUpSQL(file string) string {
+	var b strings.Builder
+	inUp := false
+	for _, line := range strings.Split(file, "\n") {
+		trim := strings.TrimSpace(line)
+		if gooseDownDirective.MatchString(trim) {
+			break
+		}
+		if gooseUpDirective.MatchString(trim) {
+			inUp = true
+			continue
+		}
+		if gooseDirective.MatchString(trim) {
+			continue
+		}
+		if inUp {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func execScript(ctx context.Context, conn *pgx.Conn, script string) error {
+	mrr := conn.PgConn().Exec(ctx, script)
+	for mrr.NextResult() {
+		if _, err := mrr.ResultReader().Close(); err != nil {
+			mrr.Close()
+			return err
+		}
+	}
+	return mrr.Close()
 }

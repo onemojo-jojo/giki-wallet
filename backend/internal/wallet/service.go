@@ -266,6 +266,27 @@ func (s *Service) GetSystemWalletByNameInTx(ctx context.Context, tx pgx.Tx, wall
 	return sysWallet.ID, nil
 }
 
+// GetOrCreateSystemWalletInTx upserts a system wallet on the caller's transaction.
+// ON CONFLICT covers concurrent creation. A unique-violation retry cannot run
+// inside this transaction, because PostgreSQL aborts the transaction on 23505.
+func (s *Service) GetOrCreateSystemWalletInTx(ctx context.Context, tx pgx.Tx, walletName SystemWalletName, walletType SystemWalletType) (uuid.UUID, error) {
+	if tx == nil {
+		return uuid.Nil, commonerrors.Wrap(ErrDatabase, fmt.Errorf("transaction is required"))
+	}
+
+	sysWallet, err := s.q.WithTx(tx).GetOrCreateSystemWalletAtomic(ctx, wallet.GetOrCreateSystemWalletAtomicParams{
+		UserID: pgtype.UUID{Valid: false},
+		Name:   common.StringToText(string(walletName)),
+		Type:   common.StringToText(string(walletType)),
+		Status: "ACTIVE",
+	})
+	if err != nil {
+		return uuid.Nil, commonerrors.Wrap(ErrDatabase, err)
+	}
+
+	return sysWallet.ID, nil
+}
+
 func (s *Service) GetUserBalance(ctx context.Context, userID uuid.UUID) (*BalanceResponse, error) {
 	w, err := s.GetOrCreateWallet(ctx, nil, userID)
 	if err != nil {

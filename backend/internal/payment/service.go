@@ -488,7 +488,7 @@ func (s *Service) creditWalletFromPayment(ctx context.Context, tx pgx.Tx, userID
 	}
 
 	// get system liability wallet (where top-up money comes from)
-	systemLiabilityWalletID, err := s.walletS.GetSystemWalletByName(ctx, wallet.GikiWallet, wallet.SystemWalletLiability)
+	systemLiabilityWalletID, err := s.walletS.GetOrCreateSystemWalletInTx(ctx, tx, wallet.GikiWallet, wallet.SystemWalletLiability)
 	if err != nil {
 		return fmt.Errorf("failed to get system liability wallet: %w", err)
 	}

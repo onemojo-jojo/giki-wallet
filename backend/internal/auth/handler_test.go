@@ -11,7 +11,7 @@ import (
 )
 
 func TestAuthenticate_WithoutCredentials_Returns401JSON(t *testing.T) {
-	h := NewHandler(&Service{jwtSecret: "test-jwt-secret"}, nil, "")
+	h := NewHandler(&Service{jwtSecret: "test-jwt-secret"}, nil, "", nil)
 
 	handlerCalled := false
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

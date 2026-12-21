@@ -290,10 +290,12 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			return commonerrors.Wrap(commonerrors.ErrDatabase, quotaErr)
 		}
 
+		weekStart, weekEnd := s.quotaWeekBounds(trip.DepartureTime)
 		usage, usageErr := qtx.GetWeeklyTicketCountByDirection(ctx, transport_db.GetWeeklyTicketCountByDirectionParams{
-			UserID:        userID,
-			Direction:     trip.Direction,
-			ReferenceTime: trip.DepartureTime,
+			UserID:    userID,
+			Direction: trip.Direction,
+			WeekStart: weekStart,
+			WeekEnd:   weekEnd,
 		})
 
 		if usageErr != nil {
@@ -566,6 +568,7 @@ func (s *Service) GetUserQuota(ctx context.Context, userID uuid.UUID, userRole s
 
 	directions := []string{"OUTBOUND", "INBOUND"}
 	resp := &QuotaResponse{}
+	now := time.Now()
 
 	for _, dir := range directions {
 		// 1. Get rule
@@ -581,16 +584,18 @@ func (s *Service) GetUserQuota(ctx context.Context, userID uuid.UUID, userRole s
 		}
 
 		// 2. Get usage
+		weekStart, weekEnd := s.quotaWeekBounds(now)
 		usage, err := s.q.GetWeeklyTicketCountByDirection(ctx, transport_db.GetWeeklyTicketCountByDirectionParams{
-			UserID:        userID,
-			Direction:     dir,
-			ReferenceTime: time.Now(),
+			UserID:    userID,
+			Direction: dir,
+			WeekStart: weekStart,
+			WeekEnd:   weekEnd,
 		})
 		if err != nil {
 			return nil, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
 
-		extraBookings, err := s.GetQuotaExtraBookings(ctx, s.dbPool, userID, dir, time.Now())
+		extraBookings, err := s.GetQuotaExtraBookings(ctx, s.dbPool, userID, dir, now)
 		if err != nil {
 			return nil, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
@@ -611,10 +616,17 @@ func (s *Service) GetUserQuota(ctx context.Context, userID uuid.UUID, userRole s
 	return resp, nil
 }
 
-func (s *Service) GetQuotaExtraBookings(ctx context.Context, db transport_db.DBTX, userID uuid.UUID, direction string, referenceTime time.Time) (int, error) {
+// quotaWeekBounds returns [start, end) for the quota week containing referenceTime in s.loc (Monday 00:00 local).
+func (s *Service) quotaWeekBounds(referenceTime time.Time) (start, end time.Time) {
 	local := referenceTime.In(s.loc)
 	daysSinceMonday := (int(local.Weekday()) + 6) % 7
-	weekStart := time.Date(local.Year(), local.Month(), local.Day()-daysSinceMonday, 0, 0, 0, 0, s.loc)
+	start = time.Date(local.Year(), local.Month(), local.Day()-daysSinceMonday, 0, 0, 0, 0, s.loc)
+	end = start.AddDate(0, 0, 7)
+	return start, end
+}
+
+func (s *Service) GetQuotaExtraBookings(ctx context.Context, db transport_db.DBTX, userID uuid.UUID, direction string, referenceTime time.Time) (int, error) {
+	weekStart, _ := s.quotaWeekBounds(referenceTime)
 	var extra int
 	err := db.QueryRow(ctx, `
 		SELECT COALESCE(MAX(extra_bookings), 0)

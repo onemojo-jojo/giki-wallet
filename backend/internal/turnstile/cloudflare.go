@@ -144,8 +144,13 @@ func classifySiteverifyFailure(codes []string) error {
 		return ErrCaptchaInvalid
 	}
 	for _, code := range codes {
+		if code == "invalid-input-secret" {
+			return commonerrors.ErrExternalService
+		}
+	}
+	for _, code := range codes {
 		switch code {
-		case "timeout-or-duplicate", "invalid-input-response", "invalid-input-secret", "missing-input-response":
+		case "timeout-or-duplicate", "invalid-input-response", "missing-input-response":
 			return ErrCaptchaInvalid
 		}
 	}

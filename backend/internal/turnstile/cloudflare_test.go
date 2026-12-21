@@ -97,6 +97,21 @@ func TestVerifyInvalidToken(t *testing.T) {
 	require.ErrorIs(t, err, ErrCaptchaInvalid)
 }
 
+func TestVerifyInvalidSecretIsExternalServiceError(t *testing.T) {
+	v := testVerifier(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, siteverifyResponse{
+			Success:    false,
+			ErrorCodes: []string{"invalid-input-secret"},
+		}), nil
+	}))
+	err := v.Verify(context.Background(), "token", "", LoginAction)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrCaptchaInvalid)
+	var appErr *commonerrors.AppError
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, commonerrors.ErrExternalService.Code, appErr.Code)
+}
+
 func TestVerifyExpiredOrReusedToken(t *testing.T) {
 	v := testVerifier(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return jsonResponse(http.StatusOK, siteverifyResponse{

@@ -151,7 +151,7 @@ Copy `.env.example` to `.env` and configure:
 | `TURNSTILE_SECRET` | **Private** Turnstile secret (backend only; required when `ENV=production`) |
 | `TURNSTILE_HOSTNAMES` | Comma-separated hostnames allowed in Siteverify responses (required when `ENV=production`) |
 
-Turnstile protects login, sign-up, password reset, seat holds, and booking confirmation. Create a **managed** Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/turnstile) and add every user-facing hostname (e.g. `giktransport.giki.edu.pk`). Use Cloudflare’s [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally with `ENV=development` (`1x00000000000000000000AA` / `1x0000000000000000000000000000000AA`). Production rejects those test credentials and must not list `localhost` or `127.0.0.1` in `TURNSTILE_HOSTNAMES`. Never commit real production secrets. Each protected request sends `turnstile_token` and is verified server-side for the matching action: `login`, `signup`, `forgot_password`, `reset_password`, `hold`, `confirm_booking`.
+Turnstile protects login, sign-up, password reset, seat holds, and booking confirmation. Wallet top-up does not use Turnstile. Create a **managed** Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/turnstile) and add every user-facing hostname (e.g. `giktransport.giki.edu.pk`). Use Cloudflare’s [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally with `ENV=development` (`1x00000000000000000000AA` / `1x0000000000000000000000000000000AA`). Production rejects those test credentials and must not list `localhost` or `127.0.0.1` in `TURNSTILE_HOSTNAMES`. Never commit real production secrets. Each protected request sends `turnstile_token` and is verified server-side for the matching action: `login`, `signup`, `forgot_password`, `reset_password`, `hold`, `confirm_booking`. A return trip needs a fresh token for each hold. A misconfigured `TURNSTILE_SECRET` is reported as an external-service error.
 
 ---
 
@@ -312,9 +312,9 @@ cat SCHEMA_DIAGRAM.dbml
 
 The project uses **GitHub Actions** for continuous deployment:
 
-1. **On push to `main`** → builds 4 Docker images in parallel:
-   - `giki-wallet-backend`
-   - `giki-wallet-frontend`
+1. **On push to `main`** → builds 4 Docker images:
+   - `giki-wallet-frontend` first, and the production build fails if `VITE_TURNSTILE_SITE_KEY` is missing or a Cloudflare test key
+   - `giki-wallet-backend` only after that frontend build succeeds
    - `giki-wallet-nginx`
    - `giki-wallet-migrations`
 2. Images are pushed to **GitHub Container Registry** (`ghcr.io`)

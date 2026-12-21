@@ -29,6 +29,8 @@ const (
 	ActionLoginSuccess    = "LOGIN_SUCCESS"
 	ActionLoginFailure    = "LOGIN_FAILURE"
 	ActionLoginCaptcha    = "LOGIN_CAPTCHA_FAILURE"
+	ActionBookingCaptcha  = "BOOKING_CAPTCHA_FAILURE"
+	ActionCaptchaFailure  = "CAPTCHA_FAILURE"
 	ActionLogout          = "LOGOUT"
 	ActionRegister        = "REGISTER"
 	ActionPasswordChange  = "PASSWORD_CHANGE"

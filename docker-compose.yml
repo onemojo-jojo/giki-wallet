@@ -69,7 +69,7 @@ services:
       - TOKEN_SECRET=${TOKEN_SECRET}
       - LEDGER_HASH_SECRET=${LEDGER_HASH_SECRET}
 
-      # Cloudflare Turnstile (login CAPTCHA — secret must not reach the frontend)
+      # Cloudflare Turnstile (secret must not reach the frontend)
       - TURNSTILE_SECRET=${TURNSTILE_SECRET}
       - TURNSTILE_HOSTNAMES=${TURNSTILE_HOSTNAMES}
 

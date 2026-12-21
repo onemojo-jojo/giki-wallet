@@ -18,6 +18,7 @@ export const topUpRequestSchema = z.object({
     method: paymentMethodSchema,
     phone_number: z.string().optional(),
     cnic_last6: z.string().optional(),
+    turnstile_token: z.string().min(1, 'Security verification is required'),
 });
 
 export const topUpResultSchema = z.object({

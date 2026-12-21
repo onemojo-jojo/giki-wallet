@@ -22,8 +22,7 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 func testVerifier(t *testing.T, transport http.RoundTripper) *CloudflareVerifier {
 	t.Helper()
 	return NewCloudflareVerifier(Config{
-		Secret:         "test-secret",
-		ExpectedAction: LoginAction,
+		Secret: "test-secret",
 		AllowedHostnames: map[string]struct{}{
 			"localhost":                {},
 			"giktransport.giki.edu.pk": {},
@@ -55,20 +54,22 @@ func TestVerifyValidToken(t *testing.T) {
 		}), nil
 	}))
 
-	err := v.Verify(context.Background(), "good-token", "203.0.113.10")
+	err := v.Verify(context.Background(), "good-token", "203.0.113.10", LoginAction)
 	require.NoError(t, err)
 }
 
 func TestVerifyMissingSecret(t *testing.T) {
 	v := NewCloudflareVerifier(Config{
-		Secret:         "",
-		ExpectedAction: LoginAction,
-		HTTPClient:     &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		Secret: "",
+		AllowedHostnames: map[string]struct{}{
+			"localhost": {},
+		},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			t.Fatal("siteverify should not be called when secret is not configured")
 			return nil, nil
 		})},
 	})
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.Error(t, err)
 	var appErr *commonerrors.AppError
 	require.ErrorAs(t, err, &appErr)
@@ -81,7 +82,7 @@ func TestVerifyMissingToken(t *testing.T) {
 		t.Fatal("siteverify should not be called for missing token")
 		return nil, nil
 	}))
-	err := v.Verify(context.Background(), "", "1.2.3.4")
+	err := v.Verify(context.Background(), "", "1.2.3.4", LoginAction)
 	require.ErrorIs(t, err, ErrCaptchaRequired)
 }
 
@@ -92,7 +93,7 @@ func TestVerifyInvalidToken(t *testing.T) {
 			ErrorCodes: []string{"invalid-input-response"},
 		}), nil
 	}))
-	err := v.Verify(context.Background(), "bad-token", "")
+	err := v.Verify(context.Background(), "bad-token", "", LoginAction)
 	require.ErrorIs(t, err, ErrCaptchaInvalid)
 }
 
@@ -103,7 +104,7 @@ func TestVerifyExpiredOrReusedToken(t *testing.T) {
 			ErrorCodes: []string{"timeout-or-duplicate"},
 		}), nil
 	}))
-	err := v.Verify(context.Background(), "reused-token", "")
+	err := v.Verify(context.Background(), "reused-token", "", LoginAction)
 	require.ErrorIs(t, err, ErrCaptchaInvalid)
 }
 
@@ -115,8 +116,41 @@ func TestVerifyWrongAction(t *testing.T) {
 			Hostname: "localhost",
 		}), nil
 	}))
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.ErrorIs(t, err, ErrCaptchaFailed)
+}
+
+func TestVerifyRejectsLoginActionForBookingVerifier(t *testing.T) {
+	v := NewCloudflareVerifier(Config{
+		Secret: "test-secret",
+		AllowedHostnames: map[string]struct{}{
+			"localhost": {},
+		},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, siteverifyResponse{
+				Success:  true,
+				Action:   LoginAction,
+				Hostname: "localhost",
+			}), nil
+		})},
+	})
+	err := v.Verify(context.Background(), "token", "", ConfirmBookingAction)
+	require.ErrorIs(t, err, ErrCaptchaFailed)
+}
+
+func TestVerifyRejectsEmptyHostnameAllowlist(t *testing.T) {
+	v := NewCloudflareVerifier(Config{
+		Secret: "test-secret",
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			t.Fatal("siteverify should not be called when hostname allowlist is empty")
+			return nil, nil
+		})},
+	})
+	err := v.Verify(context.Background(), "token", "", LoginAction)
+	require.Error(t, err)
+	var appErr *commonerrors.AppError
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, commonerrors.ErrInternal.Code, appErr.Code)
 }
 
 func TestVerifyUnapprovedHostname(t *testing.T) {
@@ -127,7 +161,7 @@ func TestVerifyUnapprovedHostname(t *testing.T) {
 			Hostname: "evil.example",
 		}), nil
 	}))
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.ErrorIs(t, err, ErrCaptchaFailed)
 }
 
@@ -138,7 +172,7 @@ func TestVerifySiteverifyNon2xx(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("upstream error")),
 		}, nil
 	}))
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.Error(t, err)
 	var appErr *commonerrors.AppError
 	require.ErrorAs(t, err, &appErr)
@@ -149,7 +183,7 @@ func TestVerifyTimeout(t *testing.T) {
 	v := testVerifier(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return nil, &timeoutNetError{}
 	}))
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.Error(t, err)
 	var appErr *commonerrors.AppError
 	require.ErrorAs(t, err, &appErr)
@@ -163,7 +197,7 @@ func TestVerifyMalformedJSON(t *testing.T) {
 			Body:       io.NopCloser(strings.NewReader("{not-json")),
 		}, nil
 	}))
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.Error(t, err)
 	var appErr *commonerrors.AppError
 	require.ErrorAs(t, err, &appErr)
@@ -180,7 +214,7 @@ func TestVerifyNetworkFailure(t *testing.T) {
 	v := testVerifier(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return nil, context.DeadlineExceeded
 	}))
-	err := v.Verify(context.Background(), "token", "")
+	err := v.Verify(context.Background(), "token", "", LoginAction)
 	require.Error(t, err)
 }
 

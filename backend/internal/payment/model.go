@@ -29,6 +29,7 @@ type TopUpRequest struct {
 	Method         PaymentMethod `json:"method"`
 	PhoneNumber    string        `json:"phone_number,omitempty"`
 	CNICLast6      string        `json:"cnic_last6,omitempty"`
+	TurnstileToken string        `json:"turnstile_token"`
 }
 
 // TopUpResult Backend → frontend

@@ -11,6 +11,9 @@ interface JazzCashPaymentProps {
     onFailure?: (error: string) => void;
     maxLimit?: number;
     currentBalance?: number;
+    turnstileToken: string | null;
+    captchaReady: boolean;
+    onCaptchaConsumed?: () => void;
 }
 
 const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
@@ -20,7 +23,10 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
     onSuccess,
     onFailure,
     maxLimit,
-    currentBalance
+    currentBalance,
+    turnstileToken,
+    captchaReady,
+    onCaptchaConsumed,
 }) => {
     // 1. Destructure the new props here
     const {
@@ -34,7 +40,8 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
     } = useJazzCashPayment(
         amount,
         phoneNumber,
-        cnicLast6
+        cnicLast6,
+        turnstileToken
     );
 
     // Sync with parent callbacks
@@ -43,8 +50,11 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
             toast.success(`G-Bux ${amount.toLocaleString()} added to wallet!`);
             if (onSuccess) onSuccess();
         }
-        if (status === 'failed' && onFailure) onFailure(errorMessage || 'Unknown error');
-    }, [status, onSuccess, onFailure, errorMessage, amount]);
+        if (status === 'failed') {
+            onCaptchaConsumed?.();
+            if (onFailure) onFailure(errorMessage || 'Unknown error');
+        }
+    }, [status, onSuccess, onFailure, errorMessage, amount, onCaptchaConsumed]);
 
     if (status === 'success') {
         return (
@@ -200,7 +210,7 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
                                 }
                                 initiatePayment();
                             }}
-                            disabled={!amount || !phoneNumber}
+                            disabled={!amount || !phoneNumber || !captchaReady}
                             className="w-full bg-gray-900 hover:bg-black disabled:bg-gray-400 text-white font-bold py-5 rounded-2xl shadow-xl shadow-gray-200 transition-all flex items-center justify-center gap-3 overflow-hidden group"
                         >
                             <span className="relative z-10">Pay with JazzCash</span>

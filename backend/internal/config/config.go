@@ -4,6 +4,8 @@ import (
 	"log"
 	"os"
 	"time"
+
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 )
 
 type Config struct {
@@ -106,19 +108,40 @@ func loadTurnstileConfig() TurnstileConfig {
 	if env == "" {
 		env = "production"
 	}
-	if env == "production" {
-		if secret == "" {
-			log.Fatalf("Required environment variable TURNSTILE_SECRET is not set")
-		}
-		if hostnames == "" {
-			log.Fatalf("Required environment variable TURNSTILE_HOSTNAMES is not set")
-		}
+	if err := ValidateTurnstileSettings(env, secret, hostnames); err != nil {
+		log.Fatal(err)
 	}
 	return TurnstileConfig{
 		Secret:           secret,
 		AllowedHostnames: hostnames,
 	}
 }
+
+// ValidateTurnstileSettings checks Turnstile env values without reading process state.
+func ValidateTurnstileSettings(env, secret, hostnames string) error {
+	production := env == "production"
+	if production {
+		if secret == "" {
+			return errString("Required environment variable TURNSTILE_SECRET is not set")
+		}
+		if turnstile.IsTestSecret(secret) {
+			return errString("TURNSTILE_SECRET must not use a Cloudflare test secret in production")
+		}
+		if hostnames == "" {
+			return errString("Required environment variable TURNSTILE_HOSTNAMES is not set")
+		}
+	}
+	if hostnames != "" || production {
+		if err := turnstile.ValidateHostnames(turnstile.ParseHostnames(hostnames), production); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 func getRequiredEnv(key string) string {
 	value := os.Getenv(key)

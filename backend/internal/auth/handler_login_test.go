@@ -17,7 +17,7 @@ type mockTurnstileVerifier struct {
 	err error
 }
 
-func (m mockTurnstileVerifier) Verify(context.Context, string, string) error {
+func (m mockTurnstileVerifier) Verify(context.Context, string, string, string) error {
 	return m.err
 }
 

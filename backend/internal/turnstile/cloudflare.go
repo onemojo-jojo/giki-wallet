@@ -21,7 +21,6 @@ const maxTokenLength = 2048
 // Config holds server-side Turnstile settings.
 type Config struct {
 	Secret            string
-	ExpectedAction    string
 	AllowedHostnames  map[string]struct{}
 	HTTPClient        *http.Client
 	SiteverifyTimeout time.Duration
@@ -46,14 +45,8 @@ func NewCloudflareVerifier(cfg Config) *CloudflareVerifier {
 		client = &http.Client{Timeout: timeout}
 	}
 
-	expectedAction := cfg.ExpectedAction
-	if expectedAction == "" {
-		expectedAction = LoginAction
-	}
-
 	return &CloudflareVerifier{
 		secret:           cfg.Secret,
-		expectedAction:   expectedAction,
 		allowedHostnames: cfg.AllowedHostnames,
 		httpClient:       client,
 	}
@@ -62,12 +55,11 @@ func NewCloudflareVerifier(cfg Config) *CloudflareVerifier {
 // CloudflareVerifier verifies tokens against Cloudflare Siteverify.
 type CloudflareVerifier struct {
 	secret           string
-	expectedAction   string
 	allowedHostnames map[string]struct{}
 	httpClient       *http.Client
 }
 
-func (v *CloudflareVerifier) Verify(ctx context.Context, token string, remoteIP string) error {
+func (v *CloudflareVerifier) Verify(ctx context.Context, token string, remoteIP string, expectedAction string) error {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return ErrCaptchaRequired
@@ -76,6 +68,12 @@ func (v *CloudflareVerifier) Verify(ctx context.Context, token string, remoteIP 
 		return ErrCaptchaInvalid
 	}
 	if v.secret == "" {
+		return commonerrors.ErrInternal
+	}
+	if strings.TrimSpace(expectedAction) == "" {
+		return commonerrors.ErrInternal
+	}
+	if len(v.allowedHostnames) == 0 {
 		return commonerrors.ErrInternal
 	}
 
@@ -119,18 +117,16 @@ func (v *CloudflareVerifier) Verify(ctx context.Context, token string, remoteIP 
 		return classifySiteverifyFailure(parsed.ErrorCodes)
 	}
 
-	if parsed.Action != v.expectedAction {
+	if parsed.Action != expectedAction {
 		return ErrCaptchaFailed
 	}
 
-	hostname := strings.TrimSpace(parsed.Hostname)
-	if len(v.allowedHostnames) > 0 {
-		if hostname == "" {
-			return ErrCaptchaFailed
-		}
-		if _, ok := v.allowedHostnames[hostname]; !ok {
-			return ErrCaptchaFailed
-		}
+	hostname := strings.ToLower(strings.TrimSpace(parsed.Hostname))
+	if hostname == "" {
+		return ErrCaptchaFailed
+	}
+	if _, ok := v.allowedHostnames[hostname]; !ok {
+		return ErrCaptchaFailed
 	}
 
 	return nil
@@ -160,11 +156,63 @@ func classifySiteverifyFailure(codes []string) error {
 func ParseHostnames(raw string) map[string]struct{} {
 	out := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
-		h := strings.TrimSpace(part)
+		h := strings.ToLower(strings.TrimSpace(part))
 		if h == "" {
 			continue
 		}
 		out[h] = struct{}{}
 	}
 	return out
+}
+
+var testSecrets = map[string]struct{}{
+	"1x0000000000000000000000000000000AA": {},
+	"2x0000000000000000000000000000000AA": {},
+	"3x0000000000000000000000000000000AA": {},
+}
+
+var testSiteKeys = map[string]struct{}{
+	"1x00000000000000000000AA": {},
+	"2x00000000000000000000AB": {},
+	"1x00000000000000000000BB": {},
+	"2x00000000000000000000BB": {},
+	"3x00000000000000000000FF": {},
+}
+
+// IsTestSecret reports whether secret is a published Cloudflare Turnstile test secret.
+func IsTestSecret(secret string) bool {
+	_, ok := testSecrets[strings.TrimSpace(secret)]
+	return ok
+}
+
+// IsTestSiteKey reports whether siteKey is a published Cloudflare Turnstile test site key.
+func IsTestSiteKey(siteKey string) bool {
+	_, ok := testSiteKeys[strings.TrimSpace(siteKey)]
+	return ok
+}
+
+// IsLocalHostname reports whether hostname is a loopback/dev host.
+func IsLocalHostname(hostname string) bool {
+	switch strings.ToLower(strings.TrimSpace(hostname)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateHostnames checks a parsed allowlist for production or local use.
+func ValidateHostnames(hostnames map[string]struct{}, production bool) error {
+	if len(hostnames) == 0 {
+		return fmt.Errorf("TURNSTILE_HOSTNAMES must contain at least one hostname")
+	}
+	for hostname := range hostnames {
+		if strings.Contains(hostname, "://") || strings.Contains(hostname, "/") {
+			return fmt.Errorf("TURNSTILE_HOSTNAMES must contain hostnames only, got %q", hostname)
+		}
+		if production && IsLocalHostname(hostname) {
+			return fmt.Errorf("TURNSTILE_HOSTNAMES must not include local hostname %q in production", hostname)
+		}
+	}
+	return nil
 }

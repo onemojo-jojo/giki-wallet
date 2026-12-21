@@ -22,6 +22,7 @@ export interface TopUpRequest {
     method: PaymentMethod;
     phone_number?: string;
     cnic_last6?: string;
+    turnstile_token: string;
 }
 
 export interface TopUpResult {

@@ -151,7 +151,7 @@ Copy `.env.example` to `.env` and configure:
 | `TURNSTILE_SECRET` | **Private** Turnstile secret (backend only; required when `ENV=production`) |
 | `TURNSTILE_HOSTNAMES` | Comma-separated hostnames allowed in Siteverify responses (required when `ENV=production`) |
 
-For login CAPTCHA, create a **managed** Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/turnstile) and add every user-facing hostname (e.g. `giktransport.giki.edu.pk`). Use Cloudflare’s [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally (`1x00000000000000000000AA` / `1x0000000000000000000000000000000AA`). Never commit real production secrets.
+Turnstile protects login, sign-up, password reset, wallet top-up, seat holds, and booking confirmation. Create a **managed** Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/turnstile) and add every user-facing hostname (e.g. `giktransport.giki.edu.pk`). Use Cloudflare’s [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally with `ENV=development` (`1x00000000000000000000AA` / `1x0000000000000000000000000000000AA`). Production rejects those test credentials and must not list `localhost` or `127.0.0.1` in `TURNSTILE_HOSTNAMES`. Never commit real production secrets. Each protected request sends `turnstile_token` and is verified server-side for the matching action: `login`, `signup`, `forgot_password`, `reset_password`, `topup`, `hold`, `confirm_booking`.
 
 ---
 
@@ -227,13 +227,13 @@ All endpoints are served under `/api` via the Nginx reverse proxy. Authenticatio
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/health` | Health check |
-| `POST` | `/auth/register` | User registration |
+| `POST` | `/auth/register` | User registration (requires `turnstile_token`) |
 | `POST` | `/auth/signin` | Login (rate-limited; requires `turnstile_token`) |
 | `POST` | `/auth/refresh` | Refresh access token |
 | `POST` | `/auth/signout` | Logout / revoke refresh token |
 | `GET` | `/auth/verify` | Email verification |
-| `POST` | `/auth/forgot-password` | Request password reset (rate-limited) |
-| `POST` | `/auth/reset-password` | Reset password (rate-limited) |
+| `POST` | `/auth/forgot-password` | Request password reset (rate-limited; requires `turnstile_token`) |
+| `POST` | `/auth/reset-password` | Reset password (rate-limited; requires `turnstile_token`) |
 | `GET` | `/transport/weekly-summary` | Weekly trip schedule |
 | `GET` | `/transport/routes` | List all routes |
 
@@ -244,15 +244,15 @@ All endpoints are served under `/api` via the Nginx reverse proxy. Authenticatio
 | `GET` | `/auth/me` | Current user profile |
 | `POST` | `/feedback` | Submit feedback |
 | **Payments** | | |
-| `POST` | `/payment/topup` | Initiate wallet top-up |
+| `POST` | `/payment/topup` | Initiate wallet top-up (requires `turnstile_token`) |
 | `GET` | `/payment/status/:txnRefNo` | Check payment status |
 | `GET` | `/payment/limit` | Get max top-up limit |
 | **Transport** | | |
 | `GET` | `/transport/quota` | Get user's booking quota |
-| `POST` | `/transport/holds` | Hold seats (with TTL) |
+| `POST` | `/transport/holds` | Hold seats (with TTL; requires `turnstile_token`) |
 | `GET` | `/transport/holds/active` | List active holds |
 | `DELETE` | `/transport/holds/active` | Release all active holds |
-| `POST` | `/transport/confirm` | Confirm batch booking |
+| `POST` | `/transport/confirm` | Confirm batch booking (requires `turnstile_token`) |
 | `GET` | `/transport/tickets` | List user's tickets |
 | `DELETE` | `/transport/tickets/:ticket_id` | Cancel a ticket |
 | **Wallet** | | |

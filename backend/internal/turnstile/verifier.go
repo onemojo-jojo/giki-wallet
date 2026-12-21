@@ -2,10 +2,17 @@ package turnstile
 
 import "context"
 
-// LoginAction is the Turnstile action value expected for sign-in.
-const LoginAction = "login"
+const (
+	LoginAction          = "login"
+	SignupAction         = "signup"
+	ForgotPasswordAction = "forgot_password"
+	ResetPasswordAction  = "reset_password"
+	TopUpAction          = "topup"
+	HoldAction           = "hold"
+	ConfirmBookingAction = "confirm_booking"
+)
 
 // Verifier validates a Turnstile response token server-side.
 type Verifier interface {
-	Verify(ctx context.Context, token string, remoteIP string) error
+	Verify(ctx context.Context, token string, remoteIP string, expectedAction string) error
 }

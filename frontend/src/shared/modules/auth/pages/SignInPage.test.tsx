@@ -14,17 +14,29 @@ vi.mock('@/shared/stores/authStore', () => ({
 
 vi.mock('../components/LoginTurnstile', () => ({
     LoginTurnstile: ({
+        siteKey,
         onToken,
     }: {
+        siteKey: string;
         onToken: (token: string) => void;
     }) => (
-        <div data-testid="turnstile-widget">
-            <button type="button" onClick={() => onToken('mock-turnstile-token')}>
-                Simulate challenge
-            </button>
-        </div>
+        siteKey ? (
+            <div data-testid="turnstile-widget">
+                <button type="button" onClick={() => onToken('mock-turnstile-token')}>
+                    Simulate challenge
+                </button>
+            </div>
+        ) : (
+            <p role="alert">Sign-in security verification is not configured. Contact support.</p>
+        )
     ),
     TURNSTILE_LOGIN_ACTION: 'login',
+    TURNSTILE_SIGNUP_ACTION: 'signup',
+    TURNSTILE_FORGOT_PASSWORD_ACTION: 'forgot_password',
+    TURNSTILE_RESET_PASSWORD_ACTION: 'reset_password',
+    TURNSTILE_TOPUP_ACTION: 'topup',
+    TURNSTILE_HOLD_ACTION: 'hold',
+    TURNSTILE_CONFIRM_BOOKING_ACTION: 'confirm_booking',
 }));
 
 vi.mock('@/lib/toast', () => ({
@@ -57,6 +69,14 @@ describe('SignInPage Turnstile', () => {
     it('renders the Turnstile widget', () => {
         const view = renderSignIn();
         expect(view.getByTestId('turnstile-widget')).toBeTruthy();
+    });
+
+    it('keeps submit disabled when the site key is missing', () => {
+        vi.stubEnv('VITE_TURNSTILE_SITE_KEY', '');
+        const view = renderSignIn();
+        expect(view.getByRole('alert').textContent).toMatch(/not configured/);
+        const submit = view.getByRole('button', { name: 'Sign In' });
+        expect((submit as HTMLButtonElement).disabled).toBe(true);
     });
 
     it('disables submit until a token is received', () => {

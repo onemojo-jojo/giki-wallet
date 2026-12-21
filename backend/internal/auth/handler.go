@@ -75,8 +75,7 @@ func (h *Handler) Authenticate(next http.Handler) http.Handler {
 			return
 		}
 
-		ctx := context.WithValue(r.Context(), userIDKey, userID)
-		ctx = context.WithValue(ctx, userRoleKey, userRole)
+		ctx := WithUser(r.Context(), userID, userRole)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -91,8 +90,7 @@ func (h *Handler) RequireLogin(redirectOnFail string) func(http.Handler) http.Ha
 				return
 			}
 
-			ctx := context.WithValue(r.Context(), userIDKey, userID)
-			ctx = context.WithValue(ctx, userRoleKey, userRole)
+			ctx := WithUser(r.Context(), userID, userRole)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -146,7 +144,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.turnstile.Verify(r.Context(), params.TurnstileToken, ip); err != nil {
+	if err := h.turnstile.Verify(r.Context(), params.TurnstileToken, ip, turnstile.LoginAction); err != nil {
 		if h.audit != nil {
 			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
 				Action:    audit.ActionLoginCaptcha,
@@ -196,12 +194,12 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	// 3. Log Success
 	if h.audit != nil {
 		_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
-		ActorID:   &res.User.ID,
-		Action:    audit.ActionLoginSuccess,
-		TargetID:  &res.User.ID,
-		IPAddress: ip,
-		UserAgent: userAgent,
-		Status:    audit.StatusSuccess,
+			ActorID:   &res.User.ID,
+			Action:    audit.ActionLoginSuccess,
+			TargetID:  &res.User.ID,
+			IPAddress: ip,
+			UserAgent: userAgent,
+			Status:    audit.StatusSuccess,
 		})
 	}
 
@@ -298,11 +296,27 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 	requestID := middleware.GetRequestID(r.Context())
 	var req struct {
-		Email string `json:"email"`
+		Email          string `json:"email"`
+		TurnstileToken string `json:"turnstile_token"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidJSON, err), requestID)
+		return
+	}
+
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, req.TurnstileToken, ip, turnstile.ForgotPasswordAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionCaptchaFailure,
+				Details:   map[string]interface{}{"email": req.Email, "action": turnstile.ForgotPasswordAction, "code": captchaFailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		middleware.HandleError(w, err, requestID)
 		return
 	}
 
@@ -318,12 +332,28 @@ func (h *Handler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	requestID := middleware.GetRequestID(r.Context())
 	var req struct {
-		Token    string `json:"token"`
-		Password string `json:"password"`
+		Token          string `json:"token"`
+		Password       string `json:"password"`
+		TurnstileToken string `json:"turnstile_token"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidJSON, err), requestID)
+		return
+	}
+
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, req.TurnstileToken, ip, turnstile.ResetPasswordAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionCaptchaFailure,
+				Details:   map[string]interface{}{"action": turnstile.ResetPasswordAction, "code": captchaFailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		middleware.HandleError(w, err, requestID)
 		return
 	}
 

@@ -11,18 +11,21 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 )
 
 type Handler struct {
-	pService *Service
-	wService *wallet.Service
+	pService  *Service
+	wService  *wallet.Service
+	turnstile turnstile.Verifier
 }
 
-func NewHandler(pService *Service, wService *wallet.Service) *Handler {
+func NewHandler(pService *Service, wService *wallet.Service, verifier turnstile.Verifier) *Handler {
 	return &Handler{
-		pService: pService,
-		wService: wService,
+		pService:  pService,
+		wService:  wService,
+		turnstile: verifier,
 	}
 }
 
@@ -39,6 +42,12 @@ func (h *Handler) TopUp(w http.ResponseWriter, r *http.Request) {
 
 	if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
 		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidJSON, err), requestID)
+		return
+	}
+
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, params.TurnstileToken, ip, turnstile.TopUpAction); err != nil {
+		middleware.HandleError(w, err, requestID)
 		return
 	}
 

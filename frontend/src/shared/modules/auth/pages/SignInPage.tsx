@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '@/shared/components/ui/button';
 import { Input } from '@/shared/components/ui/Input';
@@ -7,15 +7,14 @@ import { useAuthStore } from '@/shared/stores/authStore';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { signInSchema, type SignInFormData } from '../validators';
-import { LoginTurnstile, type LoginTurnstileHandle } from '../components/LoginTurnstile';
+import { LoginTurnstile, TURNSTILE_LOGIN_ACTION } from '../components/LoginTurnstile';
+import { useTurnstile } from '../hooks/useTurnstile';
 
 export const SignInPage = () => {
-    const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY ?? '';
     const navigate = useNavigate();
     const location = useLocation();
     const { login, isLoading } = useAuthStore();
-    const turnstileRef = useRef<LoginTurnstileHandle>(null);
-    const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+    const turnstile = useTurnstile();
 
     const redirectTo = useMemo(() => {
         const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
@@ -43,17 +42,11 @@ export const SignInPage = () => {
         defaultValues: { email: '', password: '' },
     });
 
-    const clearTurnstile = () => {
-        setTurnstileToken(null);
-        turnstileRef.current?.reset();
-    };
-
-    const isCaptchaReady = Boolean(turnstileSiteKey && turnstileToken);
     const isSubmitting = isLoading;
-    const submitDisabled = isSubmitting || !isCaptchaReady;
+    const submitDisabled = isSubmitting || !turnstile.ready;
 
     const onSubmit = async (data: SignInFormData) => {
-        if (!turnstileToken) {
+        if (!turnstile.token) {
             toast.error('Please complete the security check before signing in.');
             return;
         }
@@ -62,12 +55,12 @@ export const SignInPage = () => {
             await login({
                 email: data.email.trim(),
                 password: data.password,
-                turnstile_token: turnstileToken,
+                turnstile_token: turnstile.token,
             });
             toast.success('Signed in');
             navigate(redirectTo, { replace: true });
         } catch (e) {
-            clearTurnstile();
+            turnstile.reset();
             const msg = e instanceof Error ? e.message : 'Sign in failed. Please try again.';
             toast.error(msg);
         }
@@ -115,12 +108,14 @@ export const SignInPage = () => {
                     </div>
 
                     <LoginTurnstile
-                        ref={turnstileRef}
-                        siteKey={turnstileSiteKey}
-                        onToken={(token) => setTurnstileToken(token)}
-                        onExpired={() => setTurnstileToken(null)}
+                        key={turnstile.widgetKey}
+                        siteKey={turnstile.siteKey}
+                        action={TURNSTILE_LOGIN_ACTION}
+                        unavailableMessage="Sign-in security verification is not configured. Contact support."
+                        onToken={turnstile.setToken}
+                        onExpired={() => turnstile.setToken(null)}
                         onError={() => {
-                            setTurnstileToken(null);
+                            turnstile.setToken(null);
                             toast.error('Security verification failed to load. Please try again.');
                         }}
                     />

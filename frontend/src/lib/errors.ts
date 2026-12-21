@@ -129,7 +129,7 @@ export class AppError extends Error {
     }
 
     getUserMessage(): string {
-        return ERROR_MESSAGES[this.code] || this.message || 'An unexpected error occurred. Please try again.';
+        return selectUserFacingMessage(this.code, this.message, this.statusCode);
     }
 }
 
@@ -204,30 +204,180 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [TransportErrorCode.CANCELLATION_CLOSED]: 'Cancellation is no longer allowed for this trip',
 };
 
-export function extractAPIError(error: unknown): AppError {
-    const fallbackError = new AppError('UNKNOWN_ERROR', 'An unexpected error occurred', 500);
+const GENERIC_ERROR_MESSAGE = 'An unexpected error occurred. Please try again.';
+const NETWORK_ERROR_MESSAGE = 'Network Error';
+const TIMEOUT_ERROR_MESSAGE = 'The request timed out. Please try again.';
+const CANCELED_ERROR_MESSAGE = 'canceled';
+const GENERIC_DETAIL_CODES = new Set<string>([
+    CommonErrorCode.CONFLICT,
+    CommonErrorCode.INVALID_INPUT,
+]);
+const UNSAFE_BACKEND_MESSAGE_PATTERNS = [
+    /(?:^|\b)(?:ERROR|FATAL|PANIC):/i,
+    /\bpq:/i,
+    /\bsqlstate\b/i,
+    /\bSQLSTATE\s*[:=]?\s*[0-9A-Z]{5}\b/i,
+    /duplicate key/i,
+    /unique constraint/i,
+    /foreign[- ]key/i,
+    /check constraint/i,
+    /violates (?:unique|foreign key|check) constraint/i,
+    /insert or update on table/i,
+    /relation ".+" does not exist/i,
+    /column ".+" does not exist/i,
+    /\bdriver: bad connection\b/i,
+    /\bdatabase\/sql\b/i,
+    /\bpgx\b/i,
+    /connection refused/i,
+    /connection reset/i,
+    /could not connect/i,
+    /failed to connect/i,
+    /no such host/i,
+    /dial tcp/i,
+    /remaining connection slots/i,
+    /password authentication failed/i,
+    /deadlock detected/i,
+    /current transaction is aborted/i,
+    /failed to (?:begin|commit) transaction/i,
+    /could not serialize/i,
+    /syntax error/i,
+    /stack trace/i,
+    /\bpanic:/i,
+    /\bexception:/i,
+    /goroutine /i,
+    /\bruntime error\b/i,
+    /null value in column/i,
+    /violates not-null constraint/i,
+    /\bcolumn "[^"]+"/i,
+    /\brelation "[^"]+"/i,
+    /invalid input syntax for type/i,
+    /operator does not exist:/i,
+    /^sql:\s/i,
+    /scan error on column/i,
+    /converting NULL to/i,
+    /\bconn closed\b/i,
+    /\bbad connection\b/i,
+    /sql: database is closed/i,
+    /use of closed network connection/i,
+    /permission denied for (?:table|relation|schema|database|column|sequence)/i,
+    /too many clients/i,
+    /too many connections/i,
+    /sorry, too many clients already/i,
+    /canceling statement due to/i,
+    /statement timeout/i,
+    /i\/o timeout/i,
+    /context deadline exceeded/i,
+    /could not obtain lock/i,
+    /lock timeout/i,
+    /^(?:[0-9]{2}|[0-9][A-Z]|[A-Z]{2})[0-9A-Z]{3}$/i,
+    /failed to execute query/i,
+    /failed to receive message/i,
+    /\bundefined_(?:table|column|object|function|schema)\b/i,
+    /no rows in result set/i,
+    /unexpected EOF/i,
+    /unexpected message/i,
+    /server closed the connection unexpectedly/i,
+];
 
-    if (typeof error === 'object' && error !== null && 'response' in error) {
+function isUserSafeBackendMessage(message: unknown): message is string {
+    if (typeof message !== 'string') {
+        return false;
+    }
+
+    const trimmed = message.trim();
+    if (!trimmed || trimmed.length > 300 || /[\r\n]/.test(trimmed)) {
+        return false;
+    }
+
+    return !UNSAFE_BACKEND_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function isAxiosLikeError(error: object): boolean {
+    return 'isAxiosError' in error || 'response' in error || 'config' in error || 'request' in error;
+}
+
+function isCanceledRequest(error: { code?: unknown; name?: unknown; message?: unknown }): boolean {
+    return error.code === 'ERR_CANCELED' || error.name === 'CanceledError' || error.name === 'AbortError';
+}
+
+function isTimeoutRequest(error: { code?: unknown; message?: unknown }): boolean {
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+        return true;
+    }
+
+    return typeof error.message === 'string' && /timeout/i.test(error.message);
+}
+
+function selectUserFacingMessage(code: string, message: string | undefined, statusCode: number): string {
+    const mappedMessage = ERROR_MESSAGES[code];
+    const safeBackendMessage = isUserSafeBackendMessage(message) ? message.trim() : undefined;
+
+    if (statusCode >= 500) {
+        return mappedMessage || GENERIC_ERROR_MESSAGE;
+    }
+
+    if (GENERIC_DETAIL_CODES.has(code)) {
+        return safeBackendMessage || mappedMessage || GENERIC_ERROR_MESSAGE;
+    }
+
+    if (mappedMessage) {
+        return mappedMessage;
+    }
+
+    return safeBackendMessage || GENERIC_ERROR_MESSAGE;
+}
+
+export function extractAPIError(error: unknown): AppError {
+    const fallbackError = new AppError('UNKNOWN_ERROR', GENERIC_ERROR_MESSAGE, 500);
+
+    if (error instanceof AppError) {
+        return error;
+    }
+
+    if (typeof error === 'object' && error !== null && isAxiosLikeError(error)) {
         const axiosError = error as {
             response?: {
                 data?: APIResponse<unknown>;
                 status?: number;
             };
             message?: string;
+            code?: string;
+            name?: string;
         };
 
-        const responseData = axiosError.response?.data;
-        const statusCode = axiosError.response?.status || 500;
+        if (isCanceledRequest(axiosError)) {
+            return new AppError('ERR_CANCELED', CANCELED_ERROR_MESSAGE, 0);
+        }
+
+        if (!axiosError.response) {
+            if (isTimeoutRequest(axiosError)) {
+                return new AppError('ECONNABORTED', TIMEOUT_ERROR_MESSAGE, 0);
+            }
+
+            return new AppError('NETWORK_ERROR', NETWORK_ERROR_MESSAGE, 0);
+        }
+
+        const responseData = axiosError.response.data;
+        const statusCode = axiosError.response.status || 500;
 
         // Ensure responseData is an object before checking for properties with 'in'
-        if (responseData && typeof responseData === 'object' && 'error' in responseData && (responseData as any).error) {
-            const apiError = (responseData as any).error as APIError;
+        if (responseData && typeof responseData === 'object' && 'error' in responseData && responseData.error) {
+            const apiError = responseData.error;
+            const code = apiError.code || 'UNKNOWN_ERROR';
             return new AppError(
-                apiError.code || 'UNKNOWN_ERROR',
-                ERROR_MESSAGES[apiError.code] ? ERROR_MESSAGES[apiError.code] : (apiError.message || fallbackError.message),
+                code,
+                selectUserFacingMessage(code, apiError.message, statusCode),
                 statusCode,
                 apiError.details,
-                (responseData as any).meta?.request_id
+                responseData.meta?.request_id
+            );
+        }
+
+        if (statusCode >= 500) {
+            return new AppError(
+                'UNKNOWN_ERROR',
+                selectUserFacingMessage('UNKNOWN_ERROR', undefined, statusCode),
+                statusCode
             );
         }
 

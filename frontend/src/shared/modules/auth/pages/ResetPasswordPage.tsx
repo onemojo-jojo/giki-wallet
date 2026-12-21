@@ -7,12 +7,15 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { resetPasswordSchema, type ResetPasswordFormData } from '../validators';
 import { resetPassword } from '../api';
+import { LoginTurnstile, TURNSTILE_RESET_PASSWORD_ACTION } from '../components/LoginTurnstile';
+import { useTurnstile } from '../hooks/useTurnstile';
 
 export const ResetPasswordPage = () => {
     const [searchParams] = useSearchParams();
     const navigate = useNavigate();
     const [isLoading, setIsLoading] = useState(false);
     const token = searchParams.get('token');
+    const turnstile = useTurnstile();
 
     const {
         register,
@@ -29,15 +32,22 @@ export const ResetPasswordPage = () => {
             return;
         }
 
+        if (!turnstile.token) {
+            toast.error('Please complete the security check before resetting your password.');
+            return;
+        }
+
         setIsLoading(true);
         try {
             await resetPassword({
                 token,
                 password: data.password,
+                turnstile_token: turnstile.token,
             });
             toast.success('Password reset successfully');
             navigate('/auth/sign-in', { replace: true });
         } catch (e: any) {
+            turnstile.reset();
             toast.error(e.response?.data?.message || 'Failed to reset password');
         } finally {
             setIsLoading(false);
@@ -91,7 +101,19 @@ export const ResetPasswordPage = () => {
                         error={errors.confirmPassword?.message}
                     />
 
-                    <Button className="w-full font-semibold" disabled={isLoading} type="submit">
+                    <LoginTurnstile
+                        key={turnstile.widgetKey}
+                        siteKey={turnstile.siteKey}
+                        action={TURNSTILE_RESET_PASSWORD_ACTION}
+                        onToken={turnstile.setToken}
+                        onExpired={() => turnstile.setToken(null)}
+                        onError={() => {
+                            turnstile.setToken(null);
+                            toast.error('Security verification failed to load. Please try again.');
+                        }}
+                    />
+
+                    <Button className="w-full font-semibold" disabled={isLoading || !turnstile.ready} type="submit">
                         {isLoading ? 'Resetting...' : 'Reset Password'}
                     </Button>
                 </form>

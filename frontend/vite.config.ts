@@ -1,8 +1,12 @@
 import path from "path"
 import react from "@vitejs/plugin-react"
-import { defineConfig } from "vite"
+import { defineConfig } from "vitest/config"
 import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
+    test: {
+        environment: 'happy-dom',
+        include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    },
     plugins: [react(), tailwindcss()],
     resolve: {
         alias: {

@@ -112,6 +112,8 @@ jobs:
           else
             echo "::notice::No shared frontend test script yet. Only the smoke test ran."
           fi
+      - name: Reject a Turnstile deploy that can publish the backend alone
+        run: node scripts/assert-turnstile-deploy-gate.mjs
       - name: Lint (diagnostic until the baseline is clean)
         continue-on-error: true
         run: npm run lint

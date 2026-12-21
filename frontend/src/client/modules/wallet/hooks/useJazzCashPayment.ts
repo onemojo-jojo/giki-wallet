@@ -7,7 +7,7 @@ import { TopUpRequest } from '../types';
 export const JAZZCASH_PAYMENT_TIMEOUT_SECONDS = 180;
 const JAZZCASH_URGENT_PHASE_SECONDS = 60;
 
-export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast6: string, turnstileToken: string | null) => {
+export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast6: string) => {
 
     const {
         formData,
@@ -106,10 +106,6 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
 
     const initiatePayment = async () => {
         if (isActive.current) return;
-        if (!turnstileToken) {
-            handleFailure('Please complete the security check before paying.');
-            return;
-        }
 
         abortControllerRef.current = new AbortController();
         isActive.current = true;
@@ -139,7 +135,6 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 method: formData.method,
                 phone_number: formData.mobile_number,
                 cnic_last6: formData.cnic_last_six,
-                turnstile_token: turnstileToken,
             };
 
             // This awaits the initial API response (the "res" you mentioned)

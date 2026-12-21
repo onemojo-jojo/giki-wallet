@@ -34,7 +34,6 @@ vi.mock('../components/LoginTurnstile', () => ({
     TURNSTILE_SIGNUP_ACTION: 'signup',
     TURNSTILE_FORGOT_PASSWORD_ACTION: 'forgot_password',
     TURNSTILE_RESET_PASSWORD_ACTION: 'reset_password',
-    TURNSTILE_TOPUP_ACTION: 'topup',
     TURNSTILE_HOLD_ACTION: 'hold',
     TURNSTILE_CONFIRM_BOOKING_ACTION: 'confirm_booking',
 }));

@@ -5,7 +5,6 @@ export const TURNSTILE_LOGIN_ACTION = 'login' as const;
 export const TURNSTILE_SIGNUP_ACTION = 'signup' as const;
 export const TURNSTILE_FORGOT_PASSWORD_ACTION = 'forgot_password' as const;
 export const TURNSTILE_RESET_PASSWORD_ACTION = 'reset_password' as const;
-export const TURNSTILE_TOPUP_ACTION = 'topup' as const;
 export const TURNSTILE_HOLD_ACTION = 'hold' as const;
 export const TURNSTILE_CONFIRM_BOOKING_ACTION = 'confirm_booking' as const;
 

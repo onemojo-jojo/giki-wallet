@@ -13,8 +13,6 @@ import JazzCashPayment from '../components/JazzCashPayment';
 import { useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
-import { LoginTurnstile, TURNSTILE_TOPUP_ACTION } from '@/shared/modules/auth/components/LoginTurnstile';
-import { useTurnstile } from '@/shared/modules/auth/hooks/useTurnstile';
 
 type PaymentMethod = 'jazzcash' | 'card';
 
@@ -22,7 +20,6 @@ const TopUpPage = () => {
     const navigate = useNavigate();
     const [isLoading, setIsLoading] = useState(false);
     const [maxLimit, setMaxLimit] = useState<number>(800); // Default fallback
-    const turnstile = useTurnstile();
 
     useEffect(() => {
         const fetchLimit = async () => {
@@ -83,18 +80,12 @@ const TopUpPage = () => {
             return;
         }
 
-        if (!turnstile.token) {
-            toast.error('Please complete the security check before topping up.');
-            return;
-        }
-
         setIsLoading(true);
         try {
             const request: TopUpRequest = {
                 idempotency_key: formData.idempotency_key,
                 amount: parseFloat(formData.amount),
                 method: 'CARD',
-                turnstile_token: turnstile.token,
             };
 
             const result = await topUp(request);
@@ -109,7 +100,6 @@ const TopUpPage = () => {
             console.error('Payment error:', error);
             const errorMessage = getErrorMessage(error);
             toast.error(errorMessage);
-            turnstile.reset();
         } finally {
             setIsLoading(false);
         }
@@ -173,21 +163,6 @@ const TopUpPage = () => {
                 </div>
 
                 {/* Payment Content */}
-                <div className="mb-4">
-                    <LoginTurnstile
-                        key={turnstile.widgetKey}
-                        siteKey={turnstile.siteKey}
-                        action={TURNSTILE_TOPUP_ACTION}
-                        unavailableMessage="Top-up security verification is not configured. Contact support."
-                        onToken={turnstile.setToken}
-                        onExpired={() => turnstile.setToken(null)}
-                        onError={() => {
-                            turnstile.setToken(null);
-                            toast.error('Security verification failed to load. Please try again.');
-                        }}
-                    />
-                </div>
-
                 {formData.method === 'MWALLET' ? (
                     <JazzCashPayment
                         amount={parseFloat(formData.amount) || 0}
@@ -195,14 +170,11 @@ const TopUpPage = () => {
                         cnicLast6={formData.cnic_last_six}
                         maxLimit={maxLimit}
                         currentBalance={balance}
-                        turnstileToken={turnstile.token}
-                        captchaReady={turnstile.ready}
-                        onCaptchaConsumed={turnstile.reset}
                     />
                 ) : (
                     <Button
                         onClick={handleCardPayment}
-                        disabled={isLoading || !formData.amount || !turnstile.ready}
+                        disabled={isLoading || !formData.amount}
                         className="w-full font-semibold py-4 rounded-xl"
                     >
                         {isLoading ? 'Processing...' : 'Proceed to Payment'}

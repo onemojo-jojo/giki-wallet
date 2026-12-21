@@ -7,7 +7,6 @@ const (
 	SignupAction         = "signup"
 	ForgotPasswordAction = "forgot_password"
 	ResetPasswordAction  = "reset_password"
-	TopUpAction          = "topup"
 	HoldAction           = "hold"
 	ConfirmBookingAction = "confirm_booking"
 )

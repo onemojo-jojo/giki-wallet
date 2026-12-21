@@ -44,8 +44,36 @@ jobs:
           cache: false
       - name: Migrate disposable PostgreSQL
         run: |
-          go install -tags 'no_clickhouse no_mssql no_mysql no_sqlite3 no_turso no_vertica no_ydb' github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          go install -tags 'no_clickhouse no_mssql no_mysql no_sqlite3 no_libsql no_vertica no_ydb' github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir sql/schema postgres "$TEST_DATABASE_URL" up
+      - name: Check duplicate deposits and ledger retention
+        run: |
+          psql "$TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          SET LOCAL search_path TO giki_wallet, public;
+          DO $$
+          DECLARE
+            ref text := gen_random_uuid()::text;
+            tx uuid;
+            wallet uuid;
+          BEGIN
+            INSERT INTO transactions(type, reference_id) VALUES ('DEPOSIT', ref) RETURNING id INTO tx;
+            BEGIN
+              INSERT INTO transactions(type, reference_id) VALUES ('DEPOSIT', ref);
+              RAISE EXCEPTION 'A duplicate deposit reference was accepted';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            INSERT INTO wallets(name) VALUES ('CI fixture') RETURNING id INTO wallet;
+            INSERT INTO ledger(wallet_id, amount, balance_after, transaction_id, row_hash)
+              VALUES (wallet, 100, 100, tx, 'fixture');
+            BEGIN
+              DELETE FROM transactions WHERE id = tx;
+              RAISE EXCEPTION 'A transaction with ledger entries was deleted';
+            EXCEPTION WHEN foreign_key_violation THEN NULL;
+            END;
+          END $$;
+          ROLLBACK;
+          SQL
       - run: go build ./...
       - run: go vet ./...
       - name: Run tests and verify critical cases ran

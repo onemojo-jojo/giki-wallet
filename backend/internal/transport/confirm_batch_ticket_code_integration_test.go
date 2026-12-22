@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/common"
+	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/hash-walker/giki-wallet/internal/worker"
 	"github.com/jackc/pgx/v5"
@@ -84,7 +85,7 @@ func TestConfirmBatchRollsBackAfterExhaustedCodeRetries(t *testing.T) {
 	t.Cleanup(func() { cleanupConfirmBatchFixture(t, pool, fixture) })
 
 	insertOccupiedTicketCode(t, ctx, pool, fixture, fixture.occupantUserID, 1, "11111")
-	setConfirmTicketCodes(t, "11111", "11111", "11111", "11111", "11111")
+	attempts := setConfirmTicketCodes(t, "11111", "11111", "11111", "11111", "11111")
 
 	walletSvc := wallet.NewService(pool, "integration-test-ledger-secret")
 	fundStudentWallet(t, ctx, pool, walletSvc, fixture.bookingUserID, 500_000)
@@ -100,7 +101,11 @@ func TestConfirmBatchRollsBackAfterExhaustedCodeRetries(t *testing.T) {
 			PassengerRelation: "SELF",
 		},
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, pgx.ErrNoRows)
+	var appErr *commonerrors.AppError
+	require.ErrorAs(t, err, &appErr)
+	require.Equal(t, commonerrors.ErrDatabase.Code, appErr.Code)
+	require.Equal(t, 5, *attempts)
 
 	require.Equal(t, 1, holdCount(t, ctx, pool, fixture.holdIDs))
 	require.Equal(t, ticketsBefore, ticketCountForUserOnTrip(t, ctx, pool, fixture.tripID, fixture.bookingUserID))
@@ -108,7 +113,42 @@ func TestConfirmBatchRollsBackAfterExhaustedCodeRetries(t *testing.T) {
 	require.Equal(t, bookingTxnsBefore, transportBookingTxnCountForUser(t, ctx, pool, fixture.bookingUserID))
 }
 
-func setConfirmTicketCodes(t *testing.T, codes ...string) {
+func TestConfirmBatchRollsBackWhenSecondDependentRejected(t *testing.T) {
+	pool := openQuotaTestPool(t)
+	loc := mustKarachi(t)
+	ctx := context.Background()
+	runID := strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
+
+	fixture := seedConfirmBatchFixture(t, ctx, pool, runID, 2)
+	t.Cleanup(func() { cleanupConfirmBatchFixture(t, pool, fixture) })
+
+	walletSvc := wallet.NewService(pool, "integration-test-ledger-secret")
+	fundStudentWallet(t, ctx, pool, walletSvc, fixture.bookingUserID, 500_000)
+	balanceBefore := walletBalance(t, ctx, pool, fixture.bookingUserID)
+
+	transportSvc := NewService(pool, walletSvc, worker.NewWorker(pool, nil), loc)
+	_, err := transportSvc.ConfirmBatch(ctx, fixture.bookingUserID, "STUDENT", []ConfirmItem{
+		{
+			HoldID:            fixture.holdIDs[0],
+			PassengerName:     "Accepted Self",
+			PassengerRelation: "SELF",
+		},
+		{
+			HoldID:            fixture.holdIDs[1],
+			PassengerName:     "Rejected Guest",
+			PassengerRelation: "GUEST",
+		},
+	})
+	require.ErrorIs(t, err, ErrDependentBookingNotAllowed)
+
+	require.Equal(t, 2, holdCount(t, ctx, pool, fixture.holdIDs))
+	require.Equal(t, 0, ticketCountForUserOnTrip(t, ctx, pool, fixture.tripID, fixture.bookingUserID))
+	require.Equal(t, balanceBefore, walletBalance(t, ctx, pool, fixture.bookingUserID))
+	require.Equal(t, 0, transportBookingTxnCountForUser(t, ctx, pool, fixture.bookingUserID))
+}
+
+// setConfirmTicketCodes returns a pointer to the number of codes requested so far.
+func setConfirmTicketCodes(t *testing.T, codes ...string) *int {
 	t.Helper()
 	idx := 0
 	prev := confirmTicketCodeGen
@@ -121,6 +161,7 @@ func setConfirmTicketCodes(t *testing.T, codes ...string) {
 		return code
 	}
 	t.Cleanup(func() { confirmTicketCodeGen = prev })
+	return &idx
 }
 
 func seedConfirmBatchFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, runID string, holdCount int) confirmBatchFixture {
@@ -157,6 +198,19 @@ func seedConfirmBatchFixture(t *testing.T, ctx context.Context, pool *pgxpool.Po
 		)
 		RETURNING id
 	`, fixture.routeID, fixture.basePrice).Scan(&fixture.tripID))
+
+	for i, stopID := range []uuid.UUID{fixture.pickupStopID, fixture.dropoffStopID} {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, $3)
+		`, fixture.tripID, stopID, i+1)
+		require.NoError(t, err)
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)
+		VALUES ('STUDENT', 'OUTBOUND', 10, false)
+		ON CONFLICT DO NOTHING
+	`)
+	require.NoError(t, err)
 
 	fixture.bookingUserID = insertTestUser(t, ctx, tx,
 		"Confirm Booking "+runID,

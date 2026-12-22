@@ -21,8 +21,8 @@ var (
 	ErrRefundFailed         = errors.New("REFUND_FAILED", http.StatusInternalServerError, "Failed to process refund")
 	ErrNoWeekTripsAvailable = errors.New("NO_WEEK_TRIPS_AVAILABLE", http.StatusConflict, "No week trips available")
 
-	ErrQuotaExceeded        = errors.New("QUOTA_EXCEEDED", http.StatusConflict, "Weekly booking quota exceeded")
-	ErrNoQuotaPolicy        = errors.New("NO_QUOTA_POLICY", http.StatusInternalServerError, "No quota policy found for user role")
+	ErrQuotaExceeded              = errors.New("QUOTA_EXCEEDED", http.StatusConflict, "Weekly booking quota exceeded")
+	ErrNoQuotaPolicy              = errors.New("NO_QUOTA_POLICY", http.StatusInternalServerError, "No quota policy found for user role")
 	ErrInvalidPassengerName       = errors.New("INVALID_PASSENGER_NAME", http.StatusBadRequest, "Passenger name is required")
 	ErrInvalidPassengerRelation   = errors.New("INVALID_PASSENGER_RELATION", http.StatusBadRequest, "Passenger relation is invalid")
 	ErrDependentBookingNotAllowed = errors.New("DEPENDENT_BOOKING_NOT_ALLOWED", http.StatusBadRequest, "Dependent bookings are not allowed for this role")

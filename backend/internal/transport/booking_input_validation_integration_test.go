@@ -16,17 +16,17 @@ import (
 )
 
 type bookingValidationFixture struct {
-	runID                              string
-	tripID                             uuid.UUID
-	stopIDs                            [3]uuid.UUID
-	routeID                            uuid.UUID
-	userID                             uuid.UUID
-	role                               string
-	allowDependent                     bool
-	weeklyLimit                        int32
-	availableSeats                     int32
-	seededWeeklyUsage                  int64
-	invalidStopID                      uuid.UUID
+	runID             string
+	tripID            uuid.UUID
+	stopIDs           [3]uuid.UUID
+	routeID           uuid.UUID
+	userID            uuid.UUID
+	role              string
+	allowDependent    bool
+	weeklyLimit       int32
+	availableSeats    int32
+	seededWeeklyUsage int64
+	invalidStopID     uuid.UUID
 }
 
 func TestBookingInputValidationHoldSeatsIntegration(t *testing.T) {

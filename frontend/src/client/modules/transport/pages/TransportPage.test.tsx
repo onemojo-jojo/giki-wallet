@@ -212,7 +212,7 @@ describe('TransportPage booking navigation', () => {
         expect(apiMocks.confirmBatch).toHaveBeenCalledWith(
             expect.objectContaining({ turnstile_token: 'mock-booking-token' })
         );
-        expect(screen.getByText('Tickets destination')).toBeTruthy();
+        expect(await screen.findByText('Tickets destination')).toBeTruthy();
         expect(screen.queryByText('Abandon Booking?')).toBeNull();
         expect(useTransportStore.getState().activeHolds).toHaveLength(1);
     });

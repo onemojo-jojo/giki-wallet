@@ -93,6 +93,29 @@ func requireAppErrorCode(t *testing.T, err error, code string) {
 	require.Equal(t, code, appErr.Code)
 }
 
+func TestRefreshTokenReuseDetection(t *testing.T) {
+	pool := openAuthTestPool(t)
+	ctx := context.Background()
+	authQ := authdb.New(pool)
+	userID := insertAuthTestUser(t, ctx, pool)
+	svc := NewService(pool, "integration-test-jwt-secret", nil)
+
+	primaryToken, _ := seedRefreshToken(t, ctx, authQ, userID)
+	_, _ = seedRefreshToken(t, ctx, authQ, userID)
+
+	firstRotation, err := svc.RefreshToken(ctx, primaryToken)
+	require.NoError(t, err)
+	require.NotEmpty(t, firstRotation.RefreshToken)
+	require.Equal(t, 2, countActiveRefreshTokens(t, ctx, pool, userID))
+
+	replayResult, err := svc.RefreshToken(ctx, primaryToken)
+	require.Nil(t, replayResult)
+	requireAppErrorCode(t, err, ErrInvalidRefreshToken.Code)
+
+	// Uses the pool directly (outside the service transaction) to verify revocation committed.
+	require.Equal(t, 0, countActiveRefreshTokens(t, ctx, pool, userID))
+}
+
 func TestUnknownRefreshTokenDoesNotRevokeFamily(t *testing.T) {
 	pool := openAuthTestPool(t)
 	ctx := context.Background()
@@ -106,8 +129,35 @@ func TestUnknownRefreshTokenDoesNotRevokeFamily(t *testing.T) {
 	unknown, err := MakeRefreshToken()
 	require.NoError(t, err)
 
-	_, err = svc.RefreshToken(ctx, unknown)
+	result, err := svc.RefreshToken(ctx, unknown)
+	require.Nil(t, result)
 	requireAppErrorCode(t, err, ErrInvalidRefreshToken.Code)
+
+	require.Equal(t, 2, countActiveRefreshTokens(t, ctx, pool, userID))
+}
+
+func TestRefreshTokenReuseRevokeAllDatabaseError(t *testing.T) {
+	pool := openAuthTestPool(t)
+	ctx := context.Background()
+	authQ := authdb.New(pool)
+	userID := insertAuthTestUser(t, ctx, pool)
+	svc := NewService(pool, "integration-test-jwt-secret", nil)
+
+	primaryToken, _ := seedRefreshToken(t, ctx, authQ, userID)
+	_, _ = seedRefreshToken(t, ctx, authQ, userID)
+
+	_, err := svc.RefreshToken(ctx, primaryToken)
+	require.NoError(t, err)
+	require.Equal(t, 2, countActiveRefreshTokens(t, ctx, pool, userID))
+
+	svc.testRevokeAllRefreshTokens = func(context.Context, *authdb.Queries, uuid.UUID) error {
+		return commonerrors.Wrap(commonerrors.ErrDatabase, errors.New("injected revoke-all failure"))
+	}
+	t.Cleanup(func() { svc.testRevokeAllRefreshTokens = nil })
+
+	result, err := svc.RefreshToken(ctx, primaryToken)
+	require.Nil(t, result)
+	requireAppErrorCode(t, err, commonerrors.ErrDatabase.Code)
 
 	require.Equal(t, 2, countActiveRefreshTokens(t, ctx, pool, userID))
 }

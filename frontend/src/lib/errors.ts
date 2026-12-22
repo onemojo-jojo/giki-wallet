@@ -41,6 +41,13 @@ export enum AuthErrorCode {
 
     INVALID_VERIFICATION_TOKEN = 'INVALID_VERIFICATION_TOKEN',
     VERIFICATION_TOKEN_EXPIRED = 'VERIFICATION_TOKEN_EXPIRED',
+
+    INVALID_REFRESH_TOKEN = 'INVALID_REFRESH_TOKEN',
+    REFRESH_TOKEN_EXPIRED = 'REFRESH_TOKEN_EXPIRED',
+
+    CAPTCHA_REQUIRED = 'CAPTCHA_REQUIRED',
+    CAPTCHA_FAILED = 'CAPTCHA_FAILED',
+    CAPTCHA_INVALID = 'CAPTCHA_INVALID',
 }
 
 export enum UserErrorCode {
@@ -54,6 +61,12 @@ export enum UserErrorCode {
 
     MISSING_REG_ID = 'MISSING_REG_ID',
     INVALID_REG_ID = 'INVALID_REG_ID',
+
+    EMAIL_TAKEN = 'EMAIL_TAKEN',
+    STUDENT_EMAIL_AS_EMPLOYEE = 'STUDENT_EMAIL_AS_EMPLOYEE',
+    NOT_AN_EMPLOYEE = 'NOT_AN_EMPLOYEE',
+    ALREADY_VERIFIED = 'ALREADY_VERIFIED',
+    USER_HAS_DATA = 'USER_HAS_DATA',
 }
 
 export enum PaymentErrorCode {
@@ -90,6 +103,11 @@ export enum TransportErrorCode {
 
     INVALID_PASSENGER_NAME = 'INVALID_PASSENGER_NAME',
     CANCELLATION_CLOSED = 'CANCELLATION_CLOSED',
+
+    TRIP_NOT_OPEN = 'TRIP_NOT_OPEN',
+    BUS_TYPE_MISMATCH = 'BUS_TYPE_MISMATCH',
+    TRIP_HAS_BOOKINGS = 'TRIP_HAS_BOOKINGS',
+    MISSING_TRIP_IDS = 'MISSING_TRIP_IDS',
 }
 
 // Union type of all error code enums
@@ -160,6 +178,13 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [AuthErrorCode.INVALID_VERIFICATION_TOKEN]: 'The verification link is invalid',
     [AuthErrorCode.VERIFICATION_TOKEN_EXPIRED]: 'The verification link has expired',
 
+    [AuthErrorCode.INVALID_REFRESH_TOKEN]: 'Your session has expired. Please log in again',
+    [AuthErrorCode.REFRESH_TOKEN_EXPIRED]: 'Your session has expired. Please log in again',
+
+    [AuthErrorCode.CAPTCHA_REQUIRED]: 'Security verification is required. Please complete the challenge and try again.',
+    [AuthErrorCode.CAPTCHA_FAILED]: 'Security verification failed. Please try again.',
+    [AuthErrorCode.CAPTCHA_INVALID]: 'Security verification is invalid or expired. Please try again.',
+
     // --- User Errors ---
     [UserErrorCode.EMAIL_RESTRICTED]: 'Please use your @giki.edu.pk email address',
     [UserErrorCode.INVALID_EMAIL]: 'Please enter a valid email address',
@@ -171,6 +196,12 @@ export const ERROR_MESSAGES: Record<string, string> = {
 
     [UserErrorCode.MISSING_REG_ID]: 'Registration ID is required',
     [UserErrorCode.INVALID_REG_ID]: 'Please enter a valid Registration ID',
+
+    [UserErrorCode.EMAIL_TAKEN]: 'Email address is already in use',
+    [UserErrorCode.STUDENT_EMAIL_AS_EMPLOYEE]: 'Student emails must register as Student, not Employee',
+    [UserErrorCode.NOT_AN_EMPLOYEE]: 'User is not an employee',
+    [UserErrorCode.ALREADY_VERIFIED]: 'User is already verified',
+    [UserErrorCode.USER_HAS_DATA]: 'Cannot delete user: User has associated tickets or transactions.',
 
     // --- Payment Errors ---
     [PaymentErrorCode.INVALID_PAYMENT_METHOD]: 'The selected payment method is not supported',
@@ -202,94 +233,41 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [TransportErrorCode.NO_QUOTA_POLICY]: 'Booking policy error. Please contact support',
     [TransportErrorCode.INVALID_PASSENGER_NAME]: 'Please enter a valid passenger name',
     [TransportErrorCode.CANCELLATION_CLOSED]: 'Cancellation is no longer allowed for this trip',
+    [TransportErrorCode.TRIP_NOT_OPEN]: 'Trip is not open for booking',
+    [TransportErrorCode.BUS_TYPE_MISMATCH]: 'This trip is not available for your account type',
+    [TransportErrorCode.TRIP_HAS_BOOKINGS]: 'Cannot delete trip with active bookings',
+    [TransportErrorCode.MISSING_TRIP_IDS]: 'At least one trip ID is required for export',
+
+    // --- Other Errors ---
+    INVALID_RATING: 'Rating must be between 1 and 5',
+    UNEXPECTED_HTML_RESPONSE: 'The server returned an unexpected response. Please try again.',
 };
 
 const GENERIC_ERROR_MESSAGE = 'An unexpected error occurred. Please try again.';
 const NETWORK_ERROR_MESSAGE = 'Network Error';
 const TIMEOUT_ERROR_MESSAGE = 'The request timed out. Please try again.';
 const CANCELED_ERROR_MESSAGE = 'canceled';
-const GENERIC_DETAIL_CODES = new Set<string>([
-    CommonErrorCode.CONFLICT,
-    CommonErrorCode.INVALID_INPUT,
+
+// Created in the browser with status 0, so their text never comes from the backend.
+const CLIENT_ERROR_CODES = new Set(['NETWORK_ERROR', 'ECONNABORTED', 'ERR_CANCELED', 'CLIENT_ERROR']);
+
+// Backend messages that may be shown as sent, by error code. A pattern must match the whole
+// message, so internal details added to an approved message are never displayed.
+const PUBLIC_BACKEND_MESSAGES = new Map<string, RegExp[]>([
+    [CommonErrorCode.CONFLICT, [
+        /^cannot reduce capacity below sold tickets count \(\d+\)$/,
+        /^Cannot delete trip: dependent records exist \(e\.g\. holds\/stops\)\. Please cancel instead\.$/,
+    ]],
+    [CommonErrorCode.INVALID_INPUT, [
+        /^Invalid input data$/,
+        /^booking open offset must be greater than close offset$/,
+        /^all user_ids must belong to active student accounts$/,
+    ]],
 ]);
-const UNSAFE_BACKEND_MESSAGE_PATTERNS = [
-    /(?:^|\b)(?:ERROR|FATAL|PANIC):/i,
-    /\bpq:/i,
-    /\bsqlstate\b/i,
-    /\bSQLSTATE\s*[:=]?\s*[0-9A-Z]{5}\b/i,
-    /duplicate key/i,
-    /unique constraint/i,
-    /foreign[- ]key/i,
-    /check constraint/i,
-    /violates (?:unique|foreign key|check) constraint/i,
-    /insert or update on table/i,
-    /relation ".+" does not exist/i,
-    /column ".+" does not exist/i,
-    /\bdriver: bad connection\b/i,
-    /\bdatabase\/sql\b/i,
-    /\bpgx\b/i,
-    /connection refused/i,
-    /connection reset/i,
-    /could not connect/i,
-    /failed to connect/i,
-    /no such host/i,
-    /dial tcp/i,
-    /remaining connection slots/i,
-    /password authentication failed/i,
-    /deadlock detected/i,
-    /current transaction is aborted/i,
-    /failed to (?:begin|commit) transaction/i,
-    /could not serialize/i,
-    /syntax error/i,
-    /stack trace/i,
-    /\bpanic:/i,
-    /\bexception:/i,
-    /goroutine /i,
-    /\bruntime error\b/i,
-    /null value in column/i,
-    /violates not-null constraint/i,
-    /\bcolumn "[^"]+"/i,
-    /\brelation "[^"]+"/i,
-    /invalid input syntax for type/i,
-    /operator does not exist:/i,
-    /^sql:\s/i,
-    /scan error on column/i,
-    /converting NULL to/i,
-    /\bconn closed\b/i,
-    /\bbad connection\b/i,
-    /sql: database is closed/i,
-    /use of closed network connection/i,
-    /permission denied for (?:table|relation|schema|database|column|sequence)/i,
-    /too many clients/i,
-    /too many connections/i,
-    /sorry, too many clients already/i,
-    /canceling statement due to/i,
-    /statement timeout/i,
-    /i\/o timeout/i,
-    /context deadline exceeded/i,
-    /could not obtain lock/i,
-    /lock timeout/i,
-    /^(?:[0-9]{2}|[0-9][A-Z]|[A-Z]{2})[0-9A-Z]{3}$/i,
-    /failed to execute query/i,
-    /failed to receive message/i,
-    /\bundefined_(?:table|column|object|function|schema)\b/i,
-    /no rows in result set/i,
-    /unexpected EOF/i,
-    /unexpected message/i,
-    /server closed the connection unexpectedly/i,
-];
 
-function isUserSafeBackendMessage(message: unknown): message is string {
-    if (typeof message !== 'string') {
-        return false;
-    }
-
-    const trimmed = message.trim();
-    if (!trimmed || trimmed.length > 300 || /[\r\n]/.test(trimmed)) {
-        return false;
-    }
-
-    return !UNSAFE_BACKEND_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed));
+function isPublicBackendMessage(code: string, message: unknown): message is string {
+    return typeof message === 'string'
+        && (PUBLIC_BACKEND_MESSAGES.get(code)?.some((pattern) => pattern.test(message)) ?? false);
 }
 
 function isAxiosLikeError(error: object): boolean {
@@ -309,22 +287,15 @@ function isTimeoutRequest(error: { code?: unknown; message?: unknown }): boolean
 }
 
 function selectUserFacingMessage(code: string, message: string | undefined, statusCode: number): string {
-    const mappedMessage = ERROR_MESSAGES[code];
-    const safeBackendMessage = isUserSafeBackendMessage(message) ? message.trim() : undefined;
-
-    if (statusCode >= 500) {
-        return mappedMessage || GENERIC_ERROR_MESSAGE;
+    if (statusCode === 0 && CLIENT_ERROR_CODES.has(code)) {
+        return message || GENERIC_ERROR_MESSAGE;
     }
 
-    if (GENERIC_DETAIL_CODES.has(code)) {
-        return safeBackendMessage || mappedMessage || GENERIC_ERROR_MESSAGE;
+    if (statusCode < 500 && isPublicBackendMessage(code, message)) {
+        return message;
     }
 
-    if (mappedMessage) {
-        return mappedMessage;
-    }
-
-    return safeBackendMessage || GENERIC_ERROR_MESSAGE;
+    return ERROR_MESSAGES[code] || GENERIC_ERROR_MESSAGE;
 }
 
 export function extractAPIError(error: unknown): AppError {
@@ -373,19 +344,7 @@ export function extractAPIError(error: unknown): AppError {
             );
         }
 
-        if (statusCode >= 500) {
-            return new AppError(
-                'UNKNOWN_ERROR',
-                selectUserFacingMessage('UNKNOWN_ERROR', undefined, statusCode),
-                statusCode
-            );
-        }
-
-        return new AppError(
-            'UNKNOWN_ERROR',
-            axiosError.message || fallbackError.message,
-            statusCode
-        );
+        return new AppError('UNKNOWN_ERROR', GENERIC_ERROR_MESSAGE, statusCode);
     }
 
     if (error instanceof Error) {

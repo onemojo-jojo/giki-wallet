@@ -370,3 +370,106 @@ describe("getErrorMessage", () => {
         expect(message).toBe("You do not have permission to perform this action")
     })
 })
+
+describe('backend message allowlist', () => {
+    const CONFLICT_FALLBACK = 'The request could not be completed at this time';
+    const INVALID_INPUT_FALLBACK = 'Please check your input and try again';
+    const GENERIC_FALLBACK = 'An unexpected error occurred. Please try again.';
+
+    // Checks both the raw axios error and the AppError the interceptor passes on
+    function expectShown(status: number, code: string, message: string, shown: string) {
+        const appError = extractAPIError(axiosEnvelope(status, code, message));
+        expect(appError.message).toBe(shown);
+        expect(getErrorMessage(appError)).toBe(shown);
+        expect(getErrorMessage(axiosEnvelope(status, code, message))).toBe(shown);
+        expect(getErrorMessage(new AppError(code, message, status))).toBe(shown);
+    }
+
+    it('hides a database network error on a 409 CONFLICT', () => {
+        expectShown(
+            409,
+            'CONFLICT',
+            'failed to update trip: write tcp 10.0.0.4:5432: broken pipe',
+            CONFLICT_FALLBACK,
+        );
+    });
+
+    it('hides a Go JSON unmarshal error on a 400 INVALID_INPUT', () => {
+        expectShown(
+            400,
+            'INVALID_INPUT',
+            'json: cannot unmarshal string into Go struct field UpdateTripRequest.capacity of type int32',
+            INVALID_INPUT_FALLBACK,
+        );
+    });
+
+    it.each([
+        ['CONFLICT', 'cannot reduce capacity below sold tickets count (12)'],
+        ['CONFLICT', 'cannot reduce capacity below sold tickets count (0)'],
+        [
+            'CONFLICT',
+            'Cannot delete trip: dependent records exist (e.g. holds/stops). Please cancel instead.',
+        ],
+        ['INVALID_INPUT', 'Invalid input data'],
+        ['INVALID_INPUT', 'booking open offset must be greater than close offset'],
+        ['INVALID_INPUT', 'all user_ids must belong to active student accounts'],
+    ])('shows the approved %s message: %s', (code, message) => {
+        expectShown(code === 'CONFLICT' ? 409 : 400, code, message, message);
+    });
+
+    it.each([
+        'cannot reduce capacity below sold tickets count (12): write tcp 10.0.0.4:5432: broken pipe',
+        'cannot reduce capacity below sold tickets count (12)\nwrite tcp 10.0.0.4:5432: broken pipe',
+        'failed to update trip: cannot reduce capacity below sold tickets count (12)',
+        'cannot reduce capacity below sold tickets count (10.0.0.4)',
+    ])('hides an approved message with internal details added: %j', (message) => {
+        expectShown(409, 'CONFLICT', message, CONFLICT_FALLBACK);
+    });
+
+    it('does not accept an approved message under a different code or on a 5xx', () => {
+        const capacity = 'cannot reduce capacity below sold tickets count (12)';
+        expectShown(400, 'INVALID_INPUT', capacity, INVALID_INPUT_FALLBACK);
+        expectShown(400, 'INVALID_REQUEST', capacity, GENERIC_FALLBACK);
+        expectShown(500, 'CONFLICT', capacity, CONFLICT_FALLBACK);
+    });
+
+    it('uses the generic message for an unknown code', () => {
+        expectShown(400, 'INVALID_REQUEST', 'write tcp 10.0.0.4:5432: broken pipe', GENERIC_FALLBACK);
+    });
+
+    it('does not trust a backend error that reuses a browser error code', () => {
+        expectShown(400, 'CLIENT_ERROR', 'write tcp 10.0.0.4:5432: broken pipe', GENERIC_FALLBACK);
+    });
+
+    it.each([
+        ['without an error code', { error: { message: 'write tcp 10.0.0.4:5432: broken pipe' } }],
+        ['without an error envelope', 'write tcp 10.0.0.4:5432: broken pipe'],
+    ])('uses the generic message for a 4xx %s', (_case, data) => {
+        const error = { response: { status: 400, data }, message: 'Request failed with status code 400' };
+        const appError = extractAPIError(error);
+        expect(appError.statusCode).toBe(400);
+        expect(appError.message).toBe(GENERIC_FALLBACK);
+        expect(getErrorMessage(appError)).toBe(GENERIC_FALLBACK);
+    });
+
+    it.each([
+        [400, 'CAPTCHA_REQUIRED', 'Security verification is required. Please complete the challenge and try again.'],
+        [403, 'CAPTCHA_FAILED', 'Security verification failed. Please try again.'],
+        [403, 'CAPTCHA_INVALID', 'Security verification is invalid or expired. Please try again.'],
+        [401, 'INVALID_REFRESH_TOKEN', 'Your session has expired. Please log in again'],
+        [401, 'REFRESH_TOKEN_EXPIRED', 'Your session has expired. Please log in again'],
+        [409, 'EMAIL_TAKEN', 'Email address is already in use'],
+        [400, 'STUDENT_EMAIL_AS_EMPLOYEE', 'Student emails must register as Student, not Employee'],
+        [400, 'NOT_AN_EMPLOYEE', 'User is not an employee'],
+        [400, 'ALREADY_VERIFIED', 'User is already verified'],
+        [409, 'USER_HAS_DATA', 'Cannot delete user: User has associated tickets or transactions.'],
+        [409, 'TRIP_NOT_OPEN', 'Trip is not open for booking'],
+        [403, 'BUS_TYPE_MISMATCH', 'This trip is not available for your account type'],
+        [409, 'TRIP_HAS_BOOKINGS', 'Cannot delete trip with active bookings'],
+        [400, 'MISSING_TRIP_IDS', 'At least one trip ID is required for export'],
+        [400, 'INVALID_RATING', 'Rating must be between 1 and 5'],
+        [200, 'UNEXPECTED_HTML_RESPONSE', 'The server returned an unexpected response. Please try again.'],
+    ])('uses fixed text for %i %s', (status, code, shown) => {
+        expectShown(status, code, 'write tcp 10.0.0.4:5432: broken pipe', shown);
+    });
+});

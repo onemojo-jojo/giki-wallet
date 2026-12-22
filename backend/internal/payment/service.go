@@ -481,26 +481,37 @@ func (s *Service) GetTransactionStatus(ctx context.Context, txnRefNo string) (*T
 
 func (s *Service) creditWalletFromPayment(ctx context.Context, tx pgx.Tx, userID uuid.UUID, amount int64, paymentTxnRefNo string) error {
 
-	// get user's wallet
-	userWallet, err := s.walletS.GetOrCreateWallet(ctx, tx, userID)
-	if err != nil {
-		return fmt.Errorf("failed to get user wallet: %w", err)
+	if err := s.walletS.EnsurePersonalWallet(ctx, userID); err != nil {
+		return fmt.Errorf("failed to provision user wallet: %w", err)
+	}
+	if _, err := s.walletS.EnsureSystemWallet(ctx, wallet.GikiWallet, wallet.SystemWalletLiability); err != nil {
+		return fmt.Errorf("failed to provision system liability wallet: %w", err)
 	}
 
-	// get system liability wallet (where top-up money comes from)
-	systemLiabilityWalletID, err := s.walletS.GetSystemWalletByName(ctx, wallet.GikiWallet, wallet.SystemWalletLiability)
+	userWalletID, err := s.walletS.GetWalletIDByUserIDInTx(ctx, tx, userID)
+	if err != nil {
+		return fmt.Errorf("failed to resolve user wallet: %w", err)
+	}
+
+	systemLiabilityWalletID, err := s.walletS.RequireSystemWalletInTx(ctx, tx, wallet.GikiWallet, wallet.SystemWalletLiability)
 	if err != nil {
 		return fmt.Errorf("failed to get system liability wallet: %w", err)
 	}
 
-	// prepare transaction details
+	if TestHookBeforeCreditWalletLock != nil {
+		TestHookBeforeCreditWalletLock()
+	}
+	if err := s.walletS.LockWalletsForUpdate(ctx, tx, []uuid.UUID{systemLiabilityWalletID, userWalletID}); err != nil {
+		return err
+	}
+
 	txnType := "JAZZCASH_DEPOSIT"
 	description := fmt.Sprintf("Wallet top-up via payment %s", paymentTxnRefNo)
 
-	err = s.walletS.ExecuteTransaction(
+	err = s.walletS.ApplyDoubleEntryTransaction(
 		ctx, tx,
 		systemLiabilityWalletID,
-		userWallet.ID,
+		userWalletID,
 		amount,
 		txnType,
 		paymentTxnRefNo,

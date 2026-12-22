@@ -14,6 +14,15 @@ RETURNING *;
 SELECT * FROM giki_wallet.wallets
 WHERE user_id = $1;
 
+-- name: GetWalletIDByUserID :one
+SELECT id FROM giki_wallet.wallets
+WHERE user_id = $1 AND type = 'PERSONAL'
+LIMIT 1;
+
+-- name: GetWalletByID :one
+SELECT * FROM giki_wallet.wallets
+WHERE id = $1;
+
 -- name: GetWalletForUpdate :one
 
 SELECT * FROM giki_wallet.wallets
@@ -68,7 +77,7 @@ LIMIT 1;
 -- name: GetOrCreateSystemWalletAtomic :one
 INSERT INTO giki_wallet.wallets (user_id, name, type, status)
 VALUES ($1, $2, $3, $4)
-ON CONFLICT (name, type) 
+ON CONFLICT (name, type)
 WHERE type IN ('SYS_REVENUE', 'SYS_LIABILITY')
 DO UPDATE SET status = wallets.status
 RETURNING *;

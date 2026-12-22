@@ -472,6 +472,26 @@ func (q *Queries) GetWalletBalanceSnapshot(ctx context.Context, walletID uuid.UU
 	return balance_after, err
 }
 
+const getWalletByID = `-- name: GetWalletByID :one
+SELECT id, user_id, name, type, status, currency, created_at FROM giki_wallet.wallets
+WHERE id = $1
+`
+
+func (q *Queries) GetWalletByID(ctx context.Context, id uuid.UUID) (GikiWalletWallet, error) {
+	row := q.db.QueryRow(ctx, getWalletByID, id)
+	var i GikiWalletWallet
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Name,
+		&i.Type,
+		&i.Status,
+		&i.Currency,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getWalletForUpdate = `-- name: GetWalletForUpdate :one
 
 SELECT id, user_id, name, type, status, currency, created_at FROM giki_wallet.wallets
@@ -492,6 +512,19 @@ func (q *Queries) GetWalletForUpdate(ctx context.Context, id uuid.UUID) (GikiWal
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const getWalletIDByUserID = `-- name: GetWalletIDByUserID :one
+SELECT id FROM giki_wallet.wallets
+WHERE user_id = $1 AND type = 'PERSONAL'
+LIMIT 1
+`
+
+func (q *Queries) GetWalletIDByUserID(ctx context.Context, userID pgtype.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, getWalletIDByUserID, userID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getWeeklyWalletStats = `-- name: GetWeeklyWalletStats :one

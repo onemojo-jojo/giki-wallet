@@ -19,6 +19,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/hash-walker/giki-wallet/internal/transport"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 	"github.com/hash-walker/giki-wallet/internal/user"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/hash-walker/giki-wallet/internal/worker"
@@ -96,16 +97,21 @@ func main() {
 	}
 
 	userService := user.NewService(pool, newWorker)
-	userHandler := user.NewHandler(userService, auditService)
+	turnstileHostnames := turnstile.ParseHostnames(cfg.Turnstile.AllowedHostnames)
+	turnstileVerifier := turnstile.NewCloudflareVerifier(turnstile.Config{
+		Secret:           cfg.Turnstile.Secret,
+		AllowedHostnames: turnstileHostnames,
+	})
+	userHandler := user.NewHandler(userService, auditService, turnstileVerifier)
 	authService := auth.NewService(pool, cfg.Secrets.JWTSecret, newWorker)
-	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath)
+	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath, turnstileVerifier)
 	auditHandler := audit.NewHandler(auditService)
 	walletService := wallet.NewService(pool, cfg.Secrets.LedgerSecret)
 	walletHandler := wallet.NewHandler(walletService)
 	paymentService := payment.NewService(pool, jazzCashClient, walletService, inquiryRateLimiter, configService, cfg.Server.AppURL, newWorker)
 	paymentHandler := payment.NewHandler(paymentService, walletService)
 	transportService := transport.NewService(pool, walletService, newWorker, loc)
-	transportHandler := transport.NewHandler(transportService, auditService)
+	transportHandler := transport.NewHandler(transportService, auditService, turnstileVerifier)
 
 	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)

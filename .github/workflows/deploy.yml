@@ -11,6 +11,7 @@ env:
 
 jobs:
   build-backend:
+    needs: [build-frontend]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,6 +63,7 @@ jobs:
           push: true
           build-args: |
             VITE_API_URL=/api
+            VITE_TURNSTILE_SITE_KEY=${{ secrets.VITE_TURNSTILE_SITE_KEY }}
           tags: |
             ${{ env.IMAGE_PREFIX }}-frontend:latest
             ${{ env.IMAGE_PREFIX }}-frontend:${{ github.sha }}

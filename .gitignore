@@ -70,6 +70,8 @@ Thumbs.db
 
 # Local build artifacts
 backend/main
+backend/coverage
+lint-output*.txt
 
 # Local TLS certs/keys (never commit)
 certs/

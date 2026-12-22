@@ -85,7 +85,7 @@ const TopUpPage = () => {
             const request: TopUpRequest = {
                 idempotency_key: formData.idempotency_key,
                 amount: parseFloat(formData.amount),
-                method: 'CARD'
+                method: 'CARD',
             };
 
             const result = await topUp(request);

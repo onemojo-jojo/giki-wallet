@@ -20,7 +20,7 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
     onSuccess,
     onFailure,
     maxLimit,
-    currentBalance
+    currentBalance,
 }) => {
     // 1. Destructure the new props here
     const {
@@ -43,7 +43,9 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
             toast.success(`G-Bux ${amount.toLocaleString()} added to wallet!`);
             if (onSuccess) onSuccess();
         }
-        if (status === 'failed' && onFailure) onFailure(errorMessage || 'Unknown error');
+        if (status === 'failed') {
+            if (onFailure) onFailure(errorMessage || 'Unknown error');
+        }
     }, [status, onSuccess, onFailure, errorMessage, amount]);
 
     if (status === 'success') {

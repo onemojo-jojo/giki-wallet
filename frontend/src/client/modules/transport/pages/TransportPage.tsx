@@ -14,6 +14,8 @@ import { SelectionSummary } from '../components/SelectionSummary';
 import { formatDate, formatTime } from '../utils';
 import type { BookingSelection } from '../validators';
 import { toast } from 'sonner';
+import { LoginTurnstile, TURNSTILE_HOLD_ACTION } from '@/shared/modules/auth/components/LoginTurnstile';
+import { useTurnstile } from '@/shared/modules/auth/hooks/useTurnstile';
 
 export const TransportPage = () => {
     const navigate = useNavigate();
@@ -40,6 +42,7 @@ export const TransportPage = () => {
     const [showConfirmModal, setShowConfirmModal] = useState(false);
     const [confirming, setConfirming] = useState(false);
     const timeLeft = useHoldTimer(activeHolds);
+    const turnstile = useTurnstile();
 
     const blocker = useBlocker(
         ({ currentLocation, nextLocation }) =>
@@ -119,8 +122,14 @@ export const TransportPage = () => {
     const isStudent = user?.user_type === 'STUDENT';
 
     const handleBook = async (selection: BookingSelection) => {
+        if (!turnstile.token) {
+            toast.error('Please complete the security check before holding seats.');
+            return;
+        }
+
         try {
-            await addSelection(selection);
+            await addSelection(selection, turnstile.token);
+            turnstile.reset();
             const state = useTransportStore.getState();
 
             if (state.isRoundTrip) {
@@ -140,11 +149,12 @@ export const TransportPage = () => {
             }
 
         } catch (error) {
+            turnstile.reset();
             console.error('handleBook error:', error);
         }
     };
 
-    const handleConfirmBooking = async () => {
+    const handleConfirmBooking = async (turnstileToken: string) => {
         setConfirming(true);
         try {
             const confirmations = activeHolds.map(h => ({
@@ -152,7 +162,7 @@ export const TransportPage = () => {
                 passengerName: passengers[h.id]?.name || user?.name || '',
                 passengerRelation: passengers[h.id]?.relation || 'SELF'
             }));
-            await confirmBooking(confirmations);
+            await confirmBooking(confirmations, turnstileToken);
             setShowConfirmModal(false);
             navigate('/transport/tickets');
         } catch (error) {
@@ -215,6 +225,24 @@ export const TransportPage = () => {
                 returnSelection={returnSelection}
                 activeHolds={activeHolds}
             />
+
+            <div className="bg-white border border-gray-200 rounded-xl p-4">
+                <p className="text-sm text-gray-600 mb-3">
+                    Complete security verification before holding seats. A new check is required for each hold.
+                </p>
+                <LoginTurnstile
+                    key={turnstile.widgetKey}
+                    siteKey={turnstile.siteKey}
+                    action={TURNSTILE_HOLD_ACTION}
+                    unavailableMessage="Booking security verification is not configured. Contact support."
+                    onToken={turnstile.setToken}
+                    onExpired={() => turnstile.setToken(null)}
+                    onError={() => {
+                        turnstile.setToken(null);
+                        toast.error('Security verification failed to load. Please try again.');
+                    }}
+                />
+            </div>
 
             <div className="grid gap-4">
                 <TransportBookingModeSelector

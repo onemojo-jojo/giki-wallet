@@ -1,0 +1,59 @@
+name: Diagnostic — Backend PostgreSQL integration
+
+# Optional DB integration signal; not a required PR gate (workflow_dispatch only).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transport-integration:
+    name: Transport PostgreSQL integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      TEST_DATABASE_URL: postgres://giki_ci:giki_ci_password@localhost:5432/giki_ci_db?sslmode=disable
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: giki_ci
+          POSTGRES_PASSWORD: giki_ci_password
+          POSTGRES_DB: giki_ci_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U giki_ci -d giki_ci_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: backend/go.sum
+
+      - name: Install Goose
+        run: go install github.com/pressly/goose/v3/cmd/goose@v3.26.0
+
+      - name: Apply database migrations
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          goose -dir ./sql/schema postgres "${TEST_DATABASE_URL}" up
+
+      - name: Run transport integration tests
+        working-directory: backend
+        run: |
+          go test ./internal/transport/... -count=1 \
+            -run 'PostgreSQL|HoldSeatsDoesNotNeedSecondPoolConnection' \
+            -timeout 20m

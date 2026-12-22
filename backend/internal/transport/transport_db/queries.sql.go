@@ -48,6 +48,7 @@ INSERT INTO giki_transport.tickets (
     status, passenger_name, passenger_relation, price_paid
 )
 VALUES ($1, $2, COALESCE((SELECT MAX(serial_no) FROM giki_transport.tickets WHERE trip_id = $1), 0) + 1, $3, $4, $5, 'CONFIRMED', $6, $7, $8)
+ON CONFLICT (trip_id, ticket_code) DO NOTHING
 RETURNING id, serial_no, price_paid
 `
 
@@ -846,8 +847,8 @@ SELECT
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
         WHEN t.available_seats <= 0 THEN 'FULL'
         WHEN t.manual_status = 'CLOSED' THEN 'CLOSED'
-        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() >= (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute')) THEN 'CLOSED'
+        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END::TEXT as computed_status
@@ -1086,8 +1087,8 @@ SELECT
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
         WHEN t.available_seats <= 0 THEN 'FULL'
         WHEN t.manual_status = 'CLOSED' THEN 'CLOSED'
-        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() >= (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute')) THEN 'CLOSED'
+        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END as status,
@@ -1292,39 +1293,45 @@ func (q *Queries) GetUserTicketsByID(ctx context.Context, userID uuid.UUID) ([]G
 
 const getWeeklyTicketCountByDirection = `-- name: GetWeeklyTicketCountByDirection :one
 SELECT COUNT(*) FROM (
-       -- Part 1: Confirmed Tickets (trips departing in the same week as reference_time)
+       -- Part 1: Confirmed Tickets (trips departing in the quota week)
        SELECT t.id
        FROM giki_transport.tickets t
                 JOIN giki_transport.trip tr ON t.trip_id = tr.id
        WHERE t.user_id = $1
          AND t.status = 'CONFIRMED'
-         AND tr.departure_time >= date_trunc('week', $2::timestamptz)
-         AND tr.departure_time <  date_trunc('week', $2::timestamptz) + INTERVAL '7 days'
-         AND tr.direction = $3
+         AND tr.departure_time >= $2
+         AND tr.departure_time < $3
+         AND tr.direction = $4
 
        UNION ALL
 
-       -- Part 2: Active Holds (for trips departing in the same week as reference_time)
+       -- Part 2: Active Holds (for trips departing in the quota week)
        SELECT h.id
        FROM giki_transport.trip_holds h
                 JOIN giki_transport.trip tr ON h.trip_id = tr.id
        WHERE h.user_id = $1
-         AND tr.direction = $3
+         AND tr.direction = $4
          AND h.expires_at > NOW()
-         AND tr.departure_time >= date_trunc('week', $2::timestamptz)
-         AND tr.departure_time <  date_trunc('week', $2::timestamptz) + INTERVAL '7 days'
+         AND tr.departure_time >= $2
+         AND tr.departure_time < $3
 ) as total_count
 `
 
 type GetWeeklyTicketCountByDirectionParams struct {
-	UserID        uuid.UUID `json:"user_id"`
-	ReferenceTime time.Time `json:"reference_time"`
-	Direction     string    `json:"direction"`
+	UserID    uuid.UUID `json:"user_id"`
+	WeekStart time.Time `json:"week_start"`
+	WeekEnd   time.Time `json:"week_end"`
+	Direction string    `json:"direction"`
 }
 
-// Counts CONFIRMED tickets + ACTIVE HOLDS for the same calendar week (Mon-Sun) as the given reference time, for a specific direction.
+// Counts CONFIRMED tickets + ACTIVE HOLDS for the quota week [week_start, week_end) in the application timezone.
 func (q *Queries) GetWeeklyTicketCountByDirection(ctx context.Context, arg GetWeeklyTicketCountByDirectionParams) (int64, error) {
-	row := q.db.QueryRow(ctx, getWeeklyTicketCountByDirection, arg.UserID, arg.ReferenceTime, arg.Direction)
+	row := q.db.QueryRow(ctx, getWeeklyTicketCountByDirection,
+		arg.UserID,
+		arg.WeekStart,
+		arg.WeekEnd,
+		arg.Direction,
+	)
 	var count int64
 	err := row.Scan(&count)
 	return count, err

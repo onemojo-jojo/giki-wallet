@@ -56,6 +56,7 @@ export const holdSeatsRequestSchema = z.object({
     count: z.number().min(1).max(5),
     pickup_stop_id: z.string().uuid(),
     dropoff_stop_id: z.string().uuid(),
+    turnstile_token: z.string().min(1, 'Security verification is required'),
 });
 
 export const confirmItemSchema = z.object({
@@ -66,6 +67,7 @@ export const confirmItemSchema = z.object({
 
 export const confirmBatchRequestSchema = z.object({
     confirmations: z.array(confirmItemSchema),
+    turnstile_token: z.string().min(1, 'Security verification is required'),
 });
 
 // ============================================================================

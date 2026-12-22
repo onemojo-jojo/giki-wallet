@@ -131,7 +131,7 @@ func (s *Server) MountRoutes() {
 	})
 
 	r.Route("/admin", func(r chi.Router) {
-		r.Use(s.Auth.RequireLogin("/admin/signin"))
+		r.Use(s.Auth.Authenticate)
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
 
 		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {

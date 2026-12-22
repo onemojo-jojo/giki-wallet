@@ -89,7 +89,7 @@ export const PassengerDetailsPage = () => {
     const returnHolds = direction === 'INBOUND' ? currentHolds : [];
 
 
-    const handleConfirmBooking = async () => {
+    const handleConfirmBooking = async (turnstileToken: string) => {
         setConfirming(true);
         try {
             const confirmations = activeHolds.map(h => ({
@@ -97,7 +97,7 @@ export const PassengerDetailsPage = () => {
                 passengerName: passengers[h.id]?.name || user?.name || '',
                 passengerRelation: passengers[h.id]?.relation || 'SELF'
             }));
-            await confirmBooking(confirmations);
+            await confirmBooking(confirmations, turnstileToken);
             setShowConfirmModal(false);
             navigate('/transport/tickets');
         } catch (error) {

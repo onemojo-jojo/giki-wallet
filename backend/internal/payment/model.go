@@ -27,8 +27,8 @@ type TopUpRequest struct {
 	IdempotencyKey uuid.UUID     `json:"idempotency_key"`
 	Amount         float64       `json:"amount"` // in Rupees
 	Method         PaymentMethod `json:"method"`
-	PhoneNumber    string        `json:"phone_number,omitempty"`
-	CNICLast6      string        `json:"cnic_last6,omitempty"`
+	PhoneNumber string        `json:"phone_number,omitempty"`
+	CNICLast6   string        `json:"cnic_last6,omitempty"`
 }
 
 // TopUpResult Backend → frontend

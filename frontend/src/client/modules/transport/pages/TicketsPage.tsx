@@ -39,6 +39,12 @@ export const TicketsPage = () => {
         return list;
     }, [myTickets]);
 
+    const cancelledTickets = useMemo(() => {
+        const list = myTickets.filter(ticket => ticket.status.startsWith('CANCELLED'));
+        list.sort((a, b) => new Date(a.departure_time).getTime() - new Date(b.departure_time).getTime());
+        return list;
+    }, [myTickets]);
+
     return (
         <div className="space-y-4 max-w-5xl mx-auto pb-20 px-4 md:px-0">
             {/* Simplified Header */}
@@ -97,6 +103,17 @@ export const TicketsPage = () => {
                     </div>
                 )}
             </div>
+
+            {cancelledTickets.length > 0 && (
+                <div className="space-y-3">
+                    <h2 className="text-sm font-medium text-gray-700">Cancelled Tickets</h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                        {cancelledTickets.map(ticket => (
+                            <TicketCard key={ticket.ticket_id} ticket={ticket} />
+                        ))}
+                    </div>
+                </div>
+            )}
         </div>
     );
 };

@@ -4,9 +4,9 @@ Baseline checked: 2026-12-22
 
 ## Automated pull-request checks
 
-The `CI - Frontend tests` workflow runs `npm ci` and `npm test` on pull requests targeting `main`.
+The `CI — Frontend tests` workflow (`ci-frontend-tests.yml`) runs `npm ci` and `npm test` on pull requests targeting `main`.
 
-Frontend lint and production build remain diagnostic-only in `ci-frontend.yml`. They run manually or on the scheduled workflow and do not block pull requests.
+Frontend lint and production build run in the existing `wallet-regression.yml` workflow on pull requests, `workflow_dispatch`, and the daily schedule. Lint is diagnostic (`continue-on-error: true`). The production build uses `if: always()`, so it still runs when lint fails, and it is also diagnostic until the baseline is clean. These steps do not block pull requests.
 
 ## Local verification
 
@@ -31,7 +31,7 @@ The Windows build reports errors involving:
 - `Navbar.tsx` and the `navbar` directory.
 - Case-only path differences and unresolved exports.
 
-The reported layout files have no differences from `origin/main` in this PR branch. These errors were observed on Windows; they have not been independently verified on the Ubuntu CI runner.
+The reported layout files have no differences from `origin/main` in this PR branch. These errors were observed on Windows. The Ubuntu `wallet-regression.yml` frontend job on this PR completed `npm run build` successfully.
 
 ## Scope
 

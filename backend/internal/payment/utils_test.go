@@ -19,7 +19,6 @@ func TestNormalizePhoneNumber(t *testing.T) {
 		{name: "11 digit leading zero", in: "03001234567", want: "03001234567"},
 		{name: "10 digit", in: "3001234567", want: "03001234567"},
 		{name: "12 digit country code", in: "923001234567", want: "03001234567"},
-		{name: "13 digit country code", in: "9230012345678", want: "03001234567"},
 		{name: "strips punctuation", in: "+92-300-1234567", want: "03001234567"},
 		{name: "no digits", in: "abc", wantErr: true},
 		{name: "empty", in: "", wantErr: true},

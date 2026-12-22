@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useBlocker } from 'react-router-dom';
 import { useAuthStore } from '@/shared/stores/authStore';
 import { useTransportStore } from '../store';
@@ -32,16 +32,22 @@ export const PassengerDetailsPage = () => {
     const timeLeft = useHoldTimer(activeHolds);
     const [showConfirmModal, setShowConfirmModal] = useState(false);
     const [confirming, setConfirming] = useState(false);
+    const skipNavigationBlockRef = useRef(false);
+    const abandonLeaveRef = useRef(false);
+    const confirmLeaveRef = useRef(false);
 
     const blocker = useBlocker(
         ({ currentLocation, nextLocation }) =>
-            activeHolds.length > 0 &&
-            currentLocation.pathname !== nextLocation.pathname &&
-            nextLocation.pathname !== '/tickets'
+            !skipNavigationBlockRef.current &&
+            (activeHolds.length > 0 || abandonLeaveRef.current) &&
+            currentLocation.pathname !== nextLocation.pathname
     );
 
     // Redirect if no holds
     useEffect(() => {
+        if (abandonLeaveRef.current || confirmLeaveRef.current) {
+            return;
+        }
         if (!activeHolds || activeHolds.length === 0) {
             navigate('/transport');
         }
@@ -91,6 +97,7 @@ export const PassengerDetailsPage = () => {
 
     const handleConfirmBooking = async (turnstileToken: string) => {
         setConfirming(true);
+        confirmLeaveRef.current = true;
         try {
             const confirmations = activeHolds.map(h => ({
                 holdId: h.id,
@@ -98,16 +105,33 @@ export const PassengerDetailsPage = () => {
                 passengerRelation: passengers[h.id]?.relation || 'SELF'
             }));
             await confirmBooking(confirmations, turnstileToken);
+            skipNavigationBlockRef.current = true;
             setShowConfirmModal(false);
             navigate('/tickets');
         } catch (error) {
+            confirmLeaveRef.current = false;
             console.error('Failed to confirm booking:', error);
         } finally {
             setConfirming(false);
         }
     };
 
-    if (activeHolds.length === 0) return null;
+    const handleAbandonBooking = async () => {
+        abandonLeaveRef.current = true;
+        try {
+            await releaseAllHolds();
+            if (useTransportStore.getState().activeHolds.length > 0) {
+                return;
+            }
+            blocker.proceed?.();
+        } finally {
+            if (useTransportStore.getState().activeHolds.length > 0) {
+                abandonLeaveRef.current = false;
+            }
+        }
+    };
+
+    if (activeHolds.length === 0 && !abandonLeaveRef.current && !confirmLeaveRef.current) return null;
 
     return (
         <div className="space-y-6 max-w-2xl mx-auto pb-32 md:pb-20">
@@ -262,7 +286,7 @@ export const PassengerDetailsPage = () => {
                         timeLeft={timeLeft}
                         onClose={() => blocker.reset?.()}
                         onAbandon={() => {
-                            releaseAllHolds().then(() => blocker.proceed?.());
+                            void handleAbandonBooking();
                         }}
                         onStay={() => blocker.reset?.()}
                     />

@@ -29,6 +29,8 @@ type AuthState = {
     isLoading: boolean;
     initialized: boolean;
     error: string | null;
+    /** Changes on sign-in and sign-out, but not on token refresh. */
+    sessionGeneration: number;
 
     signOut: () => void;
     loadMe: () => Promise<void>;
@@ -70,12 +72,20 @@ export const useAuthStore = create<AuthState>()(
         isLoading: false,
         initialized: false,
         error: null,
+        sessionGeneration: 0,
 
         signOut: () => {
             void apiSignOut().catch(() => { });
             localStorage.removeItem('auth_token');
             localStorage.removeItem('refresh_token');
-            set({ token: null, user: null, error: null, isLoading: false, initialized: true });
+            set((state) => ({
+                token: null,
+                user: null,
+                error: null,
+                isLoading: false,
+                initialized: true,
+                sessionGeneration: state.sessionGeneration + 1,
+            }));
         },
 
         loadMe: async () => {
@@ -111,13 +121,14 @@ export const useAuthStore = create<AuthState>()(
                 localStorage.setItem('auth_token', accessToken);
                 localStorage.removeItem('refresh_token');
 
-                set({
+                set((state) => ({
                     token: accessToken,
                     user: mapAuthResponseToUser(data),
                     isLoading: false,
                     error: null,
-                    initialized: true
-                });
+                    initialized: true,
+                    sessionGeneration: state.sessionGeneration + 1,
+                }));
             } catch (e) {
                 const message = getErrorMessage(e);
                 set({ error: message, isLoading: false });
@@ -126,9 +137,14 @@ export const useAuthStore = create<AuthState>()(
         },
 
         refreshSession: async () => {
+            // A refresh may only affect the session that started it
+            const generation = useAuthStore.getState().sessionGeneration;
+            const isCurrentSession = () => useAuthStore.getState().sessionGeneration === generation;
             try {
                 const { refreshToken: apiRefreshToken } = await import('@/shared/modules/auth/api');
                 const data = await apiRefreshToken();
+                // Throw rather than return, so the caller does not retry the old request as the new user
+                if (!isCurrentSession()) throw new Error('Session changed during token refresh');
 
                 const accessToken = data.auth?.access_token;
 
@@ -146,7 +162,7 @@ export const useAuthStore = create<AuthState>()(
                 });
             } catch (e) {
                 console.error('Session refresh failed:', e);
-                useAuthStore.getState().signOut();
+                if (isCurrentSession()) useAuthStore.getState().signOut();
                 throw e;
             }
         },
@@ -177,13 +193,14 @@ export const useAuthStore = create<AuthState>()(
                 localStorage.setItem('auth_token', accessToken);
                 localStorage.removeItem('refresh_token');
 
-                set({
+                set((state) => ({
                     token: accessToken,
                     user: mapAuthResponseToUser(data),
                     isLoading: false,
                     error: null,
-                    initialized: true
-                });
+                    initialized: true,
+                    sessionGeneration: state.sessionGeneration + 1,
+                }));
             } catch (e) {
                 const message = getErrorMessage(e);
                 set({ error: message, isLoading: false });

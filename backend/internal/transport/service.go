@@ -273,6 +273,9 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 				return ErrBusTypeMismatch
 			}
 
+			if trip.ComputedStatus == "FULL" {
+				return ErrTripFull
+			}
 			if trip.ComputedStatus != "OPEN" {
 				return ErrTripNotOpen
 			}

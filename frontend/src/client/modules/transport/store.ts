@@ -61,9 +61,9 @@ interface TransportState {
     setRoundTrip: (enabled: boolean) => void;
     updatePassenger: (holdId: string, passenger: Passenger) => void;
     resetBookingFlow: () => void;
-    addSelection: (selection: BookingSelection) => Promise<void>;
+    addSelection: (selection: BookingSelection, turnstileToken: string) => Promise<void>;
     updateDraft: (direction: 'OUTBOUND' | 'INBOUND', draft: Partial<BookingDraft>) => void;
-    confirmBooking: (confirmations: Array<{ holdId: string; passengerName: string; passengerRelation: string }>) => Promise<void>;
+    confirmBooking: (confirmations: Array<{ holdId: string; passengerName: string; passengerRelation: string }>, turnstileToken: string) => Promise<void>;
     fetchUserTickets: () => Promise<void>;
     cancelTicket: (ticketId: string) => Promise<void>;
     canProceed: () => boolean;
@@ -259,7 +259,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
     // BOOKING FLOW
     // ========================================================================
 
-    addSelection: async (selection: BookingSelection) => {
+    addSelection: async (selection: BookingSelection, turnstileToken: string) => {
         const parseResult = bookingSelectionSchema.safeParse(selection);
         if (!parseResult.success) {
             toast.error('Invalid booking selection');
@@ -304,6 +304,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 count: selection.ticketCount,
                 pickup_stop_id: selection.pickupId,
                 dropoff_stop_id: selection.dropoffId,
+                turnstile_token: turnstileToken,
             });
 
             if (generation !== transportSessionGeneration) {
@@ -409,7 +410,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
         }
     },
 
-    confirmBooking: async (confirmations) => {
+    confirmBooking: async (confirmations, turnstileToken) => {
         if (confirmations.length === 0) return;
 
         const generation = transportSessionGeneration;
@@ -430,7 +431,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 activeHolds.find(h => h.id === c.holdId)?.direction === 'INBOUND'
             ).length;
 
-            await confirmBatch({ confirmations: apiConfirmations });
+            await confirmBatch({ confirmations: apiConfirmations, turnstile_token: turnstileToken });
 
             if (generation !== transportSessionGeneration) {
                 return;

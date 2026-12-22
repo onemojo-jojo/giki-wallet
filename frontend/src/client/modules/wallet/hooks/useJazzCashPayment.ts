@@ -134,7 +134,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 amount: parseFloat(formData.amount),
                 method: formData.method,
                 phone_number: formData.mobile_number,
-                cnic_last6: formData.cnic_last_six
+                cnic_last6: formData.cnic_last_six,
             };
 
             // This awaits the initial API response (the "res" you mentioned)

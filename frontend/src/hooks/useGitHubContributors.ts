@@ -1,70 +1,179 @@
 import { useQuery } from '@tanstack/react-query';
 
-interface GitHubContributor {
+export interface GitHubContributor {
     login: string;
     avatar_url: string;
     contributions: number;
     html_url: string;
 }
 
-// Get repo from environment or use default
-const getRepoPath = () => {
-    // Try to get from environment variable
-    const repo = import.meta.env.VITE_GITHUB_REPO;
-    if (repo) return repo;
-    
-    // Default based on workspace path structure
-    // Format: owner/repo (e.g., "hash-walker/transport-system")
-    return 'hash-walker/transport-system';
+export const DEFAULT_GITHUB_REPO = 'onemojo-jojo/giki-wallet';
+export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+const GITHUB_API_BASE = 'https://api.github.com';
+const GITHUB_PROFILE_HOST = 'github.com';
+const GITHUB_AVATAR_HOST = 'avatars.githubusercontent.com';
+
+export const isValidGitHubRepo = (repo: string): boolean => GITHUB_REPO_PATTERN.test(repo);
+
+export const resolveGitHubRepo = (configuredRepo: unknown = import.meta.env.VITE_GITHUB_REPO): string => {
+    if (configuredRepo == null || configuredRepo === '') {
+        return DEFAULT_GITHUB_REPO;
+    }
+
+    if (typeof configuredRepo !== 'string') {
+        throw new Error('Invalid GitHub repository configuration');
+    }
+
+    const repo = configuredRepo.trim();
+    if (!repo) {
+        return DEFAULT_GITHUB_REPO;
+    }
+
+    if (!isValidGitHubRepo(repo)) {
+        throw new Error('Invalid GitHub repository configuration');
+    }
+
+    return repo;
 };
 
-const fetchContributors = async (): Promise<GitHubContributor[]> => {
-    const repo = getRepoPath();
-    
-    // Optional: Add GitHub token for private repos
-    // Get token from environment variable
-    const token = import.meta.env.VITE_GITHUB_TOKEN;
-    
-    const headers: HeadersInit = {
-        'Accept': 'application/vnd.github.v3+json',
+export const isHttpsUrlOnHost = (value: unknown, expectedHost: string): value is string => {
+    if (typeof value !== 'string' || value.trim() === '') {
+        return false;
+    }
+
+    try {
+        const url = new URL(value);
+        return (
+            url.protocol === 'https:' &&
+            url.hostname === expectedHost &&
+            url.port === '' &&
+            url.username === '' &&
+            url.password === ''
+        );
+    } catch {
+        return false;
+    }
+};
+
+export const isGitHubProfileUrl = (value: unknown): value is string =>
+    isHttpsUrlOnHost(value, GITHUB_PROFILE_HOST);
+
+export const isGitHubAvatarUrl = (value: unknown): value is string =>
+    isHttpsUrlOnHost(value, GITHUB_AVATAR_HOST);
+
+const isNonNegativeFiniteNumber = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+export const parseGitHubContributor = (value: unknown): GitHubContributor => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Invalid contributor data from GitHub');
+    }
+
+    const entry = value as Record<string, unknown>;
+
+    if (typeof entry.login !== 'string' || entry.login.trim() === '') {
+        throw new Error('Invalid contributor data from GitHub');
+    }
+
+    if (!isNonNegativeFiniteNumber(entry.contributions)) {
+        throw new Error('Invalid contributor data from GitHub');
+    }
+
+    if (!isGitHubProfileUrl(entry.html_url)) {
+        throw new Error('Invalid contributor data from GitHub');
+    }
+
+    if (!isGitHubAvatarUrl(entry.avatar_url)) {
+        throw new Error('Invalid contributor data from GitHub');
+    }
+
+    return {
+        login: entry.login,
+        avatar_url: entry.avatar_url,
+        contributions: entry.contributions,
+        html_url: entry.html_url,
     };
-    
-    // Add token if available (for private repos)
-    if (token) {
-        headers['Authorization'] = `token ${token}`;
+};
+
+export const parseGitHubContributors = (value: unknown): GitHubContributor[] => {
+    if (!Array.isArray(value)) {
+        throw new Error('Invalid response from GitHub');
     }
-    
-    const response = await fetch(
-        `https://api.github.com/repos/${repo}/contributors?per_page=10`,
-        { headers }
-    );
-    
-    // Handle different error cases
-    if (response.status === 404) {
-        // Repo not found or is private without token
-        throw new Error('Repository not found or is private');
+
+    return value.map(parseGitHubContributor);
+};
+
+const buildContributorsUrl = (repo: string): string => {
+    const [owner, name] = repo.split('/');
+    return `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/contributors?per_page=100`;
+};
+
+const githubErrorMessage = (status: number): string => {
+    if (status === 404) {
+        return 'GitHub repository not found';
     }
-    
-    if (response.status === 403) {
-        // Rate limit or access denied
-        throw new Error('Access denied or rate limit exceeded');
+
+    if (status === 403) {
+        return 'GitHub API rate limit exceeded or access denied';
     }
-    
+
+    if (status === 401) {
+        return 'GitHub API request was unauthorized';
+    }
+
+    return `Failed to fetch contributors (HTTP ${status})`;
+};
+
+export const fetchGitHubContributors = async (
+    repo: string = resolveGitHubRepo(),
+): Promise<GitHubContributor[]> => {
+    if (!isValidGitHubRepo(repo)) {
+        throw new Error('Invalid GitHub repository configuration');
+    }
+
+    let response: Response;
+    try {
+        response = await fetch(buildContributorsUrl(repo), {
+            headers: {
+                Accept: 'application/vnd.github+json',
+            },
+        });
+    } catch {
+        throw new Error('Unable to reach GitHub');
+    }
+
+    if (response.status === 204) {
+        return [];
+    }
+
     if (!response.ok) {
-        throw new Error('Failed to fetch contributors');
+        throw new Error(githubErrorMessage(response.status));
     }
-    
-    const data = await response.json();
-    return data;
+
+    let data: unknown;
+    try {
+        data = await response.json();
+    } catch {
+        throw new Error('Invalid response from GitHub');
+    }
+
+    return parseGitHubContributors(data);
 };
 
 export const useGitHubContributors = () => {
+    const configuredRepo = import.meta.env.VITE_GITHUB_REPO;
+
     return useQuery({
-        queryKey: ['github-contributors'],
-        queryFn: fetchContributors,
-        staleTime: 1000 * 60 * 60, // Cache for 1 hour
-        retry: 1, // Only retry once
-        refetchOnWindowFocus: false, // Don't refetch on window focus
+        queryKey: ['github-contributors', configuredRepo ?? DEFAULT_GITHUB_REPO],
+        queryFn: () => fetchGitHubContributors(),
+        staleTime: 1000 * 60 * 60,
+        retry: (failureCount, error) => {
+            if (error instanceof Error && error.message === 'Invalid GitHub repository configuration') {
+                return false;
+            }
+            return failureCount < 1;
+        },
+        refetchOnWindowFocus: false,
     });
 };
-

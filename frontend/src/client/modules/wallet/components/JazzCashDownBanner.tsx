@@ -4,16 +4,16 @@ import axios from '@/lib/axios';
 
 const REFRESH_INTERVAL_MS = 60_000;
 
-// Admins switch this on and off from the Settings page. It stays hidden if the status can't be loaded.
+// Admins switch this on and off from the Settings page. It is hidden whenever the latest status check failed.
 export const JazzCashDownBanner = () => {
-    const { data: enabled } = useQuery({
+    const { data: enabled, isError } = useQuery({
         queryKey: ['jazzcash-banner'],
         queryFn: async () => (await axios.get<{ enabled: boolean }>('/payment/jazzcash-banner')).data.enabled,
         staleTime: REFRESH_INTERVAL_MS,
         refetchInterval: REFRESH_INTERVAL_MS,
     });
 
-    if (enabled !== true) return null;
+    if (isError || enabled !== true) return null;
 
     return (
         <div role="status" className="mb-4 bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-amber-900">

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { cleanup, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter } from "react-router-dom"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import axios from "@/lib/axios"
@@ -62,5 +62,19 @@ describe("TopUpPage JazzCash banner", () => {
         await waitFor(() => expect(client.getQueryState(["jazzcash-banner"])?.status).toBe("error"))
         expect(screen.queryByText(bannerText)).not.toBeInTheDocument()
         expect(screen.getByRole("heading", { name: "Top Up" })).toBeInTheDocument()
+    })
+
+    it("hides after a failed refresh and returns once the status loads again", async () => {
+        mockBanner(() => Promise.resolve({ data: { enabled: true } }))
+        const client = renderPage()
+        expect(await screen.findByText(bannerText)).toBeInTheDocument()
+
+        mockBanner(() => Promise.reject(new Error("offline")))
+        await act(() => client.refetchQueries({ queryKey: ["jazzcash-banner"] }))
+        await waitFor(() => expect(screen.queryByText(bannerText)).not.toBeInTheDocument())
+
+        mockBanner(() => Promise.resolve({ data: { enabled: true } }))
+        await act(() => client.refetchQueries({ queryKey: ["jazzcash-banner"] }))
+        expect(await screen.findByText(bannerText)).toBeInTheDocument()
     })
 })

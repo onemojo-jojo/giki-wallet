@@ -30,6 +30,9 @@ fi
 #   sim/remote/<service>     image ID that the next pull will fetch
 #   sim/container/<service>  "<image ID> <status> <exit code> <health>"
 #   sim/fail/<step>          makes that step fail
+#   sim/metrics              adds the metrics service, which only the server has
+#   sim/after-up/<service>   state that "up" leaves the container in while still
+#                            exiting 0, as Compose v2.34.0 can when a wait times out
 cat >"$BIN_DIR/docker" <<'MOCK'
 #!/bin/bash
 set -eu
@@ -66,6 +69,10 @@ case "$args" in
     case "$args" in
       *oneoff*) echo "False" ;;
       *.Image*) echo "$image $status $code $health" ;;
+      *StartedAt*)
+        # A crash-looping container has a new start time at every look.
+        if failing "crash-loop-$svc"; then echo x >>"$SIM/starts"; wc -l <"$SIM/starts"; else echo 1; fi ;;
+      *".State.Status}} {{if"*) echo "$status $health" ;;
       *.State.Status*) echo "$status" ;;
       *) unexpected "$args" ;;
     esac
@@ -88,8 +95,15 @@ case "$args" in
   "config --images")
     ! failing config || { echo "invalid compose file" >&2; exit 1; }
     cat "$TEST_DIR/images" ;;
-  "pull --quiet")
+  "config --services")
+    printf '%s\n' db migrations backend frontend nginx
+    [ ! -f "$SIM/metrics" ] || echo metrics ;;
+  "exec -T nginx nginx -s reload")
+    act "reload nginx"
+    ! failing nginx-reload ;;
+  "pull --quiet" | "pull --quiet migrations backend frontend nginx")
     ! failing pull || exit 1
+    [ "$args" != "pull --quiet" ] || ! failing pull-other || exit 1
     for f in "$SIM"/remote/*; do [ ! -f "$f" ] || mv "$f" "$SIM/image/"; done ;;
   "ps -a -q "*)
     svc="${args##* }"
@@ -103,7 +117,13 @@ case "$args" in
     services="${services#--wait --wait-timeout [0-9]* }"
     first="${services%% *}"
     ! failing "up-$first" || exit 1
-    for svc in $services; do up_service "$svc"; done
+    if failing "hang-$first"; then exec sleep 30; fi
+    for svc in $services; do
+      up_service "$svc"
+      [ ! -f "$SIM/after-up/$svc" ] || echo "$(<"$SIM/image/$svc") $(<"$SIM/after-up/$svc")" >"$SIM/container/$svc"
+      ! failing "vanish-$svc" || rm "$SIM/container/$svc"
+      ! failing "wrong-image-$svc" || echo "$svc-v1 running 0 healthy" >"$SIM/container/$svc"
+    done
     # Kill deploy.sh itself, as if the server went down mid-rollout.
     if failing "kill-$first"; then kill -9 "$PPID"; exit 1; fi
     if failing "unhealthy-$first"; then
@@ -126,13 +146,13 @@ MOCK
   chmod +x "$BIN_DIR/flock"
 fi
 
-export PATH="$BIN_DIR:$PATH" TEST_DIR ACTION_LOG PROJECT_DIR="$PROJECT" COMPOSE_FILE=docker-compose.yml
+export PATH="$BIN_DIR:$PATH" TEST_DIR ACTION_LOG PROJECT_DIR="$PROJECT" COMPOSE_FILE=docker-compose.yml SETTLE_SECONDS=0
 
 # Every container is healthy and runs image "<service>-v1".
 reset_state() {
   local svc
   rm -rf "$SIM" "$ACTION_LOG" "$MARKER"
-  mkdir -p "$SIM"/{image,remote,container,fail}
+  mkdir -p "$SIM"/{image,remote,container,fail,after-up}
   for svc in migrations backend frontend nginx; do echo "$svc-v1" >"$SIM/image/$svc"; done
   echo "migrations-v1 exited 0 none" >"$SIM/container/migrations"
   echo "backend-v1 running 0 healthy" >"$SIM/container/backend"
@@ -143,6 +163,9 @@ reset_state() {
 publish() { local svc; for svc in "$@"; do echo "$svc-v2" >"$SIM/remote/$svc"; done; }
 break_step() { touch "$SIM/fail/$1"; }
 fix_step() { rm "$SIM/fail/$1"; }
+# "up" leaves a running container alone if its image is unchanged, so one that is
+# starting or unhealthy only becomes ready by itself.
+recover() { echo "$(<"$SIM/image/$1") running 0 healthy" >"$SIM/container/$1"; }
 
 deploy() {
   : >"$ACTION_LOG"
@@ -319,9 +342,10 @@ publish backend
 break_step unhealthy-backend
 deploy
 expect_pending_failure
-expect_output "did not become ready"
+expect_output "backend or frontend did not become ready"
 expect_no_action "nginx"
 fix_step unhealthy-backend
+recover backend
 deploy
 expect_success
 pass "unhealthy backend: not reported as deployed, retried"
@@ -339,7 +363,62 @@ expect_success
 expect_action "restart nginx"
 pass "killed mid-rollout: finished on the next run"
 
-for state in "missing:no container" "exited 1 none:not running (exited)" "running 0 unhealthy:unhealthy"; do
+# "up --wait" exits 0, but the containers are not ready.
+expect_false_success_caught() {
+  deploy
+  expect_pending_failure
+  expect_output "$1"
+  expect_action "$APP_UP"
+  expect_no_action "nginx"
+}
+for state in \
+  "backend:running 0 starting:health check has not passed (starting)" \
+  "backend:restarting 1 starting:not running (restarting)" \
+  "backend:exited 1 none:not running (exited)" \
+  "backend:running 0 unhealthy:unhealthy" \
+  "frontend:restarting 1 none:not running (restarting)"; do
+  IFS=: read -r svc after_up message <<<"$state"
+  reset_state
+  publish "$svc"
+  echo "$after_up" >"$SIM/after-up/$svc"
+  expect_false_success_caught "$svc is not ready: $message"
+  expect_false_success_caught "$svc is not ready: $message"
+  rm "$SIM/after-up/$svc"
+  recover "$svc"
+  deploy
+  expect_success
+  expect_action "restart nginx"
+  pass "up exits 0 but $svc is $after_up: failed, then retried"
+done
+
+for state in \
+  "crash-loop-frontend:a container keeps restarting" \
+  "crash-loop-backend:a container keeps restarting" \
+  "vanish-backend:backend is not ready: no container" \
+  "wrong-image-backend:backend is not ready: image changed"; do
+  reset_state
+  publish backend frontend
+  break_step "${state%%:*}"
+  expect_false_success_caught "${state#*:}"
+  fix_step "${state%%:*}"
+  deploy
+  expect_success
+  pass "up exits 0 but ${state%%:*}: failed, then retried"
+done
+
+reset_state
+publish nginx
+echo "running 0 starting" >"$SIM/after-up/nginx"
+deploy
+expect_pending_failure
+expect_output "nginx is not ready: health check has not passed (starting)"
+rm "$SIM/after-up/nginx"
+recover nginx
+deploy
+expect_success
+pass "up exits 0 but nginx is still starting: failed, then retried"
+
+for state in "missing:no container" "exited 1 none:not running (exited)"; do
   reset_state
   if [ "${state%%:*}" = missing ]; then
     rm "$SIM/container/backend"
@@ -354,12 +433,99 @@ for state in "missing:no container" "exited 1 none:not running (exited)" "runnin
 done
 
 reset_state
+echo "backend-v1 running 0 unhealthy" >"$SIM/container/backend"
+deploy
+expect_pending_failure
+expect_output "backend is not ready: unhealthy"
+expect_no_action "nginx"
+recover backend
+deploy
+expect_success
+pass "backend unhealthy, same image: pending until it recovers"
+
+reset_state
 rm "$SIM/container/nginx"
 deploy
 expect_success
 expect_action "$NGINX_UP"
 expect_no_action "restart nginx"
 pass "nginx container missing: created, not restarted"
+
+# --- Server setup with a metrics service ---
+
+add_metrics() {
+  touch "$SIM/metrics"
+  echo metrics-v1 >"$SIM/image/metrics"
+  echo "metrics-v1 running 0 healthy" >"$SIM/container/metrics"
+}
+METRICS_UP="up -d --no-deps metrics"
+
+reset_state
+add_metrics
+publish backend metrics
+deploy
+expect_success
+expect_order "$APP_UP" "$METRICS_UP"
+expect_order "$METRICS_UP" "restart nginx"
+expect_container metrics "metrics-v2 running"
+[[ "$OUTPUT" != *WARNING* ]] || die "unexpected warning"
+deploy
+[ "$STATUS" -eq 0 ] || die "expected success"
+expect_output "No changes."
+[ "$(<"$ACTION_LOG")" = "reload nginx" ] || die "expected only an nginx reload"
+break_step nginx-reload
+deploy
+[ "$STATUS" -eq 0 ] || die "a failed reload must not fail the run"
+expect_output "WARNING: nginx reload failed"
+pass "metrics service present: updated with the app, nginx reloaded when idle"
+
+for state in \
+  "up-metrics:metrics update failed" \
+  "hang-metrics:metrics update failed" \
+  "vanish-metrics:metrics is not ready (missing)" \
+  "pull-other:could not pull every image"; do
+  reset_state
+  add_metrics
+  publish backend
+  break_step "${state%%:*}"
+  METRICS_TIMEOUT=1 deploy
+  expect_success
+  expect_output "WARNING: ${state#*:}"
+  expect_container backend "backend-v2 running"
+  expect_action "restart nginx"
+  pass "${state%%:*}: warning only, application deployed and nginx restarted"
+done
+
+reset_state
+add_metrics
+publish backend
+echo "running 0 unhealthy" >"$SIM/after-up/metrics"
+deploy
+expect_success
+expect_output "WARNING: metrics is not ready (running unhealthy)"
+expect_action "restart nginx"
+pass "metrics unhealthy: warning only, application deployed and nginx restarted"
+
+reset_state
+add_metrics
+publish backend
+break_step up-metrics
+break_step nginx-restart
+deploy
+expect_pending_failure
+fix_step nginx-restart
+deploy
+expect_success
+pass "metrics failure does not hide an nginx failure: marker kept until nginx succeeds"
+
+reset_state
+add_metrics
+publish backend
+break_step up-backend
+deploy
+expect_pending_failure
+expect_no_action "$METRICS_UP"
+pass "backend failure: metrics not touched"
 
 # --- Overlapping runs ---
 

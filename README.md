@@ -333,23 +333,23 @@ Internet → Nginx (:443 TLS) → Backend (:8080)
 ```bash
 # On the production server, set up the cron job:
 crontab -e
-# Add: */2 * * * * /opt_2/giki-wallet/deploy.sh >> /opt_2/giki-wallet/deploy.log 2>&1
+# Add: */2 * * * * /opt_2/giki-wallet-deploy/deploy.sh >> /opt_2/giki-wallet-deploy/deploy.log 2>&1
 ```
 
 The [deploy.sh](deploy.sh) script pulls the images, then compares each container with its pulled image — no-op if everything matches and is healthy. Otherwise it:
 
 1. Runs the migrations and checks that they exit with code 0. The old backend keeps running, and is not replaced if they fail or time out.
-2. Updates the backend and frontend, and waits for them to be ready.
+2. Updates the backend and frontend, waits for them, then checks that each container runs the pulled image, is healthy and is not restarting.
 3. Restarts Nginx, or recreates it if its image changed.
 
 - **Retries:** `.deploy-pending` exists from the start of a deployment until every step succeeds. A failed or interrupted deployment is retried on the next run, even without a new image. Failures are only reported in `deploy.log`.
 - **Overlapping runs:** a run exits if another one holds `.deploy.lock` (requires `flock`).
-- **Timeouts:** `MIGRATION_TIMEOUT` (default 600 seconds) and `READY_TIMEOUT` (default 180 seconds). A migration that times out is not stopped; the next run waits for it.
+- **Timeouts:** `MIGRATION_TIMEOUT` (default 600 seconds) and `READY_TIMEOUT` (default 180 seconds, for the application and then for Nginx). A migration that times out is not stopped; the next run waits for it.
 - **Migrations must be backward compatible:** the previous backend version runs against the new schema until it is replaced.
 - **No automatic rollback:** if the new backend does not become ready, the old container is already gone.
 - **Maintenance:** stopped application containers are started again on the next run, so disable the cron job first.
 
-Changes to `deploy.sh` are not deployed automatically; update the copy on the server.
+The production folder, `/opt_2/giki-wallet-deploy`, is not a Git checkout. It has its own copies of `deploy.sh` and `docker-compose.yml`, so changes to either file here must be applied there by hand. The production Compose file also has a `metrics` service that generates the Nginx site config. `deploy.sh` updates it after the application, and reloads Nginx on runs with nothing to deploy. Problems with `metrics` are logged as warnings and never fail a deployment, so they are not retried until the next one.
 
 ---
 

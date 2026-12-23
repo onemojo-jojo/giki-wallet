@@ -1,6 +1,6 @@
 #!/bin/bash
 # Auto-deploy: checks GHCR for new images and rolls them out
-# Run via cron every 2 minutes: */2 * * * * /opt_2/giki-wallet/deploy.sh >> /opt_2/giki-wallet/deploy.log 2>&1
+# Run via cron every 2 minutes: */2 * * * * /opt_2/giki-wallet-deploy/deploy.sh >> /opt_2/giki-wallet-deploy/deploy.log 2>&1
 #
 # A deployment is needed when a container does not match its pulled image or is
 # not in a good state, or when the previous deployment did not finish. The
@@ -10,10 +10,12 @@
 
 set -euo pipefail
 
-PROJECT_DIR="${PROJECT_DIR:-/opt_2/giki-wallet}"
+PROJECT_DIR="${PROJECT_DIR:-/opt_2/giki-wallet-deploy}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
 MIGRATION_TIMEOUT="${MIGRATION_TIMEOUT:-600}"
 READY_TIMEOUT="${READY_TIMEOUT:-180}"
+METRICS_TIMEOUT="${METRICS_TIMEOUT:-60}"
+SETTLE_SECONDS="${SETTLE_SECONDS:-5}"
 PENDING_FILE=".deploy-pending"
 LOCK_FILE=".deploy.lock"
 SERVICES=(migrations backend frontend nginx)
@@ -48,9 +50,10 @@ container_id() {
   done
 }
 
-# Print why a service needs deploying, or nothing if it is up to date.
+# Print why a service needs deploying, or nothing if it is up to date. With
+# "ready" as the second argument, a health check that has not passed yet counts.
 deploy_reason() {
-  local service=$1 desired id info image status exit_code health
+  local service=$1 mode=${2:-} desired id info image status exit_code health
   desired=$(docker image inspect --format '{{.Id}}' "${IMAGES[$service]}") || return 1
   id=$(container_id "$service") || return 1
   if [ -z "$id" ]; then
@@ -71,7 +74,56 @@ deploy_reason() {
     echo "not running ($status)"
   elif [ "$health" = unhealthy ]; then
     echo "unhealthy"
+  elif [ "$mode" = ready ] && [ "$health" != healthy ] && [ "$health" != none ]; then
+    echo "health check has not passed ($health)"
   fi
+}
+
+# Print when each service's container was last started.
+start_times() {
+  local service id started
+  for service in "$@"; do
+    id=$(container_id "$service") || return 1
+    started=missing
+    if [ -n "$id" ]; then
+      started=$(docker inspect --format '{{.State.StartedAt}}' "$id") || return 1
+    fi
+    echo "$service $id $started"
+  done
+}
+
+# Check the containers after "up --wait", whose exit status is not enough: some
+# Compose versions, including v2.34.0, can exit 0 when --wait-timeout expires,
+# and a service without a health check passes as soon as it has started once.
+verify_ready() {
+  local service reason before after
+  before=$(start_times "$@") || fail "could not inspect the containers of: $*"
+  sleep "$SETTLE_SECONDS"
+  for service in "$@"; do
+    reason=$(deploy_reason "$service" ready) || fail "could not inspect the $service container"
+    [ -z "$reason" ] || fail "$service is not ready: $reason"
+  done
+  after=$(start_times "$@") || fail "could not inspect the containers of: $*"
+  [ "$before" = "$after" ] || fail "not ready, a container keeps restarting: $*"
+}
+
+# The application does not depend on the metrics service, so problems with it are
+# only logged. It is not waited for, because nginx still has to be restarted.
+update_metrics() {
+  timeout "$METRICS_TIMEOUT" docker compose -f "$COMPOSE_FILE" up -d --no-deps metrics ||
+    log "WARNING: metrics update failed; continuing"
+}
+
+check_metrics() {
+  local id state=missing
+  id=$(container_id metrics) || id=""
+  if [ -n "$id" ]; then
+    state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id") || state=unknown
+  fi
+  case "$state" in
+    "running healthy" | "running none") ;;
+    *) log "WARNING: metrics is not ready ($state)" ;;
+  esac
 }
 
 # Wait for the migrations container to stop, then check its exit code.
@@ -137,7 +189,19 @@ for service in "${SERVICES[@]}"; do
   [ -n "${IMAGES[$service]:-}" ] || fail "no $service image found in $COMPOSE_FILE"
 done
 
-compose pull --quiet || fail "docker compose pull failed; skipping deploy"
+# The server also runs a metrics service that generates the nginx site config. It
+# is not in the repository's compose file, so it is only updated where it exists.
+compose_services=$(compose config --services) || fail "docker compose config --services failed; skipping deploy"
+HAS_METRICS=false
+if grep -qx metrics <<<"$compose_services"; then
+  HAS_METRICS=true
+fi
+
+# Only the application images are required; the others come from other registries.
+if ! compose pull --quiet; then
+  log "WARNING: could not pull every image; retrying with the application images only"
+  compose pull --quiet "${SERVICES[@]}" || fail "docker compose pull failed; skipping deploy"
+fi
 
 APP_ROLLOUT=false
 NGINX_ROLLOUT=false
@@ -162,6 +226,10 @@ if [ -f "$PENDING_FILE" ]; then
 fi
 
 if [ "$APP_ROLLOUT" = false ] && [ "$NGINX_ROLLOUT" = false ]; then
+  if [ "$HAS_METRICS" = true ]; then
+    # Pick up site config changes made by the metrics service.
+    compose exec -T nginx nginx -s reload >/dev/null 2>&1 || log "WARNING: nginx reload failed"
+  fi
   log "No changes."
   exit 0
 fi
@@ -174,6 +242,10 @@ if [ "$APP_ROLLOUT" = true ]; then
   log "Migrations completed."
   compose up -d --no-deps --wait --wait-timeout "$READY_TIMEOUT" backend frontend ||
     fail "backend or frontend did not become ready"
+  verify_ready backend frontend
+  if [ "$HAS_METRICS" = true ]; then
+    update_metrics
+  fi
 fi
 
 # Nginx resolves the backend address at startup, so it must restart after the
@@ -182,8 +254,12 @@ if [ "$NGINX_RESTART" = true ]; then
   compose restart nginx || fail "nginx restart failed"
 fi
 compose up -d --no-deps --wait --wait-timeout "$READY_TIMEOUT" nginx || fail "nginx did not become ready"
+verify_ready nginx
 
 rm -f "$PENDING_FILE" || fail "could not remove $PENDING_FILE"
 log "Deploy complete."
+if [ "$APP_ROLLOUT" = true ] && [ "$HAS_METRICS" = true ]; then
+  check_metrics
+fi
 
 docker image prune -f || log "WARNING: image prune failed"

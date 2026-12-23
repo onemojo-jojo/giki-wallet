@@ -273,6 +273,9 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 				return ErrBusTypeMismatch
 			}
 
+			if trip.ComputedStatus == "FULL" {
+				return ErrTripFull
+			}
 			if trip.ComputedStatus != "OPEN" {
 				return ErrTripNotOpen
 			}
@@ -290,10 +293,12 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			return commonerrors.Wrap(commonerrors.ErrDatabase, quotaErr)
 		}
 
+		weekStart, weekEnd := s.quotaWeekBounds(trip.DepartureTime)
 		usage, usageErr := qtx.GetWeeklyTicketCountByDirection(ctx, transport_db.GetWeeklyTicketCountByDirectionParams{
-			UserID:        userID,
-			Direction:     trip.Direction,
-			ReferenceTime: trip.DepartureTime,
+			UserID:    userID,
+			Direction: trip.Direction,
+			WeekStart: weekStart,
+			WeekEnd:   weekEnd,
 		})
 
 		if usageErr != nil {
@@ -318,7 +323,7 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			// Decrement seat
 			_, decErr := qtx.DecreaseTripSeat(ctx, req.TripID)
 			if decErr != nil {
-				if common.IsUniqueConstraintViolation(decErr) || strings.Contains(decErr.Error(), "available_seats") {
+				if common.IsUniqueConstraintViolation(decErr) || strings.Contains(decErr.Error(), "available_seats") || errors.Is(decErr, pgx.ErrNoRows) {
 					return ErrTripFull
 				}
 				return commonerrors.Wrap(commonerrors.ErrDatabase, decErr)
@@ -402,6 +407,9 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			// Use FOR UPDATE to lock holds first (consistent lock order with reaper to prevent deadlocks)
 			hold, err := qtx.GetHoldForUpdate(ctx, item.HoldID)
 			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrHoldExpired
+				}
 				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 			}
 			// Verify hold belongs to requesting user
@@ -460,7 +468,7 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			var finalCode string
 
 			for range 5 {
-				code := GenerateRandomCode()
+				code := ticketCodeForConfirm()
 				ticketRow, bookingErr = qtx.ConfirmBookingWithDetails(ctx, transport_db.ConfirmBookingWithDetailsParams{
 					TripID:            hold.TripID,
 					UserID:            userID,
@@ -477,9 +485,12 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 					break
 				}
 
-				if !common.IsUniqueConstraintViolation(bookingErr) {
-					return commonerrors.Wrap(commonerrors.ErrDatabase, bookingErr)
+				// ON CONFLICT DO NOTHING yields no row when (trip_id, ticket_code) already exists.
+				if errors.Is(bookingErr, pgx.ErrNoRows) {
+					continue
 				}
+
+				return commonerrors.Wrap(commonerrors.ErrDatabase, bookingErr)
 			}
 
 			if bookingErr != nil {
@@ -566,6 +577,7 @@ func (s *Service) GetUserQuota(ctx context.Context, userID uuid.UUID, userRole s
 
 	directions := []string{"OUTBOUND", "INBOUND"}
 	resp := &QuotaResponse{}
+	now := time.Now()
 
 	for _, dir := range directions {
 		// 1. Get rule
@@ -581,16 +593,18 @@ func (s *Service) GetUserQuota(ctx context.Context, userID uuid.UUID, userRole s
 		}
 
 		// 2. Get usage
+		weekStart, weekEnd := s.quotaWeekBounds(now)
 		usage, err := s.q.GetWeeklyTicketCountByDirection(ctx, transport_db.GetWeeklyTicketCountByDirectionParams{
-			UserID:        userID,
-			Direction:     dir,
-			ReferenceTime: time.Now(),
+			UserID:    userID,
+			Direction: dir,
+			WeekStart: weekStart,
+			WeekEnd:   weekEnd,
 		})
 		if err != nil {
 			return nil, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
 
-		extraBookings, err := s.GetQuotaExtraBookings(ctx, s.dbPool, userID, dir, time.Now())
+		extraBookings, err := s.GetQuotaExtraBookings(ctx, s.dbPool, userID, dir, now)
 		if err != nil {
 			return nil, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
@@ -611,10 +625,17 @@ func (s *Service) GetUserQuota(ctx context.Context, userID uuid.UUID, userRole s
 	return resp, nil
 }
 
-func (s *Service) GetQuotaExtraBookings(ctx context.Context, db transport_db.DBTX, userID uuid.UUID, direction string, referenceTime time.Time) (int, error) {
+// quotaWeekBounds returns [start, end) for the quota week containing referenceTime in s.loc (Monday 00:00 local).
+func (s *Service) quotaWeekBounds(referenceTime time.Time) (start, end time.Time) {
 	local := referenceTime.In(s.loc)
 	daysSinceMonday := (int(local.Weekday()) + 6) % 7
-	weekStart := time.Date(local.Year(), local.Month(), local.Day()-daysSinceMonday, 0, 0, 0, 0, s.loc)
+	start = time.Date(local.Year(), local.Month(), local.Day()-daysSinceMonday, 0, 0, 0, 0, s.loc)
+	end = start.AddDate(0, 0, 7)
+	return start, end
+}
+
+func (s *Service) GetQuotaExtraBookings(ctx context.Context, db transport_db.DBTX, userID uuid.UUID, direction string, referenceTime time.Time) (int, error) {
+	weekStart, _ := s.quotaWeekBounds(referenceTime)
 	var extra int
 	err := db.QueryRow(ctx, `
 		SELECT COALESCE(MAX(extra_bookings), 0)
@@ -822,6 +843,16 @@ func (s *Service) GetUserTickets(ctx context.Context, userID uuid.UUID) ([]MyTic
 		return nil, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 	return mapDBTicketsToResponse(rows), nil
+}
+
+// confirmTicketCodeGen is set by integration tests to deterministically exercise code collisions.
+var confirmTicketCodeGen func() string
+
+func ticketCodeForConfirm() string {
+	if confirmTicketCodeGen != nil {
+		return confirmTicketCodeGen()
+	}
+	return GenerateRandomCode()
 }
 
 func GenerateRandomCode() string {

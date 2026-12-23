@@ -109,6 +109,40 @@ func TestHoldSeatsRollsBackPartialReservation(t *testing.T) {
 	requireSeatsAndHolds(t, pool, fixture, 0, 1)
 }
 
+// HoldSeats rejects a request larger than the seats it can see, so a partial
+// reservation needs another booking to take a seat after that check. An
+// uncommitted booking holds the trip row until HoldSeats is waiting to reserve
+// its first seat; committing it leaves one seat for a request of two.
+func TestHoldSeatsRollsBackWhenSeatIsTakenMidReservation(t *testing.T) {
+	fixture, pool, svc := setupBookingErrorsTest(t, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	otherBooking, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = otherBooking.Rollback(context.Background()) }()
+	var otherPID int32
+	require.NoError(t, otherBooking.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&otherPID))
+	_, err = otherBooking.Exec(ctx, `UPDATE giki_transport.trip SET available_seats = available_seats - 1 WHERE id = $1`, fixture.tripID)
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() {
+		_, holdErr := svc.HoldSeats(ctx, fixture.userID, fixture.role, fixture.holdRequest(2))
+		result <- holdErr
+	}()
+
+	require.Eventually(t, func() bool {
+		var waiting bool
+		scanErr := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, otherPID).Scan(&waiting)
+		return scanErr == nil && waiting
+	}, 10*time.Second, 20*time.Millisecond, "HoldSeats never waited for the trip row")
+	require.NoError(t, otherBooking.Commit(ctx))
+
+	require.ErrorIs(t, <-result, ErrTripFull)
+	requireSeatsAndHolds(t, pool, fixture, 1, 0)
+}
+
 func TestHoldSeatsKeepsStatusAndBusTypeChecks(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -219,6 +253,11 @@ func seedBookingErrorsFixture(t *testing.T, ctx context.Context, pool *pgxpool.P
 			'OUTBOUND', 'STUDENT', 10, $2, 'OPEN'
 		) RETURNING id
 	`, fixture.routeID, availableSeats).Scan(&fixture.tripID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order)
+		VALUES ($1, $2, 1), ($1, $3, 2)
+	`, fixture.tripID, fixture.pickupStopID, fixture.dropoffStopID)
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)

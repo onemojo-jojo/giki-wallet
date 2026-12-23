@@ -6,8 +6,6 @@ import { AUTH_SESSION_GENERATION_STORAGE_KEY } from '@/shared/session/authSessio
 import '@/client/modules/wallet/store';
 import '@/client/modules/transport/store';
 
-const AUTH_BROADCAST_CHANNEL = 'giki-wallet-auth';
-
 // Layout components
 import { ClientLayout } from '@/client/layout/ClientLayout';
 import { AdminLayout } from '@/admin/layout/AdminLayout';
@@ -291,19 +289,8 @@ function App() {
 
         window.addEventListener('storage', onStorage);
 
-        let broadcastChannel: BroadcastChannel | null = null;
-        if (typeof BroadcastChannel !== 'undefined') {
-            broadcastChannel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
-            broadcastChannel.onmessage = (event) => {
-                if (event.data?.type === 'TOKEN_REFRESHED') {
-                    syncAuthTokenFromStorage();
-                }
-            };
-        }
-
         return () => {
             window.removeEventListener('storage', onStorage);
-            broadcastChannel?.close();
         };
     }, [syncAuthTokenFromStorage]);
 

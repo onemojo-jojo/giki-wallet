@@ -1,6 +1,11 @@
 // Axios instance with security configurations
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
-import { AppError, extractAPIError, logError, normalizeRefreshFailure, type APIResponse } from './errors';
+import { AppError, extractAPIError, isRefreshUnauthorized, logError, normalizeRefreshFailure, type APIResponse } from './errors';
+import {
+    AuthSessionStaleError,
+    getAuthSessionGeneration,
+    isAuthSessionGenerationCurrent,
+} from '@/shared/session/authSessionGeneration';
 
 // Get API URL from environment variable
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080/';
@@ -8,6 +13,8 @@ const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080/';
 declare module 'axios' {
     export interface InternalAxiosRequestConfig {
         _authRefreshAttempted?: boolean;
+        /** Session that first sent this request; kept when the request is retried. */
+        _authSession?: string;
     }
 }
 
@@ -26,7 +33,8 @@ function isAuthEndpoint(url?: string): boolean {
     return (
         url.includes('/auth/signin') ||
         url.includes('/auth/refresh') ||
-        url.includes('/auth/signout')
+        url.includes('/auth/signout') ||
+        url.includes('/auth/verify')
     );
 }
 
@@ -44,6 +52,13 @@ function extractBearerToken(config: InternalAxiosRequestConfig): string | null {
 // Request interceptor - Add auth token if available
 apiClient.interceptors.request.use(
     (config) => {
+        if (config._authSession === undefined) {
+            config._authSession = getAuthSessionGeneration();
+        } else if (!isAuthSessionGenerationCurrent(config._authSession)) {
+            // A retry must never pick up the credentials of a newer session.
+            throw new AuthSessionStaleError();
+        }
+
         const token = localStorage.getItem('auth_token');
 
         if (token) {
@@ -56,28 +71,30 @@ apiClient.interceptors.request.use(
 );
 
 // Response interceptor - Handle errors globally
-let isRefreshing = false;
+// One refresh per session. Every request that needs it awaits the same promise, so all
+// of them settle together, and a new session never waits on an old session's refresh.
+let activeRefresh: { session: string; promise: Promise<string> } | null = null;
 
-type RefreshSubscriber = {
-    onSuccess: (token: string) => void;
-    onFailure: (error: unknown) => void;
-};
+function refreshOnce(session: string, staleAccessToken: string | null): Promise<string> {
+    if (activeRefresh?.session === session) {
+        return activeRefresh.promise;
+    }
 
-let refreshSubscribers: RefreshSubscriber[] = [];
+    const promise = import('@/shared/stores/authStore').then(({ useAuthStore }) =>
+        useAuthStore.getState().refreshSession(staleAccessToken)
+    );
+    const refresh = { session, promise };
+    activeRefresh = refresh;
 
-const subscribeTokenRefresh = (onSuccess: (token: string) => void, onFailure: (error: unknown) => void) => {
-    refreshSubscribers.push({ onSuccess, onFailure });
-};
+    const clear = () => {
+        if (activeRefresh === refresh) {
+            activeRefresh = null;
+        }
+    };
+    promise.then(clear, clear);
 
-const onRefreshed = (token: string) => {
-    refreshSubscribers.forEach((cb) => cb.onSuccess(token));
-    refreshSubscribers = [];
-};
-
-const onRefreshFailed = (error: unknown) => {
-    refreshSubscribers.forEach((cb) => cb.onFailure(error));
-    refreshSubscribers = [];
-};
+    return promise;
+}
 
 function isUnexpectedHtmlResponse(response: AxiosResponse): boolean {
     const rawContentType = response.headers?.['content-type'];
@@ -124,6 +141,10 @@ apiClient.interceptors.response.use(
         return response;
     },
     async (error) => {
+        if (error instanceof AuthSessionStaleError) {
+            return Promise.reject(error);
+        }
+
         const appError = extractAPIError(error);
 
         logError(appError, {
@@ -151,37 +172,24 @@ apiClient.interceptors.response.use(
                 return Promise.reject(appError);
             }
 
-            if (!isRefreshing) {
-                isRefreshing = true;
-                const staleAccessToken = extractBearerToken(originalRequest);
-
-                try {
-                    const { useAuthStore } = await import('@/shared/stores/authStore');
-                    const newToken = await useAuthStore.getState().refreshSession(staleAccessToken);
-
-                    isRefreshing = false;
-                    onRefreshed(newToken);
-                    originalRequest._authRefreshAttempted = true;
-                    originalRequest.headers.Authorization = `Bearer ${newToken}`;
-                    return apiClient(originalRequest);
-                } catch (refreshError) {
-                    isRefreshing = false;
-                    const normalized = normalizeRefreshFailure(refreshError);
-                    onRefreshFailed(normalized);
-                    return Promise.reject(normalized);
-                }
+            const session = originalRequest._authSession ?? '';
+            if (!isAuthSessionGenerationCurrent(session)) {
+                return Promise.reject(new AuthSessionStaleError());
             }
 
-            return new Promise((resolve, reject) => {
-                subscribeTokenRefresh(
-                    (token) => {
-                        originalRequest._authRefreshAttempted = true;
-                        originalRequest.headers.Authorization = `Bearer ${token}`;
-                        resolve(apiClient(originalRequest));
-                    },
-                    (refreshError) => reject(refreshError)
+            try {
+                await refreshOnce(session, extractBearerToken(originalRequest));
+            } catch (refreshError) {
+                return Promise.reject(
+                    isAuthSessionGenerationCurrent(session) || isRefreshUnauthorized(refreshError)
+                        ? normalizeRefreshFailure(refreshError)
+                        : new AuthSessionStaleError()
                 );
-            });
+            }
+
+            // The request interceptor re-checks the session and attaches the new token.
+            originalRequest._authRefreshAttempted = true;
+            return apiClient(originalRequest);
         }
 
         if (error.response?.status === 403) {

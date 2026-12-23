@@ -7,25 +7,11 @@ import {
 } from '@/shared/session/authSessionGeneration';
 
 const REFRESH_LOCK = 'giki-wallet:refresh-access-token';
-const AUTH_BROADCAST_CHANNEL = 'giki-wallet-auth';
 
 export type ObtainAccessTokenResult = {
     accessToken: string;
     authResponse?: AuthResponse;
 };
-
-function notifyTokenRefreshed(): void {
-    if (typeof BroadcastChannel === 'undefined') {
-        return;
-    }
-    try {
-        const channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
-        channel.postMessage({ type: 'TOKEN_REFRESHED' });
-        channel.close();
-    } catch {
-        // BroadcastChannel is best-effort for cross-tab sync.
-    }
-}
 
 function assertAuthSessionCurrent(authGeneration: AuthSessionGeneration): void {
     if (!isAuthSessionGenerationCurrent(authGeneration)) {
@@ -34,7 +20,12 @@ function assertAuthSessionCurrent(authGeneration: AuthSessionGeneration): void {
 }
 
 async function refreshViaHttp(authGeneration: AuthSessionGeneration): Promise<ObtainAccessTokenResult> {
-    const { refreshToken } = await import('@/shared/modules/auth/api');
+    const { refreshToken, waitForAuthTransition } = await import('@/shared/modules/auth/api');
+
+    // The session may have ended while waiting for the lock or for a sign-in/sign-out.
+    await waitForAuthTransition();
+    assertAuthSessionCurrent(authGeneration);
+
     const data = await refreshToken();
     const accessToken = data.auth?.access_token;
 
@@ -43,7 +34,6 @@ async function refreshViaHttp(authGeneration: AuthSessionGeneration): Promise<Ob
     }
 
     persistAccessTokenForSession(accessToken, authGeneration);
-    notifyTokenRefreshed();
 
     return {
         accessToken,
@@ -67,9 +57,10 @@ async function executeWithTokenCompare(
 
 /**
  * Cross-tab refresh coordination.
- * Web Locks serializes refresh when available. Without Web Locks, token comparison
- * and browser events reduce duplicate refreshes but cannot guarantee serialization
- * when multiple tabs attempt refresh at the same time.
+ * Refresh tokens are single-use: if two tabs send the same one, the backend treats the
+ * second as reuse and revokes every session. Web Locks serializes the tabs, and the token
+ * comparison lets the second tab adopt the token the first one stored. Other tabs learn
+ * about the new token from the `storage` event. Without Web Locks this is best-effort.
  */
 export async function obtainAccessToken(
     staleAccessToken: string | null,

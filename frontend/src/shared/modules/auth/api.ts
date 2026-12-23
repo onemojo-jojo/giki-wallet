@@ -1,5 +1,39 @@
 import { apiClient } from '@/lib/axios';
 
+/** Bounds how long a hung sign-out can delay the next sign-in. */
+const SIGN_OUT_TIMEOUT_MS = 10_000;
+
+// Sign-in, email verification, sign-out and refresh responses all write the same HttpOnly
+// refresh cookie, and the browser applies whichever arrives last. Sign-ins and sign-outs
+// therefore run one at a time, and each cancels a refresh left over from before it.
+let refreshController: AbortController | null = null;
+let authTransition: Promise<unknown> = Promise.resolve();
+
+function runAuthTransition<T>(run: () => Promise<T>): Promise<T> {
+    refreshController?.abort();
+    refreshController = null;
+
+    const result = authTransition.then(run);
+    authTransition = result.catch(() => { });
+    return result;
+}
+
+/**
+ * Runs a sign-in after any pending sign-out has settled. `start` must also store the new
+ * session, so that a refresh waiting on this transition sees the new session.
+ */
+export function startAuthSession<T>(start: () => Promise<T>): Promise<T> {
+    return runAuthTransition(start);
+}
+
+export async function waitForAuthTransition(): Promise<void> {
+    let settled: Promise<unknown>;
+    do {
+        settled = authTransition;
+        await settled;
+    } while (settled !== authTransition);
+}
+
 export type SignUpPayload = {
     name: string;
     email: string;
@@ -53,11 +87,17 @@ export async function verifyEmail(token: string) {
 
 
 export async function signOut() {
-    await apiClient.post('/auth/signout');
+    await runAuthTransition(() =>
+        apiClient.post('/auth/signout', undefined, { timeout: SIGN_OUT_TIMEOUT_MS })
+    );
 }
 
 export async function refreshToken() {
-    const res = await apiClient.post<AuthResponse>('/auth/refresh');
+    const controller = new AbortController();
+    refreshController = controller;
+    const res = await apiClient.post<AuthResponse>('/auth/refresh', undefined, {
+        signal: controller.signal,
+    });
     return res.data;
 }
 

@@ -277,6 +277,12 @@ function getAxiosResponseStatus(error: unknown): number | undefined {
     return (error as { response?: { status?: number } }).response?.status;
 }
 
+/** The only backend codes that mean the refresh token itself was rejected. */
+const DEFINITIVE_REFRESH_FAILURE_CODES = ['INVALID_REFRESH_TOKEN', 'REFRESH_TOKEN_EXPIRED'];
+
+const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Please log in again';
+const SESSION_REFRESH_FAILED_MESSAGE = "We couldn't refresh your session. Please try again.";
+
 export function isRefreshUnauthorized(error: unknown): boolean {
     if (error instanceof AppError) {
         return error.details?.isAuthFailure === true;
@@ -286,7 +292,11 @@ export function isRefreshUnauthorized(error: unknown): boolean {
     if (!url.includes('/auth/refresh')) {
         return false;
     }
-    return getAxiosResponseStatus(error) === 401;
+    // A bare 401 can come from a proxy, so require the backend's own error code.
+    return (
+        getAxiosResponseStatus(error) === 401 &&
+        DEFINITIVE_REFRESH_FAILURE_CODES.includes(extractAPIError(error).code)
+    );
 }
 
 export function normalizeRefreshFailure(error: unknown): AppError {
@@ -299,7 +309,7 @@ export function normalizeRefreshFailure(error: unknown): AppError {
 
         return new AppError(
             'SESSION_REFRESH_FAILED',
-            error.getUserMessage(),
+            isAuthFailure ? SESSION_EXPIRED_MESSAGE : SESSION_REFRESH_FAILED_MESSAGE,
             error.statusCode,
             { ...(error.details ?? {}), isAuthFailure },
             error.requestId
@@ -311,7 +321,7 @@ export function normalizeRefreshFailure(error: unknown): AppError {
 
     return new AppError(
         'SESSION_REFRESH_FAILED',
-        extracted.getUserMessage(),
+        isAuthFailure ? SESSION_EXPIRED_MESSAGE : SESSION_REFRESH_FAILED_MESSAGE,
         extracted.statusCode,
         { ...(extracted.details ?? {}), isAuthFailure },
         extracted.requestId

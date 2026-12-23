@@ -116,7 +116,7 @@ describe('authStore refreshSession sign-out policy (Issue #66)', () => {
             {
                 status: 401,
                 statusText: 'Unauthorized',
-                data: {},
+                data: { success: false, error: { code: 'INVALID_REFRESH_TOKEN', message: 'Invalid refresh token' } },
                 headers: {},
                 config: refreshConfig,
             }

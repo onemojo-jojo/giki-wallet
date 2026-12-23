@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { getErrorMessage, isRefreshUnauthorized } from '@/lib/errors';
+import { getErrorMessage, isRefreshUnauthorized, normalizeRefreshFailure } from '@/lib/errors';
 import { obtainAccessToken } from '@/lib/sessionRefresh';
 import {
     AuthSessionStaleError,
@@ -13,6 +13,7 @@ import {
     signUp,
     signIn,
     signOut as apiSignOut,
+    startAuthSession,
     getMe,
     verifyEmail,
     type SignUpPayload,
@@ -201,29 +202,29 @@ export const useAuthStore = create<AuthState>()(
         verifyAndLogin: async (token: string) => {
             set({ isLoading: true, error: null });
             try {
-                const data = await verifyEmail(token);
-                const accessToken = data.auth?.access_token;
+                await startAuthSession(async () => {
+                    const data = await verifyEmail(token);
+                    const accessToken = data.auth?.access_token;
 
-                if (!accessToken) throw new Error('Access token not received');
+                    if (!accessToken) throw new Error('Access token not received');
 
-                const newUser = mapAuthResponseToUser(data);
-                const priorUser = get().user;
-                if (priorUser && priorUser.id !== newUser.id) {
+                    const newUser = mapAuthResponseToUser(data);
+                    // The previous user may be unknown, so always clear their data.
                     resetAllSync();
-                }
 
-                bumpAuthSessionGeneration();
-                localStorage.setItem('auth_token', accessToken);
-                localStorage.removeItem('refresh_token');
+                    bumpAuthSessionGeneration();
+                    localStorage.setItem('auth_token', accessToken);
+                    localStorage.removeItem('refresh_token');
 
-                set({
-                    token: accessToken,
-                    user: newUser,
-                    isLoading: false,
-                    error: null,
-                    initialized: true,
-                    authSessionGeneration: getAuthSessionGeneration(),
-                    tokenAdoptedBeforeGenerationSync: false,
+                    set({
+                        token: accessToken,
+                        user: newUser,
+                        isLoading: false,
+                        error: null,
+                        initialized: true,
+                        authSessionGeneration: getAuthSessionGeneration(),
+                        tokenAdoptedBeforeGenerationSync: false,
+                    });
                 });
             } catch (e) {
                 const message = getErrorMessage(e);
@@ -257,13 +258,13 @@ export const useAuthStore = create<AuthState>()(
                 return outcome.accessToken;
             } catch (e) {
                 console.error('Session refresh failed:', e);
-                if (e instanceof AuthSessionStaleError) {
-                    throw e;
+                if (!isAuthSessionGenerationCurrent(authGeneration)) {
+                    throw new AuthSessionStaleError();
                 }
                 if (isRefreshUnauthorized(e)) {
                     get().signOut();
-                } else if (isAuthSessionGenerationCurrent(authGeneration)) {
-                    set({ error: getErrorMessage(e) });
+                } else {
+                    set({ error: normalizeRefreshFailure(e).getUserMessage() });
                 }
                 throw e;
             }
@@ -287,29 +288,29 @@ export const useAuthStore = create<AuthState>()(
         login: async (input) => {
             set({ isLoading: true, error: null });
             try {
-                const data = await signIn(input);
-                const accessToken = data.auth?.access_token;
+                await startAuthSession(async () => {
+                    const data = await signIn(input);
+                    const accessToken = data.auth?.access_token;
 
-                if (!accessToken) throw new Error('Access token not received');
+                    if (!accessToken) throw new Error('Access token not received');
 
-                const newUser = mapAuthResponseToUser(data);
-                const priorUser = get().user;
-                if (priorUser && priorUser.id !== newUser.id) {
+                    const newUser = mapAuthResponseToUser(data);
+                    // The previous user may be unknown, so always clear their data.
                     resetAllSync();
-                }
 
-                bumpAuthSessionGeneration();
-                localStorage.setItem('auth_token', accessToken);
-                localStorage.removeItem('refresh_token');
+                    bumpAuthSessionGeneration();
+                    localStorage.setItem('auth_token', accessToken);
+                    localStorage.removeItem('refresh_token');
 
-                set({
-                    token: accessToken,
-                    user: newUser,
-                    isLoading: false,
-                    error: null,
-                    initialized: true,
-                    authSessionGeneration: getAuthSessionGeneration(),
-                    tokenAdoptedBeforeGenerationSync: false,
+                    set({
+                        token: accessToken,
+                        user: newUser,
+                        isLoading: false,
+                        error: null,
+                        initialized: true,
+                        authSessionGeneration: getAuthSessionGeneration(),
+                        tokenAdoptedBeforeGenerationSync: false,
+                    });
                 });
             } catch (e) {
                 const message = getErrorMessage(e);

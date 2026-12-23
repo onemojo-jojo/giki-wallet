@@ -38,7 +38,7 @@ export function isAuthSessionGenerationCurrent(generation: AuthSessionGeneration
 
 export class AuthSessionStaleError extends Error {
     constructor() {
-        super('Session ended during token refresh');
+        super('Your session has changed. Please try again.');
         this.name = 'AuthSessionStaleError';
     }
 }

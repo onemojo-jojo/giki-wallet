@@ -32,6 +32,7 @@ export const PassengerDetailsPage = () => {
     const timeLeft = useHoldTimer(activeHolds);
     const [showConfirmModal, setShowConfirmModal] = useState(false);
     const [confirming, setConfirming] = useState(false);
+    const [leaving, setLeaving] = useState(false);
     const skipNavigationBlockRef = useRef(false);
     const abandonLeaveRef = useRef(false);
     const confirmLeaveRef = useRef(false);
@@ -98,6 +99,7 @@ export const PassengerDetailsPage = () => {
     const handleConfirmBooking = async (turnstileToken: string) => {
         setConfirming(true);
         confirmLeaveRef.current = true;
+        setLeaving(true);
         try {
             const confirmations = activeHolds.map(h => ({
                 holdId: h.id,
@@ -110,6 +112,7 @@ export const PassengerDetailsPage = () => {
             navigate('/tickets');
         } catch (error) {
             confirmLeaveRef.current = false;
+            setLeaving(false);
             console.error('Failed to confirm booking:', error);
         } finally {
             setConfirming(false);
@@ -119,14 +122,16 @@ export const PassengerDetailsPage = () => {
     const handleAbandonBooking = async () => {
         if (abandonLeaveRef.current) return;
         abandonLeaveRef.current = true;
+        setLeaving(true);
         if (await releaseAllHolds()) {
             blocker.proceed?.();
         } else {
             abandonLeaveRef.current = false;
+            setLeaving(false);
         }
     };
 
-    if (activeHolds.length === 0 && !abandonLeaveRef.current && !confirmLeaveRef.current) return null;
+    if (activeHolds.length === 0 && !leaving) return null;
 
     return (
         <div className="space-y-6 max-w-2xl mx-auto pb-32 md:pb-20">

@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -34,6 +36,18 @@ func TestMapResponseCodeToStatus(t *testing.T) {
 			require.Equal(t, tt.want, mapResponseCodeToStatus(tt.code))
 		})
 	}
+}
+
+func TestUnmappedResponseCodeIsNotLogged(t *testing.T) {
+	const code = "CODE-SENTINEL"
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	require.Equal(t, StatusUnknown, mapResponseCodeToStatus(code))
+	require.Contains(t, output.String(), "[jazzcash] received an unmapped response code")
+	require.NotContains(t, output.String(), code)
 }
 
 func TestVerifyResponseHash(t *testing.T) {

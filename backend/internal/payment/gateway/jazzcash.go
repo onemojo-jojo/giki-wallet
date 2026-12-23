@@ -466,9 +466,9 @@ func mapResponseCodeToStatus(responseCode string) Status {
 		return StatusFailed
 	}
 
-	// Default: unknown (log for debugging)
+	// Default: unknown (log the event, never the remote-provided value)
 	if responseCode != "" {
-		log.Printf("[jazzcash] unmapped response code %q", responseCode)
+		log.Printf("[jazzcash] received an unmapped response code")
 	}
 	return StatusUnknown
 }

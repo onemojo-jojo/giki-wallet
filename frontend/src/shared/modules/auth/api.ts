@@ -8,11 +8,13 @@ export type SignUpPayload = {
     password: string;
     user_type: 'STUDENT' | 'EMPLOYEE';
     reg_id: string;
+    turnstile_token: string;
 };
 
 export type SignInPayload = {
     email: string;
     password: string;
+    turnstile_token: string;
 };
 
 export type AuthTokensPayload = {
@@ -110,12 +112,15 @@ export async function refreshToken(): Promise<SanitizedRefreshTokenResponse> {
     return sanitizeRefreshTokenResponse(res.data);
 }
 
-export async function requestPasswordReset(email: string) {
-    const res = await apiClient.post<{ message: string }>('/auth/forgot-password', { email });
+export async function requestPasswordReset(email: string, turnstileToken: string) {
+    const res = await apiClient.post<{ message: string }>('/auth/forgot-password', {
+        email,
+        turnstile_token: turnstileToken,
+    });
     return res.data;
 }
 
-export async function resetPassword(payload: { token: string; password: string }) {
+export async function resetPassword(payload: { token: string; password: string; turnstile_token: string }) {
     const res = await apiClient.post<{ message: string }>('/auth/reset-password', payload);
     return res.data;
 }

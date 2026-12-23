@@ -314,7 +314,7 @@ The project uses **GitHub Actions** for continuous deployment:
 
 1. **On push to `main`** → builds 4 Docker images:
    - `giki-wallet-frontend` first, and the production build fails if `VITE_TURNSTILE_SITE_KEY` is missing or a Cloudflare test key
-   - `giki-wallet-backend` only after that frontend build succeeds
+   - `giki-wallet-backend` only after the frontend and migrations builds succeed
    - `giki-wallet-nginx`
    - `giki-wallet-migrations`
 2. Images are pushed to **GitHub Container Registry** (`ghcr.io`)
@@ -336,7 +336,20 @@ crontab -e
 # Add: */2 * * * * /opt_2/giki-wallet/deploy.sh >> /opt_2/giki-wallet/deploy.log 2>&1
 ```
 
-The [deploy.sh](deploy.sh) script compares image digests before restarting — no-op if nothing changed.
+The [deploy.sh](deploy.sh) script pulls the images, then compares each container with its pulled image — no-op if everything matches and is healthy. Otherwise it:
+
+1. Runs the migrations and checks that they exit with code 0. The old backend keeps running, and is not replaced if they fail or time out.
+2. Updates the backend and frontend, and waits for them to be ready.
+3. Restarts Nginx, or recreates it if its image changed.
+
+- **Retries:** `.deploy-pending` exists from the start of a deployment until every step succeeds. A failed or interrupted deployment is retried on the next run, even without a new image. Failures are only reported in `deploy.log`.
+- **Overlapping runs:** a run exits if another one holds `.deploy.lock` (requires `flock`).
+- **Timeouts:** `MIGRATION_TIMEOUT` (default 600 seconds) and `READY_TIMEOUT` (default 180 seconds). A migration that times out is not stopped; the next run waits for it.
+- **Migrations must be backward compatible:** the previous backend version runs against the new schema until it is replaced.
+- **No automatic rollback:** if the new backend does not become ready, the old container is already gone.
+- **Maintenance:** stopped application containers are started again on the next run, so disable the cron job first.
+
+Changes to `deploy.sh` are not deployed automatically; update the copy on the server.
 
 ---
 

@@ -64,7 +64,7 @@ function mapAuthResponseToUser(data: AuthResponse): AuthUser {
 }
 
 export const useAuthStore = create<AuthState>()(
-    (set) => ({
+    (set, get) => ({
         token: localStorage.getItem('auth_token'),
         user: null,
         isLoading: false,
@@ -87,6 +87,12 @@ export const useAuthStore = create<AuthState>()(
                     return;
                 }
                 const data = await getMe();
+                if (localStorage.getItem('auth_token') !== token) {
+                    // The token was refreshed, or the account changed, while this was loading.
+                    // Load the profile that belongs to the current token instead.
+                    await get().loadMe();
+                    return;
+                }
                 set({
                     token,
                     user: mapAuthResponseToUser(data),
@@ -137,13 +143,9 @@ export const useAuthStore = create<AuthState>()(
                 localStorage.setItem('auth_token', accessToken);
                 localStorage.removeItem('refresh_token');
 
-                set({
-                    token: accessToken,
-                    // If we don't have user object yet (silent refresh), map it if it exists in response
-                    user: data.id ? mapAuthResponseToUser(data) : useAuthStore.getState().user,
-                    error: null,
-                    initialized: true
-                });
+                // Only the token changes here. During startup, loadMe() still has to load the
+                // profile before the app is marked as initialized.
+                set({ token: accessToken, error: null });
             } catch (e) {
                 console.error('Session refresh failed:', e);
                 useAuthStore.getState().signOut();

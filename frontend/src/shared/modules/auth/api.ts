@@ -1,5 +1,4 @@
 import { apiClient } from '@/lib/axios';
-import { hasAuthUserIdentity } from '@/shared/modules/auth/authUserIdentity';
 
 export type SignUpPayload = {
     name: string;
@@ -31,53 +30,10 @@ export type AuthResponse = {
     auth?: AuthTokensPayload;
 };
 
-/** Raw `/auth/refresh` payload before client-side identity sanitization. */
-export type RefreshTokenWireResponse = {
+/** `/auth/refresh` only renews the tokens. The user's profile comes from `/auth/me`. */
+export type RefreshTokenResponse = {
     auth: AuthTokensPayload;
-} & Partial<AuthResponse>;
-
-/** Sanitized `/auth/refresh` result without a client-trusted user profile. */
-export type SanitizedRefreshTokenAuthOnly = {
-    auth: AuthTokensPayload;
-    id?: never;
-    name?: never;
-    email?: never;
-    phone_number?: never;
-    user_type?: never;
 };
-
-/** Sanitized `/auth/refresh` result with a complete trusted user profile. */
-export type SanitizedRefreshTokenWithIdentity = {
-    auth: AuthTokensPayload;
-    id: string;
-    name: string;
-    email: string;
-    user_type: AuthResponse['user_type'];
-    phone_number?: string;
-};
-
-export type SanitizedRefreshTokenResponse =
-    | SanitizedRefreshTokenAuthOnly
-    | SanitizedRefreshTokenWithIdentity;
-
-export function sanitizeRefreshTokenResponse(
-    raw: RefreshTokenWireResponse,
-): SanitizedRefreshTokenResponse {
-    const auth = raw.auth;
-    if (!hasAuthUserIdentity(raw)) {
-        const tokensOnly: SanitizedRefreshTokenAuthOnly = { auth };
-        return tokensOnly;
-    }
-    const withIdentity: SanitizedRefreshTokenWithIdentity = {
-        auth,
-        id: raw.id,
-        name: raw.name,
-        email: raw.email,
-        phone_number: raw.phone_number,
-        user_type: raw.user_type,
-    };
-    return withIdentity;
-}
 
 export async function signUp(payload: SignUpPayload) {
     const res = await apiClient.post<AuthResponse>('/auth/register', payload);
@@ -107,9 +63,9 @@ export async function signOut() {
     await apiClient.post('/auth/signout');
 }
 
-export async function refreshToken(): Promise<SanitizedRefreshTokenResponse> {
-    const res = await apiClient.post<RefreshTokenWireResponse>('/auth/refresh');
-    return sanitizeRefreshTokenResponse(res.data);
+export async function refreshToken(): Promise<RefreshTokenResponse> {
+    const res = await apiClient.post<RefreshTokenResponse>('/auth/refresh');
+    return { auth: res.data.auth };
 }
 
 export async function requestPasswordReset(email: string, turnstileToken: string) {

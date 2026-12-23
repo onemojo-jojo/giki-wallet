@@ -117,17 +117,12 @@ export const PassengerDetailsPage = () => {
     };
 
     const handleAbandonBooking = async () => {
+        if (abandonLeaveRef.current) return;
         abandonLeaveRef.current = true;
-        try {
-            await releaseAllHolds();
-            if (useTransportStore.getState().activeHolds.length > 0) {
-                return;
-            }
+        if (await releaseAllHolds()) {
             blocker.proceed?.();
-        } finally {
-            if (useTransportStore.getState().activeHolds.length > 0) {
-                abandonLeaveRef.current = false;
-            }
+        } else {
+            abandonLeaveRef.current = false;
         }
     };
 

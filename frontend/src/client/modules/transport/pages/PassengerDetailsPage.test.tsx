@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { PassengerDetailsPage } from './PassengerDetailsPage';
 import { useTransportStore } from '../store';
 import { useAuthStore } from '@/shared/stores/authStore';
+import { toast } from 'sonner';
 import type { ActiveHold, QuotaResponse, Trip } from '../validators';
 
 const apiMocks = vi.hoisted(() => ({
@@ -211,6 +212,82 @@ describe('PassengerDetailsPage booking navigation', () => {
         });
         expect(await screen.findByText('Tickets destination')).toBeTruthy();
         expect(screen.queryByText('Abandon Booking?')).toBeNull();
+    });
+
+    it('proceeds once after a successful release even if the quota refresh fails', async () => {
+        apiMocks.releaseAllActiveHolds.mockImplementation(async () => {
+            apiMocks.getQuota.mockRejectedValue(new Error('quota refresh failed'));
+            apiMocks.getActiveHolds.mockResolvedValue([]);
+        });
+
+        const router = renderPassengerDetailsPage();
+
+        await router.navigate('/tickets');
+        const releaseButton = await screen.findByRole('button', { name: 'Yes, Release & Leave' });
+        fireEvent.click(releaseButton);
+        fireEvent.click(releaseButton);
+
+        expect(await screen.findByText('Tickets destination')).toBeTruthy();
+        await waitFor(() => expect(useTransportStore.getState().loading).toBe(false));
+        expect(router.state.location.pathname).toBe('/tickets');
+        expect(apiMocks.releaseAllActiveHolds).toHaveBeenCalledTimes(1);
+        expect(apiMocks.getQuota).toHaveBeenCalledTimes(1);
+        expect(useTransportStore.getState().activeHolds).toHaveLength(0);
+        expect(useTransportStore.getState().passengers).toEqual({});
+    });
+
+    it('returns to /transport from the banner after a release whose quota refresh fails', async () => {
+        apiMocks.getQuota.mockRejectedValue(new Error('quota refresh failed'));
+
+        const router = renderPassengerDetailsPage();
+        fireEvent.click(await screen.findByRole('button', { name: /release/i }));
+
+        expect(await screen.findByText('Transport destination')).toBeTruthy();
+        expect(router.state.location.pathname).toBe('/transport');
+        expect(screen.queryByText('Abandon Booking?')).toBeNull();
+    });
+
+    it('stays on the page after a failed release and can try again', async () => {
+        apiMocks.releaseAllActiveHolds.mockRejectedValueOnce(new Error('release failed'));
+
+        const router = renderPassengerDetailsPage();
+
+        await router.navigate('/tickets');
+        fireEvent.click(await screen.findByRole('button', { name: 'Yes, Release & Leave' }));
+
+        await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+        expect(router.state.location.pathname).toBe('/transport/passengers');
+        expect(screen.getByRole('heading', { name: 'Passenger Details' })).toBeTruthy();
+        expect(useTransportStore.getState().activeHolds).toEqual([hold]);
+        expect(useTransportStore.getState().passengers[holdId]?.name).toBe('Test Student');
+        expect(apiMocks.getQuota).not.toHaveBeenCalled();
+        expect(toast.success).not.toHaveBeenCalled();
+
+        apiMocks.getActiveHolds.mockResolvedValue([]);
+        fireEvent.click(screen.getByRole('button', { name: 'Yes, Release & Leave' }));
+
+        expect(await screen.findByText('Tickets destination')).toBeTruthy();
+        expect(apiMocks.releaseAllActiveHolds).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        { release: 'succeeds', refresh: 'succeeds', released: true, holds: [] },
+        { release: 'succeeds', refresh: 'fails', released: true, holds: [] },
+        { release: 'fails', refresh: 'succeeds', released: false, holds: [hold] },
+    ])('reports released=$released when the release $release and the quota refresh $refresh', async (scenario) => {
+        if (scenario.release === 'fails') {
+            apiMocks.releaseAllActiveHolds.mockRejectedValue(new Error('release failed'));
+        } else {
+            apiMocks.getActiveHolds.mockResolvedValue([]);
+        }
+        if (scenario.refresh === 'fails') {
+            apiMocks.getQuota.mockRejectedValue(new Error('quota refresh failed'));
+        }
+
+        await expect(useTransportStore.getState().releaseAllHolds()).resolves.toBe(scenario.released);
+
+        expect(useTransportStore.getState().activeHolds).toEqual(scenario.holds);
+        expect(useTransportStore.getState().loading).toBe(false);
     });
 
     it('navigates to /tickets after a successful booking even if the data refresh fails', async () => {

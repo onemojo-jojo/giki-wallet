@@ -11,7 +11,7 @@ env:
 
 jobs:
   build-backend:
-    needs: [build-frontend]
+    needs: [build-frontend, build-migrations]
     runs-on: ubuntu-latest
     permissions:
       contents: read

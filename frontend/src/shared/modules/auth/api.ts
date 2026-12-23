@@ -47,9 +47,18 @@ export async function signIn(payload: SignInPayload) {
 }
 
 
-export async function getMe() {
+export type ProfileResponse = AuthResponse & {
+    /** Access token that this response was authenticated with. */
+    requestToken?: string;
+};
+
+export async function getMe(): Promise<ProfileResponse> {
     const res = await apiClient.get<AuthResponse>('/auth/me');
-    return res.data;
+    // Axios returns the config of the request that succeeded, including a retry's new token.
+    const authorization = res.config.headers.Authorization;
+    const requestToken =
+        typeof authorization === 'string' ? authorization.replace(/^Bearer /, '') : undefined;
+    return { ...res.data, requestToken };
 }
 
 

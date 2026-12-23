@@ -87,14 +87,15 @@ export const useAuthStore = create<AuthState>()(
                     return;
                 }
                 const data = await getMe();
-                if (localStorage.getItem('auth_token') !== token) {
-                    // The token was refreshed, or the account changed, while this was loading.
-                    // Load the profile that belongs to the current token instead.
+                const requestToken = data.requestToken ?? token;
+                if (localStorage.getItem('auth_token') !== requestToken) {
+                    // The user signed out or the account changed while this was loading, so this
+                    // profile is out of date. Load the one for the current token, if there is one.
                     await get().loadMe();
                     return;
                 }
                 set({
-                    token,
+                    token: requestToken,
                     user: mapAuthResponseToUser(data),
                     initialized: true
                 });

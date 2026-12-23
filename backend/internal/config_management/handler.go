@@ -37,6 +37,16 @@ func (h *Handler) GetMaxTopUpLimit(w http.ResponseWriter, r *http.Request) {
 	common.ResponseWithJSON(w, http.StatusOK, map[string]int64{"max_limit_paisa": limit}, requestID)
 }
 
+func (h *Handler) GetJazzCashBanner(w http.ResponseWriter, r *http.Request) {
+	requestID := middleware.GetRequestID(r.Context())
+	enabled, err := h.service.IsJazzCashDownBannerEnabled(r.Context())
+	if err != nil {
+		common.ResponseWithError(w, http.StatusInternalServerError, "failed to get banner status", requestID)
+		return
+	}
+	common.ResponseWithJSON(w, http.StatusOK, map[string]bool{"enabled": enabled}, requestID)
+}
+
 func (h *Handler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	requestID := middleware.GetRequestID(r.Context())
 	key := chi.URLParam(r, "key")

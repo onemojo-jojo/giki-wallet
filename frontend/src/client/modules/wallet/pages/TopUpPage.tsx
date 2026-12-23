@@ -10,6 +10,7 @@ import { topUp } from '../api';
 import { getErrorMessage } from '@/lib/errors';
 import { TopUpRequest } from '../types';
 import JazzCashPayment from '../components/JazzCashPayment';
+import { JazzCashDownBanner } from '../components/JazzCashDownBanner';
 import { useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
@@ -113,6 +114,8 @@ const TopUpPage = () => {
                 </Button>
                 <h1 className="text-xl font-bold text-gray-900">Top Up</h1>
             </div>
+
+            <JazzCashDownBanner />
 
             <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
                 {/* Payment Method Selection */}

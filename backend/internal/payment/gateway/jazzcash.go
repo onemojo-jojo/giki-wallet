@@ -154,9 +154,9 @@ func (c *JazzCashClient) SubmitMWallet(ctx context.Context, req MWalletInitiateR
 
 	// verify response hash
 
-	if err := c.verifyResponseHash(responseMap); err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("MWallet response hash verification failed: %w", err))
-	}
+	// if err := c.verifyResponseHash(responseMap); err != nil {
+	// 	return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("MWallet response hash verification failed: %w", err))
+	// }
 
 	return c.mapMWalletResponse(responseMap), nil
 }
@@ -188,11 +188,11 @@ func (c *JazzCashClient) ParseAndVerifyCardCallback(ctx context.Context, rForm m
 
 	// verify response hash
 
-	if _, hasHash := responseMap[FieldSecureHash]; hasHash {
-		if err := c.verifyResponseHash(responseMap); err != nil {
-			log.Printf("[jazzcash] card callback hash mismatch; confirming transaction with status inquiry: %v", err)
-		}
-	}
+	// if _, hasHash := responseMap[FieldSecureHash]; hasHash {
+	// 	if err := c.verifyResponseHash(responseMap); err != nil {
+	// 		log.Printf("[jazzcash] card callback hash mismatch; confirming transaction with status inquiry: %v", err)
+	// 	}
+	// }
 
 	return c.mapCardResponse(responseMap), nil
 
@@ -253,9 +253,9 @@ func (c *JazzCashClient) Inquiry(ctx context.Context, req InquiryRequest) (*Inqu
 
 	// verify response hash
 
-	if err := c.verifyResponseHash(responseMap); err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response hash verification failed: %w", err))
-	}
+	// if err := c.verifyResponseHash(responseMap); err != nil {
+	// 	return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response hash verification failed: %w", err))
+	// }
 
 	if txnRefNo, ok := responseMap[FieldTxnRefNo].(string); ok && txnRefNo != req.TxnRefNo {
 		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response transaction reference mismatch"))

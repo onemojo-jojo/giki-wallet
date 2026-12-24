@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/auth"
@@ -216,6 +217,105 @@ func TestSubmittedPaymentResolvesDuringOutagePostgreSQL(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, PaymentStatusSuccess, retry.Status)
 			f.requireCreditedOnce(t)
+			require.Equal(t, 1, f.records(t))
+		})
+	}
+}
+
+func TestReusedKeyWithChangedDetailsRefusedPostgreSQL(t *testing.T) {
+	changes := map[string]func(context.Context, *TopUpRequest) context.Context{
+		"amount":         func(ctx context.Context, req *TopUpRequest) context.Context { req.Amount = 200; return ctx },
+		"one paisa more": func(ctx context.Context, req *TopUpRequest) context.Context { req.Amount = 100.01; return ctx },
+		"method": func(ctx context.Context, req *TopUpRequest) context.Context {
+			req.Method = PaymentMethodCard
+			return ctx
+		},
+		"another user": func(ctx context.Context, _ *TopUpRequest) context.Context {
+			return auth.WithUser(ctx, uuid.New(), "STUDENT")
+		},
+	}
+	for name, change := range changes {
+		for _, banner := range []string{"true", "false"} {
+			t.Run(name+"/banner "+banner, func(t *testing.T) {
+				f := newOutageFixture(t)
+				original := topUpRequest(PaymentMethodMWallet)
+				started, err := f.service.InitiatePayment(f.ctx, original)
+				require.NoError(t, err)
+				f.setBanner(t, banner)
+
+				changed := original
+				ctx := change(f.ctx, &changed)
+				callsBefore := f.gateway.calls
+				result, err := f.service.InitiatePayment(ctx, changed)
+				require.ErrorIs(t, err, ErrDuplicateIdempotencyKey)
+				require.Nil(t, result)
+				require.Equal(t, callsBefore, f.gateway.calls)
+				require.Equal(t, 1, f.records(t))
+
+				f.gateway.status = gateway.StatusSuccess
+				retry, err := f.service.InitiatePayment(f.ctx, original)
+				require.NoError(t, err)
+				require.Equal(t, started.TxnRefNo, retry.TxnRefNo)
+				require.Equal(t, PaymentStatusSuccess, retry.Status)
+				f.requireCreditedOnce(t)
+			})
+		}
+	}
+}
+
+// The key is stored by another request between this one's lookup and insert.
+func TestConcurrentKeyConflictChecksDetailsPostgreSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		storedPaisa int64
+		wantErr     error
+		wantCalls   int
+	}{
+		{"changed amount", 20000, ErrDuplicateIdempotencyKey, 0},
+		{"genuine retry", 10000, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOutageFixture(t)
+			req := topUpRequest(PaymentMethodMWallet)
+			ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
+			defer cancel()
+
+			tx, err := f.pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			var blocker int32
+			require.NoError(t, tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blocker))
+			ref := "T" + req.IdempotencyKey.String()[:18]
+			_, err = tx.Exec(ctx, `INSERT INTO giki_wallet.gateway_transactions
+				(user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, status, amount)
+				VALUES ($1, $2, $3, $3, 'MWALLET', 'PENDING', $4)`, f.userID, req.IdempotencyKey, ref, tc.storedPaisa)
+			require.NoError(t, err)
+
+			type outcome struct {
+				result *TopUpResult
+				err    error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				result, err := f.service.InitiatePayment(ctx, req)
+				done <- outcome{result, err}
+			}()
+			require.Eventually(t, func() bool {
+				var waiting bool
+				err := f.pool.QueryRow(ctx, `SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, blocker).Scan(&waiting)
+				return err == nil && waiting
+			}, 5*time.Second, 10*time.Millisecond)
+			require.NoError(t, tx.Commit(ctx))
+
+			got := <-done
+			if tc.wantErr != nil {
+				require.ErrorIs(t, got.err, tc.wantErr)
+			} else {
+				require.NoError(t, got.err)
+				require.Equal(t, ref, got.result.TxnRefNo)
+			}
+			require.Equal(t, tc.wantCalls, f.gateway.calls)
 			require.Equal(t, 1, f.records(t))
 		})
 	}

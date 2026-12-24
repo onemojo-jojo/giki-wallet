@@ -119,6 +119,13 @@ describe('getErrorMessage', () => {
         );
     });
 
+    it('explains a reused payment key without showing backend text', () => {
+        const error = { response: { status: 409, data: { success: false, error: { code: 'DUPLICATE_IDEMPOTENCY_KEY', message: 'raw backend text' } } } };
+        expect(getErrorMessage(error)).toBe(
+            'These payment details do not match your earlier request. Please check your balance, then start a new top-up'
+        );
+    });
+
     it('explains the outage for TOPUPS_UNAVAILABLE without showing backend text', () => {
         const error = { response: { status: 503, data: { success: false, error: { code: 'TOPUPS_UNAVAILABLE', message: 'raw backend text' } } } };
         expect(getErrorMessage(error)).toBe(

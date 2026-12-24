@@ -19,9 +19,18 @@ export default defineConfig({
             '/admin': 'http://localhost:8080',
             '/booking': 'http://localhost:8080',
             // Nginx serves this from a shared cache in production
-            '/gh/contributors': {
+            '^/gh/contributors(\\?|$)': {
                 target: 'https://api.github.com',
                 changeOrigin: true,
+                bypass: (req) => {
+                    if (req.method !== 'GET') return false;
+                    // Never send localhost cookies or tokens to GitHub. Done here because the
+                    // proxyReq event does not fire for requests with an Expect header.
+                    req.headers = {
+                        accept: 'application/vnd.github+json',
+                        'user-agent': 'giki-wallet',
+                    };
+                },
                 rewrite: () => '/repos/onemojo-jojo/giki-wallet/contributors?per_page=100',
             },
         }

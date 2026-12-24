@@ -19,6 +19,8 @@ SET is_polling = FALSE
 WHERE txn_ref_no = $1
 `
 
+// Only for SUCCESS, which is final. A FAILED payment can return to PENDING and be polled
+// again, so clearing it here would let two pollers overlap.
 func (q *Queries) ClearPollingStatus(ctx context.Context, txnRefNo string) error {
 	_, err := q.db.Exec(ctx, clearPollingStatus, txnRefNo)
 	return err
@@ -485,7 +487,10 @@ func (q *Queries) GetPendingTransaction(ctx context.Context, userID uuid.UUID) (
 const getStalePendingTransactions = `-- name: GetStalePendingTransactions :many
 SELECT gt.id, gt.user_id, gt.idempotency_key, gt.bill_ref_id, gt.txn_ref_no, gt.payment_method, gt.gateway_rrn, gt.status, gt.amount, gt.raw_response, gt.is_polling, gt.created_at, gt.updated_at, gt.gateway_message, gt.gateway_status_code FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
-  AND gt.is_polling = FALSE
+  AND (
+    gt.is_polling = FALSE
+    OR gt.updated_at < clock_timestamp() - make_interval(secs => $1::int)
+  )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
@@ -499,12 +504,13 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
 ORDER BY gt.created_at ASC
 `
 
-// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled,
+// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
+// (a lock untouched for the whole lease belongs to a poller that died),
 // and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
 // only a definitive gateway result may end recovery. After 24 hours a transaction is
 // retried at most every 6 hours so abandoned payments do not flood the gateway.
-func (q *Queries) GetStalePendingTransactions(ctx context.Context) ([]GikiWalletGatewayTransaction, error) {
-	rows, err := q.db.Query(ctx, getStalePendingTransactions)
+func (q *Queries) GetStalePendingTransactions(ctx context.Context, leaseSeconds int32) ([]GikiWalletGatewayTransaction, error) {
+	rows, err := q.db.Query(ctx, getStalePendingTransactions, leaseSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -715,7 +721,7 @@ SET status = 'PENDING',
     gateway_status_code = 'PAID_CREDIT_PENDING',
     gateway_rrn = $1,
     raw_response = $2,
-    updated_at = NOW()
+    updated_at = clock_timestamp()
 WHERE txn_ref_no = $3
   AND status <> 'SUCCESS'
 `
@@ -736,6 +742,26 @@ func (q *Queries) MarkGatewayPaidCreditPending(ctx context.Context, arg MarkGate
 	return result.RowsAffected(), nil
 }
 
+const releasePollingLock = `-- name: ReleasePollingLock :exec
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE
+WHERE txn_ref_no = $1
+  AND clock_timestamp() < $2::timestamptz + make_interval(secs => $3::int)
+`
+
+type ReleasePollingLockParams struct {
+	TxnRefNo     string    `json:"txn_ref_no"`
+	AcquiredAt   time.Time `json:"acquired_at"`
+	LeaseSeconds int32     `json:"lease_seconds"`
+}
+
+// Releases the lock its caller took at acquired_at. Nobody else can take the lock before
+// the lease ends, so refusing a later release protects a newer poller's lock.
+func (q *Queries) ReleasePollingLock(ctx context.Context, arg ReleasePollingLockParams) error {
+	_, err := q.db.Exec(ctx, releasePollingLock, arg.TxnRefNo, arg.AcquiredAt, arg.LeaseSeconds)
+	return err
+}
+
 const updateGatewayTransactionStatus = `-- name: UpdateGatewayTransactionStatus :execrows
 UPDATE giki_wallet.gateway_transactions 
 SET status = $1::current_status, 
@@ -743,7 +769,7 @@ SET status = $1::current_status,
     gateway_status_code = $3,
     gateway_rrn = $4,
     raw_response = $5,
-    updated_at = NOW()
+    updated_at = clock_timestamp()
 WHERE txn_ref_no = $6
   AND (
     $1::current_status = 'SUCCESS'
@@ -762,6 +788,8 @@ type UpdateGatewayTransactionStatusParams struct {
 
 // Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
 // callers must treat 0 rows as a refused write.
+// updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
+// the transaction start and could move it back behind a lock taken while the write waited.
 func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updateGatewayTransactionStatus,
 		arg.Status,
@@ -780,14 +808,26 @@ func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg Update
 const updatePollingStatus = `-- name: UpdatePollingStatus :one
 
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = TRUE
-WHERE txn_ref_no = $1 AND is_polling = FALSE
+SET is_polling = TRUE,
+    updated_at = clock_timestamp()
+WHERE txn_ref_no = $1
+  AND (
+    is_polling = FALSE
+    OR updated_at < clock_timestamp() - make_interval(secs => $2::int)
+  )
 RETURNING id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code
 `
 
+type UpdatePollingStatusParams struct {
+	TxnRefNo     string `json:"txn_ref_no"`
+	LeaseSeconds int32  `json:"lease_seconds"`
+}
+
 // - update polling status
-func (q *Queries) UpdatePollingStatus(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error) {
-	row := q.db.QueryRow(ctx, updatePollingStatus, txnRefNo)
+// Takes the polling lock if it is free or abandoned. updated_at dates the lock: later
+// writes to the row can only extend it.
+func (q *Queries) UpdatePollingStatus(ctx context.Context, arg UpdatePollingStatusParams) (GikiWalletGatewayTransaction, error) {
+	row := q.db.QueryRow(ctx, updatePollingStatus, arg.TxnRefNo, arg.LeaseSeconds)
 	var i GikiWalletGatewayTransaction
 	err := row.Scan(
 		&i.ID,

@@ -725,6 +725,13 @@ func (s *Service) withStoredSuccess(ctx context.Context, result *TopUpResult) (*
 // PRIVATE SERVICE METHODS - Background Polling
 // =============================================================================
 
+const (
+	pollingDuration = 120 * time.Second
+	// pollingLeaseSeconds must exceed pollingDuration: a lock untouched for this long
+	// belongs to a poller that died, so the sweep or a new poller may take over.
+	pollingLeaseSeconds = 150
+)
+
 // startPollingForTransaction polls gateway for transaction status updates
 func (s *Service) startPollingForTransaction(txRefNo string) {
 	conn, err := s.dbPool.Acquire(context.Background())
@@ -738,14 +745,19 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	paymentQ := payment.New(conn)
 
 	// Acquire polling lock
-	_, err = paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
+	locked, err := paymentQ.UpdatePollingStatus(context.Background(), payment.UpdatePollingStatusParams{
+		TxnRefNo:     txRefNo,
+		LeaseSeconds: pollingLeaseSeconds,
+	})
 	if err != nil {
 		// polling already started or transaction not found
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling already started or transaction not found: %w", err)), "polling-"+txRefNo)
 		return
 	}
 
-	pollCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer s.releasePollingLock(paymentQ, txRefNo, locked.UpdatedAt)
+
+	pollCtx, cancel := context.WithTimeout(context.Background(), pollingDuration)
 	defer cancel()
 
 	ticker := time.NewTicker(2 * time.Second)
@@ -754,7 +766,6 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	for {
 		select {
 		case <-pollCtx.Done():
-			s.handlePollingTimeout(paymentQ, txRefNo)
 			return
 
 		case <-ticker.C:
@@ -765,12 +776,16 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	}
 }
 
-// handlePollingTimeout handles timeout during polling
-func (s *Service) handlePollingTimeout(paymentQ *payment.Queries, txRefNo string) {
-	cleanupCtx := context.Background()
-
-	if err := paymentQ.ClearPollingStatus(cleanupCtx, txRefNo); err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status: %w", err)), "polling-"+txRefNo)
+// releasePollingLock releases the lock taken at acquiredAt. It does nothing once the lease
+// has ended, because a newer poller may hold the lock by then.
+func (s *Service) releasePollingLock(paymentQ *payment.Queries, txRefNo string, acquiredAt time.Time) {
+	err := paymentQ.ReleasePollingLock(context.Background(), payment.ReleasePollingLockParams{
+		TxnRefNo:     txRefNo,
+		AcquiredAt:   acquiredAt,
+		LeaseSeconds: pollingLeaseSeconds,
+	})
+	if err != nil {
+		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to release polling lock: %w", err)), "polling-"+txRefNo)
 	}
 }
 
@@ -929,12 +944,6 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 		}
 		if updated != 1 {
 			return fmt.Errorf("status write refused for %s", txRefNo)
-		}
-
-		if isTerminal {
-			if cleaningErr := paymentQ.ClearPollingStatus(ctx, txRefNo); cleaningErr != nil {
-				return cleaningErr
-			}
 		}
 
 		return nil
@@ -1237,7 +1246,7 @@ func (s *Service) GetTransactionAuditLogs(ctx context.Context, txnRefNo string) 
 // StalePendingRefNos returns gateway txn refs needing reconciliation:
 // stale PENDING/UNKNOWN rows and SUCCESS rows missing a JAZZCASH_DEPOSIT header.
 func (s *Service) StalePendingRefNos(ctx context.Context) []string {
-	txns, err := s.q.GetStalePendingTransactions(ctx)
+	txns, err := s.q.GetStalePendingTransactions(ctx, pollingLeaseSeconds)
 	if err != nil {
 		middleware.LogAppError(fmt.Errorf("[reconciliation] GetStalePendingTransactions failed: %w", err), "reconciliation-sweep")
 		return nil

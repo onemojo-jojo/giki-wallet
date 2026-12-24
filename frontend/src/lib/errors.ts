@@ -76,8 +76,10 @@ export enum PaymentErrorCode {
 
     TRANSACTION_NOT_FOUND = 'TRANSACTION_NOT_FOUND',
     DUPLICATE_IDEMPOTENCY = 'DUPLICATE_IDEMPOTENCY',
+    DUPLICATE_IDEMPOTENCY_KEY = 'DUPLICATE_IDEMPOTENCY_KEY',
 
     GATEWAY_UNAVAILABLE = 'GATEWAY_UNAVAILABLE',
+    TOPUPS_UNAVAILABLE = 'TOPUPS_UNAVAILABLE',
 }
 
 export enum WalletErrorCode {
@@ -210,8 +212,10 @@ export const ERROR_MESSAGES: Record<string, string> = {
 
     [PaymentErrorCode.TRANSACTION_NOT_FOUND]: 'Transaction details not found',
     [PaymentErrorCode.DUPLICATE_IDEMPOTENCY]: 'This transaction is currently being processed',
+    [PaymentErrorCode.DUPLICATE_IDEMPOTENCY_KEY]: 'These payment details do not match your earlier request. Please check your balance, then start a new top-up',
 
     [PaymentErrorCode.GATEWAY_UNAVAILABLE]: 'Payment service is busy. Please try again later',
+    [PaymentErrorCode.TOPUPS_UNAVAILABLE]: 'JazzCash is currently down, so top-ups are unavailable. You can still book tickets if you have enough balance in your wallet.',
 
     // --- Wallet Errors ---
     [WalletErrorCode.WALLET_NOT_FOUND]: 'Wallet not found',

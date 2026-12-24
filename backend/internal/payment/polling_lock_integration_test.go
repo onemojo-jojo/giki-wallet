@@ -95,17 +95,17 @@ func TestOldPollerCannotClearNewerLock(t *testing.T) {
 	newLock, err := takePollingLock(svc, ref)
 	require.NoError(t, err)
 
-	svc.releasePollingLock(svc.q, ref, oldLock)
+	svc.releasePollingLock(ref, oldLock)
 	held, lockedAt := lockState(t, svc, ref)
 	require.True(t, held)
 	require.True(t, newLock.Equal(lockedAt))
 
-	svc.releasePollingLock(svc.q, ref, newLock)
+	svc.releasePollingLock(ref, newLock)
 	held, _ = lockState(t, svc, ref)
 	require.False(t, held)
 }
 
-// A FAILED payment can return to PENDING on retry while its first poller still runs.
+// A FAILED payment can be retried while its first poller still runs.
 func TestFailedResultDoesNotAdmitSecondPoller(t *testing.T) {
 	pool := openPaymentTestPool(t)
 	ctx := context.Background()
@@ -114,14 +114,13 @@ func TestFailedResultDoesNotAdmitSecondPoller(t *testing.T) {
 
 	firstLock, err := takePollingLock(svc, ref)
 	require.NoError(t, err)
-	for _, status := range []gateway.Status{gateway.StatusFailed, gateway.StatusPending} {
-		_, err = svc.finalizeGatewayStatus(ctx, ref, status, "", "", "", nil)
-		require.NoError(t, err)
-	}
+	_, err = svc.finalizeGatewayStatus(ctx, ref, gateway.StatusFailed, "", "999", "", nil)
+	require.NoError(t, err)
+	require.Equal(t, "FAILED", gatewayTxnStatus(t, ctx, pool, ref))
 	_, err = takePollingLock(svc, ref)
 	require.ErrorIs(t, err, pgx.ErrNoRows)
 
-	svc.releasePollingLock(svc.q, ref, firstLock)
+	svc.releasePollingLock(ref, firstLock)
 	_, err = takePollingLock(svc, ref)
 	require.NoError(t, err)
 }

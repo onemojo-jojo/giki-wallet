@@ -48,7 +48,6 @@ services:
   postgres-exporter:
     <<: *defaults
     image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1
-    command: ["--collector.stat_statements"]
     environment:
       DATA_SOURCE_URI: "db:5432/${DB_NAME:?set DB_NAME in monitoring/.env}?sslmode=${DB_SSL_MODE:-disable}&connect_timeout=5"
       DATA_SOURCE_USER: giki_monitor

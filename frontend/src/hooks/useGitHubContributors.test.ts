@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-    DEFAULT_GITHUB_REPO,
+    CONTRIBUTORS_URL,
     fetchGitHubContributors,
     isGitHubAvatarUrl,
     isGitHubProfileUrl,
     parseGitHubContributor,
     parseGitHubContributors,
-    resolveGitHubRepo,
 } from './useGitHubContributors';
 
 const validContributor = {
@@ -22,33 +21,6 @@ const jsonResponse = (body: unknown, status = 200) =>
         status,
         json: async () => body,
     }) as Response;
-
-describe('resolveGitHubRepo', () => {
-    afterEach(() => {
-        vi.unstubAllEnvs();
-    });
-
-    it('defaults to onemojo-jojo/giki-wallet', () => {
-        expect(resolveGitHubRepo(undefined)).toBe(DEFAULT_GITHUB_REPO);
-        expect(resolveGitHubRepo('')).toBe(DEFAULT_GITHUB_REPO);
-        expect(resolveGitHubRepo('   ')).toBe(DEFAULT_GITHUB_REPO);
-    });
-
-    it('accepts a valid VITE_GITHUB_REPO override', () => {
-        expect(resolveGitHubRepo('octocat/Hello-World')).toBe('octocat/Hello-World');
-        expect(resolveGitHubRepo('  owner_name/repo.name  ')).toBe('owner_name/repo.name');
-    });
-
-    it('rejects invalid repository configuration', () => {
-        expect(() => resolveGitHubRepo('not-a-repo')).toThrow('Invalid GitHub repository configuration');
-        expect(() => resolveGitHubRepo('owner/repo/extra')).toThrow('Invalid GitHub repository configuration');
-        expect(() => resolveGitHubRepo('../etc/passwd')).toThrow('Invalid GitHub repository configuration');
-        expect(() => resolveGitHubRepo('owner/repo?x=1')).toThrow('Invalid GitHub repository configuration');
-        expect(() => resolveGitHubRepo('https://github.com/owner/repo')).toThrow(
-            'Invalid GitHub repository configuration',
-        );
-    });
-});
 
 describe('GitHub URL validation', () => {
     it('accepts HTTPS GitHub profile and avatar URLs', () => {
@@ -117,62 +89,32 @@ describe('parseGitHubContributors', () => {
 describe('fetchGitHubContributors', () => {
     afterEach(() => {
         vi.unstubAllGlobals();
-        vi.unstubAllEnvs();
     });
 
-    it('returns validated contributors from the public GitHub API', async () => {
+    it('reads contributors from the shared cache, never from GitHub directly', async () => {
         const fetchMock = vi.fn().mockResolvedValue(jsonResponse([validContributor]));
         vi.stubGlobal('fetch', fetchMock);
 
-        const contributors = await fetchGitHubContributors('onemojo-jojo/giki-wallet');
+        const contributors = await fetchGitHubContributors();
 
         expect(contributors).toEqual([validContributor]);
-        expect(fetchMock).toHaveBeenCalledWith(
-            'https://api.github.com/repos/onemojo-jojo/giki-wallet/contributors?per_page=100',
-            {
-                headers: {
-                    Accept: 'application/vnd.github+json',
-                },
-            },
-        );
-        expect(JSON.stringify(fetchMock.mock.calls[0])).not.toMatch(/Authorization|token/i);
-    });
-
-    it('uses the default repository when no override is configured', async () => {
-        vi.stubEnv('VITE_GITHUB_REPO', '');
-        const fetchMock = vi.fn().mockResolvedValue(jsonResponse([validContributor]));
-        vi.stubGlobal('fetch', fetchMock);
-
-        await fetchGitHubContributors();
-
-        expect(fetchMock).toHaveBeenCalledWith(
-            'https://api.github.com/repos/onemojo-jojo/giki-wallet/contributors?per_page=100',
-            expect.any(Object),
-        );
-    });
-
-    it('rejects invalid repository configuration before fetching', async () => {
-        const fetchMock = vi.fn();
-        vi.stubGlobal('fetch', fetchMock);
-        vi.stubEnv('VITE_GITHUB_REPO', 'bad repo');
-
-        await expect(fetchGitHubContributors()).rejects.toThrow('Invalid GitHub repository configuration');
-        expect(fetchMock).not.toHaveBeenCalled();
+        expect(fetchMock).toHaveBeenCalledExactlyOnceWith(CONTRIBUTORS_URL);
+        expect(CONTRIBUTORS_URL).toBe('/gh/contributors');
     });
 
     it('throws a clear error for HTTP failures', async () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 404)));
-        await expect(fetchGitHubContributors('onemojo-jojo/giki-wallet')).rejects.toThrow(
+        await expect(fetchGitHubContributors()).rejects.toThrow(
             'GitHub repository not found',
         );
 
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 403)));
-        await expect(fetchGitHubContributors('onemojo-jojo/giki-wallet')).rejects.toThrow(
+        await expect(fetchGitHubContributors()).rejects.toThrow(
             'GitHub API rate limit exceeded or access denied',
         );
 
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 500)));
-        await expect(fetchGitHubContributors('onemojo-jojo/giki-wallet')).rejects.toThrow(
+        await expect(fetchGitHubContributors()).rejects.toThrow(
             'Failed to fetch contributors (HTTP 500)',
         );
     });
@@ -189,12 +131,12 @@ describe('fetchGitHubContributors', () => {
             }),
         );
 
-        await expect(fetchGitHubContributors('onemojo-jojo/giki-wallet')).resolves.toEqual([]);
+        await expect(fetchGitHubContributors()).resolves.toEqual([]);
     });
 
     it('rejects malformed API responses', async () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ message: 'nope' })));
-        await expect(fetchGitHubContributors('onemojo-jojo/giki-wallet')).rejects.toThrow(
+        await expect(fetchGitHubContributors()).rejects.toThrow(
             'Invalid response from GitHub',
         );
 
@@ -211,7 +153,7 @@ describe('fetchGitHubContributors', () => {
                 ]),
             ),
         );
-        await expect(fetchGitHubContributors('onemojo-jojo/giki-wallet')).rejects.toThrow(
+        await expect(fetchGitHubContributors()).rejects.toThrow(
             'Invalid contributor data from GitHub',
         );
     });

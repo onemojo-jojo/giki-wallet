@@ -18,6 +18,12 @@ export default defineConfig({
             '/routes': 'http://localhost:8080',
             '/admin': 'http://localhost:8080',
             '/booking': 'http://localhost:8080',
+            // Nginx serves this from a shared cache in production
+            '/gh/contributors': {
+                target: 'https://api.github.com',
+                changeOrigin: true,
+                rewrite: () => '/repos/onemojo-jojo/giki-wallet/contributors?per_page=100',
+            },
         }
     },
     build: {

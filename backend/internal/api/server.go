@@ -9,6 +9,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/transport"
@@ -29,6 +30,7 @@ type Server struct {
 	AuditHandler *audit.Handler
 	Config       *config_management.Handler
 	Feedback     *feedback.Handler
+	GitHub       *github.Handler
 }
 
 func NewServer(
@@ -42,6 +44,7 @@ func NewServer(
 	auditHandler *audit.Handler,
 	configHandler *config_management.Handler,
 	feedbackHandler *feedback.Handler,
+	githubHandler *github.Handler,
 ) *Server {
 	return &Server{
 		Router:       chi.NewRouter(),
@@ -55,6 +58,7 @@ func NewServer(
 		AuditHandler: auditHandler,
 		Config:       configHandler,
 		Feedback:     feedbackHandler,
+		GitHub:       githubHandler,
 	}
 }
 
@@ -93,12 +97,15 @@ func (s *Server) MountRoutes() {
 
 	r.With(s.Auth.Authenticate).Post("/feedback", s.Feedback.CreateFeedback)
 
+	r.Get("/github/contributors", s.GitHub.GetContributors)
+
 	r.Route("/payment", func(r chi.Router) {
 		r.Group(func(r chi.Router) {
 			r.Use(s.Auth.Authenticate)
 			r.Post("/topup", s.Payment.TopUp)
 			r.Get("/status/{txnRefNo}", s.Payment.CheckStatus)
 			r.Get("/limit", s.Config.GetMaxTopUpLimit)
+			r.Get("/jazzcash-banner", s.Config.GetJazzCashBanner)
 		})
 		// Make this public so window.location.assign can access it without headers
 		r.Get("/page/{txnRefNo}", s.Payment.CardPaymentPage)
@@ -131,7 +138,7 @@ func (s *Server) MountRoutes() {
 	})
 
 	r.Route("/admin", func(r chi.Router) {
-		r.Use(s.Auth.RequireLogin("/admin/signin"))
+		r.Use(s.Auth.Authenticate)
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
 
 		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {

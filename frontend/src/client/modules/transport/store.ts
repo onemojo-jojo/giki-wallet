@@ -52,14 +52,15 @@ interface TransportState {
 
     // Actions
     fetchData: (showLoading?: boolean) => Promise<void>;
-    releaseAllHolds: () => Promise<void>;
+    /** Resolves to whether the seats were released, even if the refresh that follows fails. */
+    releaseAllHolds: () => Promise<boolean>;
     setDirection: (d: 'OUTBOUND' | 'INBOUND') => void;
     setRoundTrip: (enabled: boolean) => void;
     updatePassenger: (holdId: string, passenger: Passenger) => void;
     resetBookingFlow: () => void;
-    addSelection: (selection: BookingSelection) => Promise<void>;
+    addSelection: (selection: BookingSelection, turnstileToken: string) => Promise<void>;
     updateDraft: (direction: 'OUTBOUND' | 'INBOUND', draft: Partial<BookingDraft>) => void;
-    confirmBooking: (confirmations: Array<{ holdId: string; passengerName: string; passengerRelation: string }>) => Promise<void>;
+    confirmBooking: (confirmations: Array<{ holdId: string; passengerName: string; passengerRelation: string }>, turnstileToken: string) => Promise<void>;
     fetchUserTickets: () => Promise<void>;
     cancelTicket: (ticketId: string) => Promise<void>;
     canProceed: () => boolean;
@@ -195,14 +196,18 @@ export const useTransportStore = create<TransportState>((set, get) => ({
         try {
             await releaseAllActiveHolds();
             await get().fetchData(false);
+            // A failed refresh keeps the old holds, but those seats are already released.
+            if (get().error !== null) set({ activeHolds: [] });
             get().resetBookingFlow();
             toast.success('Reservations released');
+            return true;
         } catch (e) {
             const msg = getErrorMessage(e);
             toast.error(msg);
             if (e instanceof AppError) {
                 logError(e, { action: 'releaseAllHolds' });
             }
+            return false;
         } finally {
             set({ loading: false });
         }
@@ -212,7 +217,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
     // BOOKING FLOW
     // ========================================================================
 
-    addSelection: async (selection: BookingSelection) => {
+    addSelection: async (selection: BookingSelection, turnstileToken: string) => {
         const parseResult = bookingSelectionSchema.safeParse(selection);
         if (!parseResult.success) {
             toast.error('Invalid booking selection');
@@ -252,6 +257,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 count: selection.ticketCount,
                 pickup_stop_id: selection.pickupId,
                 dropoff_stop_id: selection.dropoffId,
+                turnstile_token: turnstileToken,
             });
 
             await get().fetchData(false);
@@ -340,7 +346,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
         }
     },
 
-    confirmBooking: async (confirmations) => {
+    confirmBooking: async (confirmations, turnstileToken) => {
         if (confirmations.length === 0) return;
 
         set({ loading: true });
@@ -360,7 +366,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 activeHolds.find(h => h.id === c.holdId)?.direction === 'INBOUND'
             ).length;
 
-            await confirmBatch({ confirmations: apiConfirmations });
+            await confirmBatch({ confirmations: apiConfirmations, turnstile_token: turnstileToken });
 
             if (quota) {
                 set({

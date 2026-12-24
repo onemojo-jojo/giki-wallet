@@ -64,7 +64,7 @@ An authorized operator does this on the server. Merging to `main` does **not** i
    | `https://<site>/api/ready` | 200, containing `"status":"ready"` |
 
    Turn on certificate expiry alerts, at 21 days if it can be set.
-2. **GitHub backup check.** It is off until you set the repository variable `PROBE_URL` to `https://<site>`. Add the webhook as the repository secret `DISCORD_WEBHOOK_URL`, then run *Outside site check* once by hand. It posts only when the result changes. Its logs are public and contain only pass or fail reasons. GitHub turns the schedule off after 60 days without repository activity.
+2. **GitHub backup check.** It is off until you set the repository variable `PROBE_URL` to `https://<site>`. Add the webhook as the repository secret `DISCORD_WEBHOOK_URL`, then run *Outside site check* once by hand. It posts when the result changes, and tries again on the next run if Discord did not accept the message. Its logs are public and contain only pass or fail reasons. GitHub turns the schedule off after 60 days without repository activity.
 
 ## Verify
 

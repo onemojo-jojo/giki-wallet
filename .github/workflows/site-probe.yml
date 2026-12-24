@@ -24,12 +24,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check certificate, frontend and readiness
+      # probe.py reads these two step names from the previous run, so rename them together.
+      - name: Check the site
+        id: check
         env:
           PROBE_URL: ${{ vars.PROBE_URL }}
+          RESULT_FILE: ${{ runner.temp }}/probe.json
+        run: python3 monitoring/probe/probe.py
+      - name: Tell Discord
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          PREVIOUS_RESULT=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/site-probe.yml/runs?status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // ""') || PREVIOUS_RESULT=""
-          export PREVIOUS_RESULT
-          python3 monitoring/probe/probe.py
+          RESULT_FILE: ${{ runner.temp }}/probe.json
+        run: python3 monitoring/probe/probe.py notify

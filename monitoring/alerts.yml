@@ -9,13 +9,14 @@ groups:
       # scrape from back then; otherwise old totals would look new after an outage.
       # A 503 from top-up is excluded: the backend returns it only while an admin has
       # paused top-ups with the JazzCash outage banner (TOPUPS_UNAVAILABLE).
+      # Readiness checks are excluded because BackendNotReady covers them.
       - record: route:giki_backend_http_5xx:increase5m
         expr: |
           sum by (route) (
             (
-              (increase(giki_backend_http_requests_total{status=~"5.."}[5m]) and giki_backend_http_requests_total offset 5m)
+              (increase(giki_backend_http_requests_total{status=~"5..",route!="/ready"}[5m]) and giki_backend_http_requests_total offset 5m)
               or
-              ((giki_backend_http_requests_total{status=~"5.."} unless giki_backend_http_requests_total offset 5m)
+              ((giki_backend_http_requests_total{status=~"5..",route!="/ready"} unless giki_backend_http_requests_total offset 5m)
                 and on (job, instance) (up offset 5m == 1))
             )
             unless max_over_time(giki_backend_http_requests_total{route="/payment/topup",status="503"}[5m])
@@ -45,6 +46,50 @@ groups:
           summary: More than 10% of API requests are failing
           description: At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate
+
+      - alert: FrontendUnavailable
+        expr: probe_success{check="frontend"} == 0
+        for: 3m
+        labels:
+          severity: critical
+          component: site
+        annotations:
+          summary: The website is not loading
+          description: Nginx has not served the app page over a valid TLS connection for three minutes.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendunavailable
+
+      - alert: BackendNotReady
+        expr: probe_success{check="readiness"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: backend
+        annotations:
+          summary: The backend cannot serve requests
+          description: The readiness check has failed for two minutes. The backend is stopped or cannot get a database connection.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendnotready
+
+      - alert: TLSCertificateExpiring
+        expr: (probe_ssl_earliest_cert_expiry{check="frontend"} - time()) / 86400 < 21
+        for: 1h
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: The TLS certificate expires in under 21 days
+          description: Renew it before browsers start refusing the site.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpiring
+
+      - alert: TLSCertificateExpiryCritical
+        expr: (probe_ssl_earliest_cert_expiry{check="frontend"} - time()) / 86400 < 7
+        for: 5m
+        labels:
+          severity: critical
+          component: site
+        annotations:
+          summary: The TLS certificate expires in under 7 days
+          description: Renew it now. Every student is locked out once it expires.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpirycritical
 
       - alert: BookingServerErrors
         expr: sum(route:giki_backend_http_5xx:increase5m{route=~"/transport/(holds|holds/active|confirm|tickets/.*)"}) >= 3
@@ -178,6 +223,7 @@ groups:
           or (pg_up == 1 unless on (instance) pg_stat_activity_count)
           or (up{job="host"} == 1 unless on (instance) node_filesystem_avail_bytes{fstype=~"ext[234]|xfs|btrfs"})
           or (up{job="host"} == 1 unless on (instance) node_memory_MemAvailable_bytes)
+          or (probe_success{check="frontend"} == 1 unless on (instance) probe_ssl_earliest_cert_expiry)
         for: 10m
         labels:
           severity: warning

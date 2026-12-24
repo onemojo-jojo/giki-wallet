@@ -59,6 +59,18 @@ services:
       resources:
         limits: { cpus: "0.25", memory: 128M }
 
+  # Checks the site through nginx, as a browser would, but from inside the server.
+  blackbox-exporter:
+    <<: *defaults
+    image: prom/blackbox-exporter:v0.30.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    networks: [monitoring, app]
+    volumes:
+      - ./blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
   node-exporter:
     <<: *defaults
     image: prom/node-exporter:v1.12.1
@@ -73,8 +85,8 @@ services:
 
 networks:
   monitoring:
-  # Created by the application stack. Only the two services that must reach the
-  # backend or the database join it.
+  # Created by the application stack. Only the services that must reach the
+  # backend, the database or nginx join it.
   app:
     external: true
     name: ${APP_NETWORK:?set APP_NETWORK in monitoring/.env}

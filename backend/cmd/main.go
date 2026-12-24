@@ -125,6 +125,7 @@ func main() {
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
+	srv.Router.Get("/ready", monitoring.Readiness(pool))
 
 	allowedOrigins := []string{strings.TrimRight(cfg.Server.AppURL, "/")}
 	if os.Getenv("ENV") != "production" {

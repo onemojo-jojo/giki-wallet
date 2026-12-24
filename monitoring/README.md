@@ -3,7 +3,7 @@
 A separate Compose project that alerts a private Discord channel. `deploy.sh` does not manage it, and stopping it does not affect the application.
 
 ```
-backend, postgres-exporter, node-exporter
+backend, postgres-exporter, node-exporter, blackbox-exporter (site, readiness, TLS)
         | scraped every 15 s
     Prometheus --alerts--> Alertmanager --> Discord
                                   |
@@ -12,9 +12,19 @@ backend, postgres-exporter, node-exporter
 
 The external monitor runs outside the server and alerts when pings stop. That covers a dead server, Prometheus or Alertmanager. Pings also stop when Discord delivery fails, because Discord cannot report that itself.
 
+The site is checked from three places:
+
+| Check | Runs | Detects | Reports within |
+|---|---|---|---|
+| Hosted uptime monitor (**main outside check**) | Outside | Server, network, DNS, TLS, page and readiness failures | About 5 minutes, depending on the service |
+| `blackbox-exporter` | On the server, through nginx | Page, readiness and certificate expiry | 3 to 5 minutes, in Discord |
+| *Outside site check* workflow (backup) | GitHub | As the hosted monitor, plus a missing app file | 15 minutes or more. GitHub can delay or skip runs |
+
 | File | Purpose |
 |---|---|
 | `alerts.yml` | Alert rules |
+| `blackbox.yml` | What counts as a working page and a ready backend |
+| `probe/probe.py` | The outside check that GitHub runs |
 | `alertmanager.yml` | Grouping, repeats, inhibition and receivers |
 | `RUNBOOKS.md` | What to do for each alert |
 | `sql/create_monitoring_role.sql` | Read-only database login for the exporter |
@@ -41,7 +51,20 @@ An authorized operator does this on the server. Merging to `main` does **not** i
 
    The containers run as uid 65534, so the files must belong to it.
 7. **Set `.env`** from `.env.example`.
-8. **Start:** `docker compose up -d`
+8. **Check that the backend has `/ready`:** `curl -s 127.0.0.1:8080/ready` returns `{"status":"ready"}`. Older versions answer 404 and would raise BackendNotReady.
+9. **Start:** `docker compose up -d`
+
+### Outside checks
+
+1. **Hosted uptime monitor.** Create two HTTPS checks at a service that runs outside the campus network, every 1 to 5 minutes, using `GET`. Have both alert by email or phone as well as Discord, after two failures in a row.
+
+   | URL | Must return |
+   |---|---|
+   | `https://<site>/` | 200, containing `<div id="root">` |
+   | `https://<site>/api/ready` | 200, containing `"status":"ready"` |
+
+   Turn on certificate expiry alerts, at 21 days if it can be set.
+2. **GitHub backup check.** It is off until you set the repository variable `PROBE_URL` to `https://<site>`. Add the webhook as the repository secret `DISCORD_WEBHOOK_URL`, then run *Outside site check* once by hand. It posts only when the result changes. Its logs are public and contain only pass or fail reasons. GitHub turns the schedule off after 60 days without repository activity.
 
 ## Verify
 
@@ -54,22 +77,26 @@ An authorized operator does this on the server. Merging to `main` does **not** i
   ```
 
 - `docker compose stop prometheus`, wait for the external monitor to notify you (about 10 minutes), then start it. Repeat with `alertmanager`.
-- From outside the server, ports 9090 and 9093 must refuse connections.
+- `probe_success` is 1 for both checks at `127.0.0.1:9090/graph`, and the certificate expiry date is right: `probe_ssl_earliest_cert_expiry`.
+- From outside the server, ports 9090, 9093 and 9115 must refuse connections.
 
 ## Operate
 
-- **Apply changes:** copy the files, then `docker compose up -d --force-recreate prometheus alertmanager`.
+- **Apply changes:** copy the files, then `docker compose up -d --force-recreate prometheus alertmanager blackbox-exporter`.
 - **Change a webhook:** write the secret file again as in step 6, then `docker compose up -d --force-recreate alertmanager`. Delete the old webhook in Discord.
-- **Turn off:** `docker compose down`. Pause the heartbeat check first. Add `-v` only to delete stored metrics and silences.
-- **Application network:** Prometheus and the exporter join it, so `docker compose down` in the deployment folder cannot remove the network while monitoring runs. `deploy.sh` never does this.
+- **Turn off:** `docker compose down`. Pause the heartbeat check first. To stop the GitHub check, delete `PROBE_URL`. Add `-v` only to delete stored metrics and silences.
+- **Readiness:** `/ready` tests only the database. Docker and `deploy.sh` must keep using `/health`, because restarting the backend does not fix a database outage.
+- **Application network:** Prometheus and two exporters join it, so `docker compose down` in the deployment folder cannot remove the network while monitoring runs. `deploy.sh` never does this.
 
 ## Test
 
 ```bash
 docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v3.15.1 test rules /m/tests/alerts_test.yml
 monitoring/tests/delivery_test.sh
+monitoring/tests/probe_test.sh
+python3 monitoring/tests/probe_message_test.py
 ```
 
 ## Not covered yet
 
-Payments, worker progress, container restarts, failed deployments, TLS expiry, backups and frontend errors have no alerts. Public site checks and a readiness endpoint come next.
+Payments, worker progress, container restarts, failed deployments, backups and JavaScript errors have no alerts.

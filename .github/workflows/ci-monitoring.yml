@@ -2,7 +2,7 @@ name: Monitoring checks
 
 on:
   pull_request:
-    paths: ['monitoring/**', '.github/workflows/ci-monitoring.yml']
+    paths: ['monitoring/**', 'infrastructure/nginx/**', '.github/workflows/ci-monitoring.yml', '.github/workflows/site-probe.yml']
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,11 @@ jobs:
           run promtool "$prometheus" check config /m/prometheus.yml
           run promtool "$prometheus" test rules /m/tests/alerts_test.yml
           run amtool "$alertmanager" check-config /m/alertmanager.yml
-          route() { run amtool "$alertmanager" config routes test --config.file=/m/alertmanager.yml --verify.receivers="$@"; }
+          docker run --rm -v "$PWD/monitoring:/m:ro" "$(grep -o 'prom/blackbox-exporter:.*' monitoring/docker-compose.yml)" --config.file=/m/blackbox.yml --config.check
+          route() {
+            local receiver=$1; shift
+            run amtool "$alertmanager" config routes test --config.file=/m/alertmanager.yml "--verify.receivers=$receiver" "$@"
+          }
           route heartbeat alertname=Watchdog severity=none
           route discord alertname=BackendDown severity=critical
           route discord alertname=HostMemoryLow severity=warning
@@ -47,3 +51,7 @@ jobs:
           PY
       - name: Test delivery, recovery and heartbeat
         run: bash monitoring/tests/delivery_test.sh
+      - name: Test site, readiness and certificate probes
+        run: |
+          python3 monitoring/tests/probe_message_test.py
+          bash monitoring/tests/probe_test.sh

@@ -5,6 +5,7 @@ import {
     AuthSessionStaleError,
     getAuthSessionGeneration,
     isAuthSessionGenerationCurrent,
+    requireCurrentTabSession,
 } from '@/shared/session/authSessionGeneration';
 
 // Get API URL from environment variable
@@ -53,7 +54,10 @@ function extractBearerToken(config: InternalAxiosRequestConfig): string | null {
 apiClient.interceptors.request.use(
     (config) => {
         if (config._authSession === undefined) {
-            config._authSession = getAuthSessionGeneration();
+            // Auth endpoints do not act for the user on screen, and a stale tab must be able to sign in.
+            config._authSession = isAuthEndpoint(config.url)
+                ? getAuthSessionGeneration()
+                : requireCurrentTabSession();
         } else if (!isAuthSessionGenerationCurrent(config._authSession)) {
             // A retry must never pick up the credentials of a newer session.
             throw new AuthSessionStaleError();

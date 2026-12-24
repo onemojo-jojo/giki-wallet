@@ -6,6 +6,7 @@ import {
     bumpAuthSessionGeneration,
     getAuthSessionGeneration,
     isAuthSessionGenerationCurrent,
+    registerTabSession,
 } from '@/shared/session/authSessionGeneration';
 import { planSyncAuthTokenFromStorage } from '@/shared/session/authStorageSyncPlan';
 import { resetAllSync } from '@/shared/session/userScopedStoreRegistry';
@@ -194,8 +195,9 @@ export const useAuthStore = create<AuthState>()(
                     authSessionGeneration: getAuthSessionGeneration(),
                     tokenAdoptedBeforeGenerationSync: false,
                 });
-            } catch {
-                if (!loadMeContextStillValid()) {
+            } catch (e) {
+                // If this tab was out of date, catching up has already started another loadMe().
+                if (!loadMeContextStillValid() || e instanceof AuthSessionStaleError) {
                     return;
                 }
                 // If loadMe fails (token expired), we leave it to the axios interceptor
@@ -240,7 +242,8 @@ export const useAuthStore = create<AuthState>()(
         },
 
         refreshSession: async (staleAccessToken?: string | null) => {
-            const authGeneration = getAuthSessionGeneration();
+            // The session on screen, not the one in storage, which another tab may have replaced.
+            const authGeneration = get().authSessionGeneration;
             try {
                 const outcome = await obtainAccessToken(staleAccessToken ?? null, authGeneration);
 
@@ -322,3 +325,8 @@ export const useAuthStore = create<AuthState>()(
         },
     })
 );
+
+registerTabSession({
+    getGeneration: () => useAuthStore.getState().authSessionGeneration,
+    resync: () => useAuthStore.getState().syncAuthTokenFromStorage(),
+});

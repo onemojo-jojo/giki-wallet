@@ -43,6 +43,33 @@ export class AuthSessionStaleError extends Error {
     }
 }
 
+type TabSession = {
+    /** Session whose user this tab is showing. */
+    getGeneration: () => AuthSessionGeneration;
+    /** Makes this tab show the session in shared storage. */
+    resync: () => void;
+};
+
+let tabSession: TabSession | null = null;
+
+/** Called by the auth store, which this module and Axios cannot import without a cycle. */
+export function registerTabSession(session: TabSession): void {
+    tabSession = session;
+}
+
+/**
+ * Returns the session this tab is showing. Another tab may already have switched accounts in
+ * shared storage before this tab handles the `storage` event. An action started here was then
+ * meant for the previous user, so this makes the tab catch up and throws.
+ */
+export function requireCurrentTabSession(): AuthSessionGeneration {
+    if (tabSession && !isAuthSessionGenerationCurrent(tabSession.getGeneration())) {
+        tabSession.resync();
+        throw new AuthSessionStaleError();
+    }
+    return getAuthSessionGeneration();
+}
+
 /**
  * Persist access token only if authGeneration still matches. Pre- and post-check
  * the shared generation id (not atomic across tabs alone); if another tab bumps

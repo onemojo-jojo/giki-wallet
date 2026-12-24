@@ -735,6 +735,100 @@ describe('two tabs sharing one refresh cookie', () => {
     });
 });
 
+// Storage events reach other tabs late, and never in these tests, so a tab keeps showing the
+// previous user until something makes it catch up.
+describe('a tab that has not noticed an account switch in another tab', () => {
+    let stale: Tab;
+    let other: Tab;
+
+    beforeEach(async () => {
+        setWebLocks(createWebLocks());
+        stale = await tabSignedInAsA();
+        stale.transport.setState({ activeHolds: [{ id: 'hold-of-A' } as never] });
+        other = await openTab();
+    });
+
+    it("does not release B's holds, and catches up without replaying the action", async () => {
+        await other.signIn('B');
+        expect(stale.auth.getState().user?.id).toBe('A');
+
+        await expect(stale.transport.getState().releaseAllHolds()).resolves.toBe(false);
+        await settle();
+
+        expect(server.count(`delete ${HOLDS}`)).toBe(0);
+        expect(server.holds.B).toBe(2);
+        expect(stale.auth.getState()).toMatchObject({ user: { id: 'B' }, initialized: true });
+        expect(stale.transport.getState().activeHolds).toEqual([]);
+
+        // Once the tab shows B, its actions work again.
+        expect(servedAs(await stale.api.get('/wallet'))).toBe('B');
+    });
+
+    it('sends nothing for a user who signed out in the other tab', async () => {
+        other.signOut();
+        await expect(stale.api.delete(HOLDS)).rejects.toMatchObject({ name: 'AuthSessionStaleError' });
+        await settle();
+
+        expect(server.count(`delete ${HOLDS}`)).toBe(0);
+        expect(stale.auth.getState()).toMatchObject({ user: null, token: null, initialized: true });
+    });
+
+    it("does not adopt B's token while it still shows A", async () => {
+        const tokenOfA = stale.auth.getState().token;
+        await other.signIn('B');
+
+        await expect(stale.auth.getState().refreshSession(tokenOfA)).rejects.toMatchObject({
+            name: 'AuthSessionStaleError',
+        });
+
+        expect(stale.auth.getState()).toMatchObject({ user: { id: 'A' }, token: tokenOfA });
+        expect(server.count('post /auth/refresh')).toBe(0);
+        await expect(stale.transport.getState().releaseAllHolds()).resolves.toBe(false);
+        expect(server.count(`delete ${HOLDS}`)).toBe(0);
+    });
+
+    it('can still sign in', async () => {
+        await other.signIn('B');
+        await stale.signIn('A');
+
+        expect(stale.auth.getState().user?.id).toBe('A');
+        expect(servedAs(await stale.api.get('/wallet'))).toBe('A');
+    });
+
+    it('still acts for A when the other tab only refreshed the token', async () => {
+        const tokenOfA = stale.auth.getState().token;
+        other.expireToken();
+        await other.api.get('/wallet');
+        expect(localStorage.getItem('auth_token')).not.toBe(tokenOfA);
+        expect(stale.auth.getState().token).toBe(tokenOfA);
+
+        await expect(stale.transport.getState().releaseAllHolds()).resolves.toBe(true);
+
+        expect(server.count(`delete ${HOLDS}`)).toBe(1);
+        expect(server.holds).toEqual({ A: 0, B: 2 });
+        expect(server.count('post /auth/refresh')).toBe(1);
+        expect(stale.auth.getState().user?.id).toBe('A');
+    });
+
+    it('starts up as B when the switch happens before its profile is requested', async () => {
+        const starting = other;
+        await stale.signIn('B');
+        const startedWithoutUser = vi.fn();
+        starting.auth.subscribe((state) => {
+            if (state.initialized && !state.user) startedWithoutUser();
+        });
+        const profileOfB = server.gate('/auth/me');
+        await starting.auth.getState().loadMe();
+        await profileOfB.arrived;
+        expect(starting.auth.getState().initialized).toBe(false);
+        profileOfB.open();
+        await settle();
+
+        expect(startedWithoutUser).not.toHaveBeenCalled();
+        expect(starting.auth.getState()).toMatchObject({ user: { id: 'B' }, initialized: true });
+    });
+});
+
 describe('profile after a refresh', () => {
     const blankProfile = { id: '00000000-0000-0000-0000-000000000000', name: '', email: '', user_type: '' };
 

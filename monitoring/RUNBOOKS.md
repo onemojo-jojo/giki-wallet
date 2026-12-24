@@ -119,6 +119,130 @@ Hold, confirm or cancel requests return 5xx. Full trips and validation errors ar
 
 **Possible false alarm:** Three unrelated errors in five minutes.
 
+## PaymentCredentialsRejected
+
+**Owner:** Backend, with Finance
+
+JazzCash answered with a code for wrong merchant details or a request it does not allow (101, 110, 111 or 115). This is what a changed password or integrity salt looks like, as in December.
+
+1. Ask Finance whether JazzCash sent new credentials. Exchange them privately, never in Discord.
+2. Turn on the JazzCash outage banner in the admin settings. It stops new top-ups.
+3. Update the credentials on the server, restart the backend, then turn the banner off.
+4. Afterwards, compare the affected period with JazzCash's settlement report.
+
+**Recovered when:** A top-up succeeds. The alert clears up to an hour later.
+
+**Possible false alarm:** JazzCash refusing single transactions with code 111.
+
+## PaymentGatewayFailing
+
+**Owner:** Backend
+
+Over half of wallet top-ups got a timeout, an error, an unreadable or badly signed answer, or a code we do not know.
+
+1. Prometheus: `sum by (result) (increase(giki_payment_gateway_requests_total{operation="mwallet"}[1h]))` shows the kind of failure.
+2. `docker logs --since 1h giki_wallet_backend 2>&1 | grep 'response diagnostic'` describes the answers without customer data.
+3. If it lasts, turn on the JazzCash outage banner and contact JazzCash.
+4. **Do not tell customers that they were not charged,** and do not mark payments as failed by hand. The payment may have gone through.
+
+**Recovered when:** Most new top-ups get a normal answer.
+
+**Possible false alarm:** A few failures at a quiet time.
+
+## PaymentInquiryFailing
+
+**Owner:** Backend
+
+Over half of status checks fail. Top-ups are credited only after a status check, so paid ones wait.
+
+1. Prometheus: `sum by (result) (increase(giki_payment_gateway_requests_total{operation="inquiry"}[1h]))`.
+2. `missing_hash` or `invalid_hash` can mean a changed integrity salt: follow PaymentCredentialsRejected.
+3. Otherwise contact JazzCash. The backend keeps retrying, so nothing has to be entered by hand.
+
+**Recovered when:** Status checks work again and `giki_payment_pending{age="10m_to_24h"}` falls.
+
+**Possible false alarm:** One payment checked repeatedly at a quiet time.
+
+## WalletTopUpsNotSucceeding
+
+**Owner:** Backend
+
+Five different students have tried a wallet top-up at least 10 minutes ago and none has worked since the last success. It works at any traffic level and does not depend on the cause.
+
+1. Check for another payment alert and start there.
+2. Look at the gateway transactions page in the admin panel for what the failures have in common.
+3. Check that the backend runs the expected version: `giki_backend_build_info`.
+
+**Recovered when:** One wallet top-up succeeds. It keeps firing while top-ups are paused, because no new one can succeed.
+
+**Possible false alarm:** Five students in a row who never confirmed on their phone.
+
+## CardTopUpsNotSucceeding
+
+**Owner:** Backend
+
+Eight different students have started a card top-up since the last one that worked. Cards are entered on JazzCash's page, so the backend cannot see why.
+
+1. Prometheus: `sum by (result) (increase(giki_payment_gateway_requests_total{operation="card_callback"}[1d]))`. No callbacks at all means that JazzCash is not sending students back to us. The callback address is public, so treat these counts as a hint only.
+2. Check the return URL and merchant settings with JazzCash.
+
+**Recovered when:** One card top-up succeeds.
+
+**Possible false alarm:** Students who opened the payment page and left. Raise the threshold if this is common.
+
+## PaymentNotCredited
+
+**Owner:** Backend, with Finance
+
+JazzCash confirmed a payment, but the customer's wallet has no deposit. The backend retries by itself; this alert means that the retries are not working.
+
+1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep payment-integrity` gives the reason.
+2. Check that background jobs are running: *Worker status* in the admin panel.
+3. Do not edit the ledger or the payment by hand. Fix the cause and let the retry add the credit, or it may be credited twice.
+
+**Recovered when:** `sum(giki_payment_uncredited)` is 0.
+
+**Possible false alarm:** None known. It also covers successful payments of the last 90 days, so old cases appear when monitoring is first installed.
+
+## PaymentCreditedNotSuccess
+
+**Owner:** Backend, with Finance
+
+A top-up has a wallet deposit, but its payment record is not SUCCESS. The customer has the money; reports are wrong.
+
+1. An authorized person finds the records with a read-only query on `gateway_transactions` and `transactions` (type `JAZZCASH_DEPOSIT`). Keep the results out of Discord and GitHub.
+2. Compare them with JazzCash's settlement report before any correction.
+
+**Recovered when:** `giki_payment_credited_not_success` is 0, or the record is over 90 days old.
+
+**Possible false alarm:** Old records from before payment fix #89. If Finance has reviewed them, add a silence with an end date.
+
+## PaymentsStuckPending
+
+**Owner:** Backend
+
+Wallet top-ups should get a result within minutes, but at least five have waited longer than 10.
+
+1. Check whether PaymentInquiryFailing is firing.
+2. If not, the background checks may have stopped: look at *Worker status* in the admin panel.
+
+**Recovered when:** Fewer than five are waiting.
+
+**Possible false alarm:** A busy period in which many students leave the prompt on their phone unanswered.
+
+## PaymentMetricsStale
+
+**Owner:** Backend
+
+The backend reads payment records once a minute for monitoring, and that has stopped working. Payments are not affected.
+
+1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep 'PAYMENT METRICS'` gives the reason.
+2. A statement timeout means that the queries became too slow or something locks the payment table.
+
+**Recovered when:** `giki_payment_state_refresh_timestamp_seconds` is under two minutes old.
+
+**Possible false alarm:** None known.
+
 ## DatabasePoolExhausted
 
 **Owner:** Backend

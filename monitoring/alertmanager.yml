@@ -23,13 +23,19 @@ inhibit_rules:
   - source_matchers: [alertname="BackendDown"]
     target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|BookingServerErrors|Database.*"]
   - source_matchers: [alertname="PostgreSQLDown"]
-    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|BookingServerErrors|Database.*|PostgreSQLConnectionPressure"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|BookingServerErrors|Database.*|PostgreSQLConnectionPressure|PaymentMetricsStale"]
   - source_matchers: [alertname="DatabasePoolExhausted"]
     target_matchers: [alertname=~"BackendNotReady|DatabaseConnectionPressure|DatabasePoolWaiting"]
   - source_matchers: [alertname="FrontendUnavailable"]
     target_matchers: [alertname="BackendNotReady"]
   - source_matchers: [alertname="TLSCertificateExpiryCritical"]
     target_matchers: [alertname="TLSCertificateExpiring"]
+
+  # The cause is known, so its effects do not need their own alerts.
+  - source_matchers: [alertname="PaymentCredentialsRejected"]
+    target_matchers: [alertname=~"PaymentGatewayFailing|PaymentInquiryFailing|PaymentsStuckPending|WalletTopUpsNotSucceeding|CardTopUpsNotSucceeding"]
+  - source_matchers: [alertname="PaymentGatewayFailing"]
+    target_matchers: [alertname=~"PaymentsStuckPending|WalletTopUpsNotSucceeding"]
 
 receivers:
   - name: heartbeat

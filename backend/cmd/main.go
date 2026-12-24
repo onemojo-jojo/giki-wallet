@@ -125,6 +125,9 @@ func main() {
 
 	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler, githubHandler)
 	metrics := monitoring.New(pool)
+	metrics.Register(gateway.Collectors()...)
+	metrics.Register(payment.StateCollectors()...)
+	go payment.RunStateMetrics(ctx, cfg.Database.DbURL)
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)

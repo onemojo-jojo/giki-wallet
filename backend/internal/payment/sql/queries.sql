@@ -3,7 +3,9 @@ INSERT INTO giki_wallet.gateway_transactions(user_id, idempotency_key, bill_ref_
 VALUES ($1, $2,$3,$4, $5, $6, $7)
 RETURNING *;
 
--- name: UpdateGatewayTransactionStatus :exec
+-- name: UpdateGatewayTransactionStatus :execrows
+-- Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
+-- callers must treat 0 rows as a refused write.
 UPDATE giki_wallet.gateway_transactions 
 SET status = sqlc.arg('status')::current_status, 
     gateway_message = sqlc.narg('gateway_message'), 
@@ -11,7 +13,24 @@ SET status = sqlc.arg('status')::current_status,
     gateway_rrn = sqlc.narg('gateway_rrn'),
     raw_response = sqlc.narg('raw_response'),
     updated_at = NOW()
-WHERE txn_ref_no = sqlc.arg('txn_ref_no');
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND (
+    sqlc.arg('status')::current_status = 'SUCCESS'
+    OR (status <> 'SUCCESS' AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING')
+  );
+
+-- name: MarkGatewayPaidCreditPending :execrows
+-- Records that the gateway confirmed the payment although the wallet credit rolled back.
+-- PENDING keeps the row in the stale sweep, including when it was FAILED before.
+UPDATE giki_wallet.gateway_transactions
+SET status = 'PENDING',
+    gateway_message = 'Payment confirmed by the gateway; wallet credit pending',
+    gateway_status_code = 'PAID_CREDIT_PENDING',
+    gateway_rrn = sqlc.narg('gateway_rrn'),
+    raw_response = sqlc.narg('raw_response'),
+    updated_at = NOW()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND status <> 'SUCCESS';
 
 
 
@@ -26,12 +45,19 @@ WHERE idempotency_key = $1;
 SELECT * FROM giki_wallet.gateway_transactions
 WHERE user_id = $1
     AND status IN ('PENDING', 'UNKNOWN')
+-- A paid but uncredited top-up comes first: it must block a new charge.
+ORDER BY (gateway_status_code IS NOT DISTINCT FROM 'PAID_CREDIT_PENDING') DESC, created_at DESC
 LIMIT 1;    
 
 -- name: GetTransactionByTxnRefNo :one
 
 SELECT * from giki_wallet.gateway_transactions
 WHERE txn_ref_no = $1;
+
+-- name: GetTransactionByTxnRefNoForUpdate :one
+SELECT * FROM giki_wallet.gateway_transactions
+WHERE txn_ref_no = $1
+FOR UPDATE;
 
 --- update polling status
 
@@ -110,14 +136,6 @@ WHERE
 ORDER BY gt.created_at DESC
 LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
 
--- name: ForceUpdateGatewayTransactionStatus :one
-UPDATE giki_wallet.gateway_transactions
-SET status = sqlc.arg('status')::current_status
-WHERE txn_ref_no = sqlc.arg('txn_ref_no')
-RETURNING *;
-
-
-
 -- name: GetGatewayTransactionsForExport :many
 SELECT 
     gt.txn_ref_no,
@@ -179,29 +197,40 @@ JOIN giki_wallet.users u ON gt.user_id = u.id
 WHERE gt.txn_ref_no = $1;
 
 -- name: GetStalePendingTransactions :many
--- Fetch PENDING/UNKNOWN transactions between 3 minutes and 24 hours old,
--- not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
+-- Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled,
+-- and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
+-- only a definitive gateway result may end recovery. After 24 hours a transaction is
+-- retried at most every 6 hours so abandoned payments do not flood the gateway.
 SELECT gt.* FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
   AND gt.is_polling = FALSE
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
-  AND gt.created_at > NOW() - INTERVAL '24 hours'
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.jobs j
+    WHERE j.job_type = 'RECONCILE_PAYMENT'
+      AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
+      AND (
+        j.status = 'PENDING'
+        OR (gt.created_at < NOW() - INTERVAL '24 hours' AND j.created_at > NOW() - INTERVAL '6 hours')
+      )
+  )
+ORDER BY gt.created_at ASC;
+
+-- name: GetSuccessfulGatewayMissingDepositRefNos :many
+-- SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
+SELECT gt.txn_ref_no
+FROM giki_wallet.gateway_transactions gt
+WHERE gt.status = 'SUCCESS'
+  AND gt.created_at > NOW() - INTERVAL '90 days'
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.transactions t
+    WHERE t.type = 'JAZZCASH_DEPOSIT' AND t.reference_id = gt.txn_ref_no
+  )
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
     WHERE j.job_type = 'RECONCILE_PAYMENT'
       AND j.status = 'PENDING'
       AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
   )
-ORDER BY gt.created_at ASC;
-
--- name: AutoFailStalePendingTransactions :exec
--- Mark transactions older than 24 hours that are still PENDING/UNKNOWN as FAILED.
--- These are permanently abandoned payments that will never resolve.
-UPDATE giki_wallet.gateway_transactions
-SET status = 'FAILED',
-    gateway_message = 'Automatically failed: payment abandoned after 24 hours',
-    gateway_status_code = 'AUTO_FAILED',
-    updated_at = NOW()
-WHERE status IN ('PENDING', 'UNKNOWN')
-  AND is_polling = FALSE
-  AND created_at < NOW() - INTERVAL '24 hours';
+ORDER BY gt.created_at ASC
+LIMIT 200;

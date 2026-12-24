@@ -12,30 +12,37 @@ import (
 )
 
 type Querier interface {
-	// Mark transactions older than 24 hours that are still PENDING/UNKNOWN as FAILED.
-	// These are permanently abandoned payments that will never resolve.
-	AutoFailStalePendingTransactions(ctx context.Context) error
 	ClearPollingStatus(ctx context.Context, txnRefNo string) error
 	// =============================================================================
 	// AUDIT LOG QUERIES
 	// =============================================================================
 	CreateAuditLog(ctx context.Context, arg CreateAuditLogParams) (GikiWalletPaymentAuditLog, error)
 	CreateGatewayTransaction(ctx context.Context, arg CreateGatewayTransactionParams) (GikiWalletGatewayTransaction, error)
-	ForceUpdateGatewayTransactionStatus(ctx context.Context, arg ForceUpdateGatewayTransactionStatusParams) (GikiWalletGatewayTransaction, error)
 	GetAuditLogsByTxn(ctx context.Context, txnRefNo pgtype.Text) ([]GikiWalletPaymentAuditLog, error)
 	GetByIdempotencyKey(ctx context.Context, idempotencyKey uuid.UUID) (GikiWalletGatewayTransaction, error)
 	GetGatewayTransactionByRefDetailed(ctx context.Context, txnRefNo string) (GetGatewayTransactionByRefDetailedRow, error)
 	GetGatewayTransactions(ctx context.Context, arg GetGatewayTransactionsParams) ([]GetGatewayTransactionsRow, error)
 	GetGatewayTransactionsForExport(ctx context.Context, arg GetGatewayTransactionsForExportParams) ([]GetGatewayTransactionsForExportRow, error)
+	// A paid but uncredited top-up comes first: it must block a new charge.
 	GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error)
-	// Fetch PENDING/UNKNOWN transactions between 3 minutes and 24 hours old,
-	// not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
+	// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled,
+	// and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
+	// only a definitive gateway result may end recovery. After 24 hours a transaction is
+	// retried at most every 6 hours so abandoned payments do not flood the gateway.
 	GetStalePendingTransactions(ctx context.Context) ([]GikiWalletGatewayTransaction, error)
+	// SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
+	GetSuccessfulGatewayMissingDepositRefNos(ctx context.Context) ([]string, error)
 	GetTransactionByTxnRefNo(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error)
+	GetTransactionByTxnRefNoForUpdate(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error)
 	GetUnprocessedAudits(ctx context.Context, arg GetUnprocessedAuditsParams) ([]GikiWalletPaymentAuditLog, error)
 	MarkAuditFailed(ctx context.Context, arg MarkAuditFailedParams) error
 	MarkAuditProcessed(ctx context.Context, id uuid.UUID) error
-	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) error
+	// Records that the gateway confirmed the payment although the wallet credit rolled back.
+	// PENDING keeps the row in the stale sweep, including when it was FAILED before.
+	MarkGatewayPaidCreditPending(ctx context.Context, arg MarkGatewayPaidCreditPendingParams) (int64, error)
+	// Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
+	// callers must treat 0 rows as a refused write.
+	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error)
 	//- update polling status
 	UpdatePollingStatus(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error)
 }

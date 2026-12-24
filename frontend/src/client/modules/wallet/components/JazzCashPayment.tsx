@@ -66,6 +66,18 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
         );
     }
 
+    if (status === 'crediting') {
+        return (
+            <div role="status" className="bg-white p-8 rounded-3xl shadow-2xl border border-yellow-100 max-w-sm mx-auto text-center animate-in fade-in">
+                <div className="w-20 h-20 bg-yellow-50 rounded-full flex items-center justify-center mx-auto mb-6">
+                    <Clock className="w-12 h-12 text-yellow-500 animate-pulse" />
+                </div>
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">Payment Received</h2>
+                <p className="text-gray-500 font-medium">Your wallet will be credited shortly. Please do not pay again.</p>
+            </div>
+        );
+    }
+
     if (status === 'failed') {
         return (
             <div className="bg-white p-8 rounded-3xl shadow-2xl border border-red-100 max-w-sm mx-auto text-center animate-in fade-in slide-in-from-bottom-4">

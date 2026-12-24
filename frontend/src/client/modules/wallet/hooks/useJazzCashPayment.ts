@@ -1,13 +1,46 @@
-import { useEffect, useCallback, useRef, useMemo } from 'react';
-import { useWalletModuleStore, PaymentFlowStatus } from '../store';
-import { topUp, getTransactionStatus } from '../api';
-import { getErrorMessage } from '@/lib/errors';
+import { useEffect, useCallback, useMemo } from 'react';
+import { isPaymentInProgress, useWalletModuleStore } from '../store';
+import { topUp, getTransactionStatus, getTransactionStatusByKey, type TopUpResult } from '../api';
+import { extractAPIError, getErrorMessage, PaymentErrorCode } from '@/lib/errors';
 import { TopUpRequest } from '../types';
+import { topUpRequestSchema } from '../validators';
 
 export const JAZZCASH_PAYMENT_TIMEOUT_SECONDS = 180;
 const JAZZCASH_URGENT_PHASE_SECONDS = 60;
 const POLL_INTERVAL_MS = 1000;
-const CREDITING_POLL_INTERVAL_MS = 10000;
+const SLOW_POLL_INTERVAL_MS = 10000;
+// The first lookup can run before a request that is still in transit has been recorded.
+const NOT_FOUND_LOOKUPS = 2;
+const NOT_FOUND_MESSAGE = 'We could not find this payment, so it was not started. Please try again.';
+
+// Only a refusal proves that nothing was charged. A lost response, a timeout or a server
+// error can all follow a payment that went through.
+const isDefinitiveRefusal = (error: unknown) => {
+    const { code, statusCode } = extractAPIError(error);
+    return code === PaymentErrorCode.TOPUPS_UNAVAILABLE
+        || (statusCode >= 400 && statusCode < 500 && statusCode !== 408);
+};
+
+const failPayment = (message: string) => {
+    const { setStatus, setErrorMessage } = useWalletModuleStore.getState();
+    setErrorMessage(message);
+    setStatus('failed');
+};
+
+// PENDING and UNKNOWN both leave the payment open.
+const applyResult = (result: TopUpResult) => {
+    const { txnRefNo, setStatus, setTxnRefNo, fetchBalance } = useWalletModuleStore.getState();
+    if (result.status === 'SUCCESS') {
+        setStatus('success');
+        fetchBalance();
+    } else if (result.status === 'FAILED') {
+        failPayment(result.message || 'Transaction failed');
+    } else {
+        if (result.txn_ref_no && result.txn_ref_no !== txnRefNo) setTxnRefNo(result.txn_ref_no);
+        if (result.credit_pending) setStatus('crediting');
+        else if (!result.txn_ref_no) setStatus('confirming');
+    }
+};
 
 export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast6: string) => {
 
@@ -15,20 +48,15 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         formData,
         status,
         timeLeft,
+        approvalDeadline,
         txnRefNo,
         errorMessage,
         setStatus,
         setTimeLeft,
-        setTxnRefNo,
+        setApprovalDeadline,
         setErrorMessage,
-        fetchBalance,
         resetPaymentState: reset
     } = useWalletModuleStore();
-
-    const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
-    const pollTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-    const abortControllerRef = useRef<AbortController | null>(null);
-    const isActive = useRef(false);
 
     // --- Derived State for UI ---
 
@@ -49,160 +77,113 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         }
     }, [status, isUrgentPhase]);
 
+    const initiatePayment = useCallback(async () => {
+        if (isPaymentInProgress(useWalletModuleStore.getState().status)) return;
 
-    const clearAllTimers = useCallback(() => {
-        if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-        if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-        timerIntervalRef.current = null;
-        pollTimeoutRef.current = null;
-
-        if (abortControllerRef.current) {
-            abortControllerRef.current.abort();
-            abortControllerRef.current = null;
-        }
-    }, []);
-
-    const handleSuccess = useCallback(() => {
-        clearAllTimers();
-        setStatus('success');
-        fetchBalance();
-    }, [clearAllTimers, setStatus, fetchBalance]);
-
-    const handleFailure = useCallback((msg: string) => {
-        if (msg === 'canceled' || msg === 'Canceled') return;
-
-        clearAllTimers();
-        setStatus('failed');
-        setErrorMessage(msg);
-    }, [clearAllTimers, setStatus, setErrorMessage]);
-
-    // Paid but not credited yet: stop the countdown so it never asks the user to pay again.
-    const handleCreditPending = useCallback(() => {
-        if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-        timerIntervalRef.current = null;
-        setStatus('crediting');
-    }, [setStatus]);
-
-    const pollOnce = useCallback(async (currentTxnRefNo: string) => {
-        try {
-            const result = await getTransactionStatus(currentTxnRefNo);
-            if (result.status === 'SUCCESS') handleSuccess();
-            else if (result.credit_pending) handleCreditPending();
-            else if (result.status === 'FAILED') handleFailure(result.message || "Transaction failed");
-        } catch (err) {
-            // Silently ignore poll errors, wait for next cycle
-        }
-    }, [handleSuccess, handleFailure, handleCreditPending]);
-
-    const startPolling = useCallback(() => {
-        if (pollTimeoutRef.current) return;
-
-        const tick = async () => {
-            pollTimeoutRef.current = null;
-
-            const { status: currentStatus, txnRefNo: currentTxnRefNo } = useWalletModuleStore.getState();
-            if ((currentStatus !== 'processing' && currentStatus !== 'crediting') || !currentTxnRefNo) return;
-
-            await pollOnce(currentTxnRefNo);
-
-            // Polling was restarted while this request was in flight.
-            if (pollTimeoutRef.current) return;
-
-            const { status: nextStatus, txnRefNo: nextTxnRefNo } = useWalletModuleStore.getState();
-            if ((nextStatus === 'processing' || nextStatus === 'crediting') && nextTxnRefNo) {
-                pollTimeoutRef.current = setTimeout(tick, nextStatus === 'crediting' ? CREDITING_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
-            }
+        const request: TopUpRequest = {
+            idempotency_key: formData.idempotency_key,
+            amount: parseFloat(formData.amount),
+            method: formData.method,
+            phone_number: formData.mobile_number,
+            cnic_last6: formData.cnic_last_six,
         };
-
-        const { status: startStatus } = useWalletModuleStore.getState();
-        pollTimeoutRef.current = setTimeout(tick, startStatus === 'crediting' ? CREDITING_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
-    }, [pollOnce]);
-
-    const initiatePayment = async () => {
-        if (isActive.current) return;
-
-        abortControllerRef.current = new AbortController();
-        isActive.current = true;
-
         reset();
 
+        // Checked before sending, so that any later parse error means a bad response.
+        const validation = topUpRequestSchema.safeParse(request);
+        if (!validation.success) {
+            failPayment(getErrorMessage(validation.error));
+            return;
+        }
+
         // IMMEDIATELY show the "Payment Request Sent" state
+        setTimeLeft(JAZZCASH_PAYMENT_TIMEOUT_SECONDS);
+        setApprovalDeadline(Date.now() + JAZZCASH_PAYMENT_TIMEOUT_SECONDS * 1000);
         setStatus('processing');
 
-        setTimeLeft(JAZZCASH_PAYMENT_TIMEOUT_SECONDS);
-
-        // Start countdown immediately
-        timerIntervalRef.current = setInterval(() => {
-            setTimeLeft((prev: number) => {
-                if (prev <= 1) {
-                    handleFailure("Payment timed out. Please try again.");
-                    return 0;
-                }
-                return prev - 1;
-            });
-        }, 1000);
+        // The request outlives this page: leaving must not cancel a payment midway.
+        // The key changes only when another account signs in, and then the result is not theirs.
+        const isCurrent = () =>
+            useWalletModuleStore.getState().formData.idempotency_key === request.idempotency_key;
 
         try {
-            const request: TopUpRequest = {
-                idempotency_key: formData.idempotency_key,
-                amount: parseFloat(formData.amount),
-                method: formData.method,
-                phone_number: formData.mobile_number,
-                cnic_last6: formData.cnic_last_six,
-            };
+            const result = await topUp(request);
+            if (!isCurrent()) return;
 
-            // This awaits the initial API response (the "res" you mentioned)
-            const result = await topUp(request, abortControllerRef.current.signal);
-
-            if (result.status === 'SUCCESS') {
-                handleSuccess();
-            } else if (result.redirect) {
+            if (result.redirect && result.status !== 'SUCCESS') {
                 const url = result.redirect.startsWith('/') ? window.location.origin + result.redirect : result.redirect;
                 window.location.assign(url);
-            } else if (result.credit_pending) {
-                setTxnRefNo(result.txn_ref_no);
-                handleCreditPending();
-            } else if (result.status === 'PENDING') {
-                setTxnRefNo(result.txn_ref_no || null);
-                // Even if this returns quickly (e.g., in 2s), the timer is still at ~98s.
-                // The UI will continue showing "Request sent" until the timer naturally hits 60s.
-                startPolling();
-            } else {
-                handleFailure(result.message || "Initiation failed");
-            }
-        } catch (err: any) {
-            if (err.code === 'ERR_CANCELED' || err.name === 'CanceledError') {
                 return;
             }
-            handleFailure(getErrorMessage(err));
-        } finally {
-            isActive.current = false;
-        }
-    };
-
-    // Keep following a paid top-up, including after leaving this page and coming back.
-    useEffect(() => {
-        if (status === 'crediting') startPolling();
-    }, [status, startPolling]);
-
-    // Auto-Wake on visibility change
-    useEffect(() => {
-        const handleVisibilityChange = () => {
-            if (document.visibilityState === 'visible' && status === 'processing') {
-                startPolling();
+            applyResult(result);
+        } catch (err: unknown) {
+            if (!isCurrent()) return;
+            if (isDefinitiveRefusal(err)) {
+                failPayment(getErrorMessage(err));
+                return;
             }
-        };
-        document.addEventListener('visibilitychange', handleVisibilityChange);
-        return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }, [status, startPolling]);
+            // Shown only if the backend turns out to have no record of the payment.
+            if (extractAPIError(err).statusCode >= 500) setErrorMessage(getErrorMessage(err));
+            setStatus('confirming');
+        }
+    }, [formData, reset, setApprovalDeadline, setErrorMessage, setStatus, setTimeLeft]);
 
+    // Countdown. The deadline is absolute, so time spent away from this page counts.
     useEffect(() => {
-        return () => clearAllTimers();
-    }, [clearAllTimers]);
+        if (status !== 'processing') return;
+
+        const tick = () => {
+            const left = Math.max(0, Math.ceil((approvalDeadline - Date.now()) / 1000));
+            setTimeLeft(left);
+            // The approval window is over, but the payment may still have gone through.
+            if (left === 0) setStatus('confirming');
+        };
+        tick();
+        const interval = setInterval(tick, 1000);
+        return () => clearInterval(interval);
+    }, [status, approvalDeadline, setStatus, setTimeLeft]);
+
+    // The only polling loop. It follows the store, so it resumes after returning to this page.
+    // Without a reference, 'processing' means the first request is still running.
+    useEffect(() => {
+        if (!isPaymentInProgress(status) || (!txnRefNo && status !== 'confirming')) return;
+
+        const interval = status === 'processing' ? POLL_INTERVAL_MS : SLOW_POLL_INTERVAL_MS;
+        let stopped = false;
+        let notFound = 0;
+
+        const poll = async () => {
+            try {
+                const result = txnRefNo
+                    ? await getTransactionStatus(txnRefNo)
+                    : await getTransactionStatusByKey(useWalletModuleStore.getState().formData.idempotency_key);
+                if (stopped) return;
+                applyResult(result);
+            } catch (err) {
+                if (stopped) return;
+                if (!txnRefNo && extractAPIError(err).code === PaymentErrorCode.TRANSACTION_NOT_FOUND) {
+                    notFound += 1;
+                    if (notFound >= NOT_FOUND_LOOKUPS) {
+                        failPayment(useWalletModuleStore.getState().errorMessage || NOT_FOUND_MESSAGE);
+                        return;
+                    }
+                }
+                // Otherwise ignore poll errors, wait for next cycle
+            }
+            timer = setTimeout(poll, interval);
+        };
+
+        let timer = setTimeout(poll, txnRefNo ? interval : 0);
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+        };
+    }, [status, txnRefNo]);
 
     return {
         status,
         timeLeft,
+        txnRefNo,
         errorMessage,
         initiatePayment,
         reset,

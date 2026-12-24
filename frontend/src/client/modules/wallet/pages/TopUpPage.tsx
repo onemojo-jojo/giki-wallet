@@ -12,7 +12,7 @@ import { TopUpRequest } from '../types';
 import JazzCashPayment from '../components/JazzCashPayment';
 import { JazzCashDownBanner } from '../components/JazzCashDownBanner';
 import { useJazzCashDown } from '../hooks/useJazzCashDown';
-import { useWalletModuleStore } from '../store';
+import { isPaymentInProgress, useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
 
@@ -60,9 +60,9 @@ const TopUpPage = () => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Initialize form data on page load
+    // Initialize form data on page load, unless a payment still depends on it
     useEffect(() => {
-        resetFormData();
+        if (!isPaymentInProgress(useWalletModuleStore.getState().status)) resetFormData();
     }, [resetFormData]);
 
     // Scroll to top on page load (fixes mobile auto-scroll issue)
@@ -130,6 +130,7 @@ const TopUpPage = () => {
             {isJazzCashDown && <JazzCashDownBanner />}
 
             {(!isJazzCashDown || hasStartedPayment) && <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
+                <fieldset disabled={isPaymentInProgress(status)} className="min-w-0">
                 {/* Payment Method Selection */}
                 {!isJazzCashDown && <PaymentMethodSelector
                     paymentMethod={formData.method === 'MWALLET' ? 'jazzcash' : 'card'}
@@ -176,6 +177,7 @@ const TopUpPage = () => {
                         </>
                     )}
                 </div>}
+                </fieldset>
 
                 {/* Payment Content */}
                 {formData.method === 'MWALLET' ? (

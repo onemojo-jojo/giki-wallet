@@ -104,6 +104,7 @@ func (s *Server) MountRoutes() {
 			r.Use(s.Auth.Authenticate)
 			r.Post("/topup", s.Payment.TopUp)
 			r.Get("/status/{txnRefNo}", s.Payment.CheckStatus)
+			r.Get("/status/key/{idempotencyKey}", s.Payment.CheckStatusByKey)
 			r.Get("/limit", s.Config.GetMaxTopUpLimit)
 			r.Get("/jazzcash-banner", s.Config.GetJazzCashBanner)
 		})

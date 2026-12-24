@@ -1,0 +1,225 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { MemoryRouter } from "react-router-dom"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { AxiosError, type InternalAxiosRequestConfig } from "axios"
+import { apiClient } from "@/lib/axios"
+import { useAuthStore, type AuthUser } from "@/shared/stores/authStore"
+import { useWalletModuleStore } from "../store"
+import TopUpPage from "./TopUpPage"
+
+// These run through the real HTTP client. The adapter answers every request, so nothing
+// reaches the network.
+type Reply = (config: InternalAxiosRequestConfig) => Promise<unknown>
+
+const ok = (data: unknown): Reply => async (config) =>
+    ({ data: { success: true, data, meta: {} }, status: 200, statusText: "", headers: {}, config })
+const networkError: Reply = async (config) => {
+    throw new AxiosError("Network Error", "ERR_NETWORK", config)
+}
+const timeoutError: Reply = async (config) => {
+    throw new AxiosError("timeout exceeded", "ECONNABORTED", config)
+}
+const refused = (status: number, code: string): Reply => async (config) => {
+    const data = { success: false, error: { code, message: "raw" }, meta: {} }
+    throw new AxiosError("refused", "ERR_BAD_RESPONSE", config, null, { data, status, statusText: "", headers: {}, config })
+}
+const notFound = refused(404, "TRANSACTION_NOT_FOUND")
+const payment = (status: string, extra = {}) =>
+    ok({ id: "1", txn_ref_no: "T1", status, paymentMethod: "MWALLET", ...extra })
+
+let topUp: Reply, byKey: Reply, byRef: Reply
+let requests: InternalAxiosRequestConfig[]
+const sent = (path: string) => requests.filter(({ url }) => url!.startsWith(path))
+const lookups = () => sent("/payment/status/key/")
+const topUps = () => sent("/payment/topup")
+const sentKey = (index = 0) => JSON.parse(topUps()[index].data).idempotency_key
+
+const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+const open = async () => {
+    render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+            <MemoryRouter><TopUpPage /></MemoryRouter>
+        </QueryClientProvider>
+    )
+    await advance(0)
+}
+const pay = async () => {
+    await open()
+    fireEvent.change(screen.getByPlaceholderText("Enter amount"), { target: { value: "100" } })
+    fireEvent.change(screen.getByPlaceholderText("03XX-XXXXXXX"), { target: { value: "03001234567" } })
+    fireEvent.click(screen.getByRole("button", { name: "Pay with JazzCash" }))
+    await advance(0)
+}
+const tryAgain = () => screen.queryByRole("button", { name: "Try Again" })
+const expectConfirming = () => {
+    expect(screen.getByText("Confirming Your Payment")).toBeInTheDocument()
+    expect(screen.getByText(/Please do not pay again/)).toBeInTheDocument()
+    expect(tryAgain()).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Pay with JazzCash" })).not.toBeInTheDocument()
+}
+
+describe("top-up recovery over HTTP", () => {
+    const adapter = apiClient.defaults.adapter
+
+    beforeEach(() => {
+        vi.useFakeTimers()
+        vi.spyOn(console, "error").mockImplementation(() => {})
+        vi.spyOn(console, "warn").mockImplementation(() => {})
+        requests = []
+        byKey = byRef = payment("PENDING")
+        apiClient.defaults.adapter = (async (config: InternalAxiosRequestConfig) => {
+            requests.push(config)
+            const url = config.url!
+            if (url === "/payment/topup") return topUp(config)
+            if (url.startsWith("/payment/status/key/")) return byKey(config)
+            if (url === "/payment/status/T1") return byRef(config)
+            if (url === "/payment/limit") return ok({ max_limit_paisa: 80000 })(config)
+            if (url === "/payment/jazzcash-banner") return ok({ enabled: false })(config)
+            if (url === "/wallet/balance") return ok({ balance: 0, currency: "PKR" })(config)
+            throw new Error(`unexpected request to ${url}`)
+        }) as typeof adapter
+        useWalletModuleStore.getState().resetPaymentState()
+    })
+    afterEach(() => {
+        cleanup()
+        apiClient.defaults.adapter = adapter
+        vi.restoreAllMocks()
+        vi.useRealTimers()
+    })
+
+    it.each([
+        ["times out", timeoutError],
+        ["is lost to a network error", networkError],
+        ["is a gateway error", refused(502, "GATEWAY_UNAVAILABLE")],
+        ["is unreadable", ok({ unexpected: true })],
+    ])("finds the original payment when the first response %s", async (_, reply) => {
+        topUp = reply
+        await pay()
+        await advance(10 * 60_000)
+        expectConfirming()
+        expect(screen.getByText(/reference T1/)).toBeInTheDocument()
+        expect(lookups()[0].url).toBe(`/payment/status/key/${sentKey()}`)
+
+        byRef = payment("SUCCESS")
+        await advance(10_000)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(1)
+        expect(topUps()[0].timeout).toBe(95_000)
+    })
+
+    it("keeps looking while the connection is down", async () => {
+        topUp = byKey = networkError
+        await pay()
+        await advance(10 * 60_000)
+        expectConfirming()
+
+        byKey = payment("SUCCESS")
+        await advance(10_000)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(1)
+    })
+
+    it("offers a retry with the same key only after repeated lookups find nothing", async () => {
+        topUp = networkError
+        byKey = notFound
+        await pay()
+        expect(lookups()).toHaveLength(1)
+        expectConfirming()
+
+        await advance(10_000)
+        expect(screen.getByText(/could not find this payment/)).toBeInTheDocument()
+        expect(topUps()).toHaveLength(1)
+
+        topUp = payment("SUCCESS")
+        fireEvent.click(tryAgain()!)
+        fireEvent.click(screen.getByRole("button", { name: "Pay with JazzCash" }))
+        await advance(0)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(sentKey(1)).toBe(sentKey(0))
+    })
+
+    it("treats UNKNOWN as still open", async () => {
+        topUp = payment("UNKNOWN")
+        await pay()
+        expect(screen.getByText("Waiting for Approval...")).toBeInTheDocument()
+
+        byRef = payment("SUCCESS")
+        await advance(1_000)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+    })
+
+    it.each([
+        ["TOPUPS_UNAVAILABLE", 503, /JazzCash is currently down/],
+        ["INVALID_PHONE", 400, /valid phone number/],
+    ])("fails at once on %s, which charges nothing", async (code, status, message) => {
+        topUp = refused(status, code)
+        await pay()
+        expect(screen.getByText(message)).toBeInTheDocument()
+        expect(tryAgain()).toBeInTheDocument()
+        await advance(60_000)
+        expect(lookups()).toHaveLength(0)
+    })
+
+    it("recovers a response lost while the user was on another page", async () => {
+        let drop!: () => void
+        topUp = (config) => new Promise((_, reject) => { drop = () => reject(new AxiosError("Network Error", "ERR_NETWORK", config)) })
+        await pay()
+        cleanup()
+        drop()
+        await advance(10 * 60_000)
+        expect(topUps()[0].signal).toBeUndefined()
+
+        byKey = payment("SUCCESS")
+        await open()
+        await advance(0)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(1)
+    })
+
+    it("keeps one countdown and one polling loop across pages", async () => {
+        topUp = payment("PENDING")
+        await pay()
+        await advance(500)
+        for (let i = 0; i < 3; i++) {
+            cleanup()
+            await open()
+        }
+        const before = sent("/payment/status/T1").length
+        await advance(10_000)
+        expect(sent("/payment/status/T1").length - before).toBe(10)
+
+        cleanup()
+        await advance(170_000)
+        expect(sent("/payment/status/T1").length - before).toBe(10)
+        await open()
+        expectConfirming()
+    })
+
+    it("locks the form, and so the key, while a payment is open", async () => {
+        topUp = networkError
+        await pay()
+        expect(screen.getByPlaceholderText("Enter amount")).toBeDisabled()
+        expect(screen.getByRole("button", { name: "Card" })).toBeDisabled()
+        expect(useWalletModuleStore.getState().formData.idempotency_key).toBe(sentKey())
+    })
+
+    it("does not show the payment to another account", async () => {
+        const signIn = (id: string) => act(() => useAuthStore.setState({ user: { id } as AuthUser }))
+        let reply!: (value: unknown) => void
+        topUp = () => new Promise((resolve) => { reply = resolve })
+        signIn("a")
+        await pay()
+
+        act(() => useAuthStore.setState({ user: null }))
+        signIn("a")
+        expect(screen.getByText("Waiting for Approval...")).toBeInTheDocument()
+
+        signIn("b")
+        reply(await payment("SUCCESS")(topUps()[0]))
+        await advance(20_000)
+        expect(screen.getByRole("button", { name: "Pay with JazzCash" })).toBeInTheDocument()
+        expect(screen.queryByText("Payment Successful!")).not.toBeInTheDocument()
+        expect(lookups()).toHaveLength(0)
+    })
+})

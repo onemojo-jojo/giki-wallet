@@ -4,8 +4,8 @@ VALUES ($1, $2,$3,$4, $5, $6, $7)
 RETURNING *;
 
 -- name: UpdateGatewayTransactionStatus :execrows
--- Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
--- callers must treat 0 rows as a refused write.
+-- Never downgrades a committed SUCCESS or a verified payment that still awaits its credit,
+-- and only SUCCESS may replace FAILED; callers must treat 0 rows as a refused write.
 -- updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
 -- the transaction start and could move it back behind a lock taken while the write waited.
 UPDATE giki_wallet.gateway_transactions 
@@ -18,7 +18,11 @@ SET status = sqlc.arg('status')::current_status,
 WHERE txn_ref_no = sqlc.arg('txn_ref_no')
   AND (
     sqlc.arg('status')::current_status = 'SUCCESS'
-    OR (status <> 'SUCCESS' AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING')
+    OR (
+      status <> 'SUCCESS'
+      AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING'
+      AND (status <> 'FAILED' OR sqlc.arg('status')::current_status = 'FAILED')
+    )
   );
 
 -- name: MarkGatewayPaidCreditPending :execrows
@@ -238,6 +242,17 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
       )
   )
 ORDER BY gt.created_at ASC;
+
+-- name: MarkStalePendingGatewayReview :exec
+-- Flags payments unresolved for 24 hours for an admin. The status stays recoverable, and
+-- updated_at is left alone because it dates the polling lock. A paid payment that awaits its
+-- credit keeps its own code, which is what protects it.
+UPDATE giki_wallet.gateway_transactions
+SET gateway_message = 'Payment unresolved for 24+ hours: verify with JazzCash',
+    gateway_status_code = 'STALE_REVIEW'
+WHERE status IN ('PENDING', 'UNKNOWN')
+  AND created_at < NOW() - INTERVAL '24 hours'
+  AND (gateway_status_code IS NULL OR gateway_status_code NOT IN ('STALE_REVIEW', 'PAID_CREDIT_PENDING'));
 
 -- name: GetSuccessfulGatewayMissingDepositRefNos :many
 -- SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).

@@ -455,6 +455,21 @@ func (c *JazzCashClient) buildInquiryFields(txnRefNo string) JazzCashFields {
 // HELPERS - Response mappers
 // =============================================================================
 
+// IsDefinitiveFailureResponseCode reports whether JazzCash confirmed that the payment failed.
+// Codes are listed one by one: an unlisted or malformed code is not evidence of a failure,
+// so the payment stays recoverable.
+func IsDefinitiveFailureResponseCode(responseCode string) bool {
+	switch responseCode {
+	case "001", "002", "003", "004", "024",
+		"101", "102", "105", "110", "111", "112", "115", "116", "118",
+		"127", "134", "199", "999",
+		// Card failures. 407 is left out: it reports a temporary gateway problem.
+		"404", "405", "410", "412", "415", "416", "419", "424":
+		return true
+	}
+	return false
+}
+
 // mapResponseCodeToStatus maps JazzCash response code to Status enum
 
 func mapResponseCodeToStatus(responseCode string) Status {
@@ -464,11 +479,7 @@ func mapResponseCodeToStatus(responseCode string) Status {
 		return StatusSuccess
 	}
 
-	// Common failure codes (map the ones that are explicitly "Failed" in docs)
-	switch responseCode {
-	case "001", "002", "003", "004", "024",
-		"101", "102", "105", "110", "111", "112", "115", "116", "118",
-		"127", "134", "199", "410", "412", "999":
+	if IsDefinitiveFailureResponseCode(responseCode) {
 		return StatusFailed
 	}
 
@@ -476,11 +487,6 @@ func mapResponseCodeToStatus(responseCode string) Status {
 	switch responseCode {
 	case "157", "124", "210":
 		return StatusPending
-	}
-
-	// 4xx range - typically failed transactions
-	if len(responseCode) == 3 && responseCode[0] == '4' {
-		return StatusFailed
 	}
 
 	// Default: unknown (log the event, never the remote-provided value)
@@ -515,9 +521,9 @@ func (c *JazzCashClient) mapInquiryResponse(responseMap map[string]any) InquiryR
 			}
 		}
 
-		if statusCode == "" {
-			statusCode = ""
-		}
+		// Keep the code the status was derived from. pp_ResponseCode only describes the
+		// inquiry call, so it is no evidence about the payment.
+		resp.PaymentResponseCode = statusCode
 	}
 
 	// Map to status

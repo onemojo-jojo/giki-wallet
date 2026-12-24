@@ -43,11 +43,15 @@ type Querier interface {
 	// Records that the gateway confirmed the payment although the wallet credit rolled back.
 	// PENDING keeps the row in the stale sweep, including when it was FAILED before.
 	MarkGatewayPaidCreditPending(ctx context.Context, arg MarkGatewayPaidCreditPendingParams) (int64, error)
+	// Flags payments unresolved for 24 hours for an admin. The status stays recoverable, and
+	// updated_at is left alone because it dates the polling lock. A paid payment that awaits its
+	// credit keeps its own code, which is what protects it.
+	MarkStalePendingGatewayReview(ctx context.Context) error
 	// Releases the lock its caller took at acquired_at. Nobody else can take the lock before
 	// the lease ends, so refusing a later release protects a newer poller's lock.
 	ReleasePollingLock(ctx context.Context, arg ReleasePollingLockParams) error
-	// Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
-	// callers must treat 0 rows as a refused write.
+	// Never downgrades a committed SUCCESS or a verified payment that still awaits its credit,
+	// and only SUCCESS may replace FAILED; callers must treat 0 rows as a refused write.
 	// updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
 	// the transaction start and could move it back behind a lock taken while the write waited.
 	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error)

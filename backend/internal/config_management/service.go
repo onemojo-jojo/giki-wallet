@@ -2,22 +2,25 @@ package config_management
 
 import (
 	"context"
+	"errors"
 	"strconv"
 
 	config "github.com/hash-walker/giki-wallet/internal/config_management/config_db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
 	MaxTopUpAmountPaisaKey = "MAX_TOPUP_AMOUNT_PAISA"
+	JazzCashDownBannerKey  = "JAZZCASH_DOWN_BANNER"
 )
 
 type Service struct {
 	q *config.Queries
 }
 
-func NewService(dbPool *dbpool.CappedPool) *Service {
+func NewService(dbPool *pgxpool.Pool) *Service {
 	s := &Service{
 		q: config.New(dbPool),
 	}
@@ -34,7 +37,31 @@ func (s *Service) Initialize(ctx context.Context) error {
 			Valid:  true,
 		},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+
+	// Insert only when missing, so a restart never undoes an admin's choice.
+	return s.q.InsertConfigIfMissing(ctx, config.InsertConfigIfMissingParams{
+		Key:   JazzCashDownBannerKey,
+		Value: "false",
+		Description: pgtype.Text{
+			String: "Show the \"JazzCash is currently down\" banner on the Top Up page",
+			Valid:  true,
+		},
+	})
+}
+
+// IsJazzCashDownBannerEnabled reports whether admins have switched the outage banner on.
+func (s *Service) IsJazzCashDownBannerEnabled(ctx context.Context) (bool, error) {
+	cfg, err := s.q.GetConfig(ctx, JazzCashDownBannerKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return cfg.Value == "true", nil
 }
 
 func (s *Service) GetMaxTopUpAmount(ctx context.Context) (int64, error) {

@@ -95,6 +95,7 @@ func (s *Server) MountRoutes(appURL string) {
 			r.Use(s.Auth.Authenticate)
 			r.Get("/status/{txnRefNo}", s.Payment.CheckStatus)
 			r.Get("/limit", s.Config.GetMaxTopUpLimit)
+			r.Get("/jazzcash-banner", s.Config.GetJazzCashBanner)
 		})
 
 		r.With(middleware.RequestDeadline(paymentTopUpDeadline)).Group(func(r chi.Router) {
@@ -154,7 +155,7 @@ func (s *Server) MountRoutes(appURL string) {
 
 func (s *Server) mountAdminRoutes(r chi.Router) {
 	r.Route("/admin", func(r chi.Router) {
-		r.Use(s.Auth.RequireLogin("/admin/signin"))
+		r.Use(s.Auth.Authenticate)
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
 
 		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {

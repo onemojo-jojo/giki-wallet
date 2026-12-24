@@ -8,15 +8,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/audit/audit_db"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Service struct {
-	db      *dbpool.CappedPool
+	db      *pgxpool.Pool
 	queries *audit_db.Queries
 }
 
-func NewService(db *dbpool.CappedPool) *Service {
+func NewService(db *pgxpool.Pool) *Service {
 	return &Service{
 		db:      db,
 		queries: audit_db.New(db),
@@ -28,6 +28,9 @@ const (
 	ActionLoginAttempt    = "LOGIN_ATTEMPT"
 	ActionLoginSuccess    = "LOGIN_SUCCESS"
 	ActionLoginFailure    = "LOGIN_FAILURE"
+	ActionLoginCaptcha    = "LOGIN_CAPTCHA_FAILURE"
+	ActionBookingCaptcha  = "BOOKING_CAPTCHA_FAILURE"
+	ActionCaptchaFailure  = "CAPTCHA_FAILURE"
 	ActionLogout          = "LOGOUT"
 	ActionRegister        = "REGISTER"
 	ActionPasswordChange  = "PASSWORD_CHANGE"

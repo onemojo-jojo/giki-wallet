@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +46,7 @@ func TestHoldSeatsDoesNotNeedSecondPoolConnection(t *testing.T) {
 	require.Equal(t, int32(holdSeatsCallers), testPool.Stat().MaxConns())
 
 	loc := mustKarachi(t)
-	svc := NewService(dbpool.NewCapped(testPool, dbpool.DefaultAcquireTimeout), nil, nil, loc)
+	svc := NewService(testPool, nil, nil, loc)
 
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer seedCancel()
@@ -223,6 +222,14 @@ func seedHoldSeatsDeadlockFixture(t *testing.T, ctx context.Context, pool *pgxpo
 		)
 		RETURNING id
 	`, fixture.routeID, fixture.role).Scan(&fixture.tripID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, 1)
+	`, fixture.tripID, fixture.pickupStopID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, 2)
+	`, fixture.tripID, fixture.dropoffStopID)
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)

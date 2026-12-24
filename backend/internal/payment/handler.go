@@ -1,7 +1,6 @@
 package payment
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -102,19 +101,15 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := h.pService.BeginTx(r.Context())
+	tx, err := h.pService.dbPool.Begin(r.Context())
 
 	if err != nil {
-		middleware.LogAppError(err, requestID)
+		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, err), requestID)
 		h.pService.MarkAuditFailed(r.Context(), auditID, err.Error())
 		http.Redirect(w, r, h.pService.AppURL+"/payment/pending", http.StatusSeeOther)
 		return
 	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanupCtx)
-	}()
+	defer tx.Rollback(r.Context())
 
 	result, err := h.pService.CompleteCardPayment(r.Context(), tx, callback, auditID)
 

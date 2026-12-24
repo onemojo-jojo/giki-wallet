@@ -16,17 +16,26 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 )
 
-type Handler struct {
-	service *Service
-	audit   *audit.Service
+type confirmBatchService interface {
+	ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole string, items []ConfirmItem) (*ConfirmBatchResponse, error)
 }
 
-func NewHandler(service *Service, audit *audit.Service) *Handler {
+type Handler struct {
+	service    *Service
+	confirmSvc confirmBatchService
+	audit      *audit.Service
+	turnstile  turnstile.Verifier
+}
+
+func NewHandler(service *Service, audit *audit.Service, verifier turnstile.Verifier) *Handler {
 	return &Handler{
-		service: service,
-		audit:   audit,
+		service:    service,
+		confirmSvc: service,
+		audit:      audit,
+		turnstile:  verifier,
 	}
 }
 
@@ -245,6 +254,22 @@ func (h *Handler) HoldSeats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, req.TurnstileToken, ip, turnstile.HoldAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionCaptchaFailure,
+				ActorID:   &userID,
+				Details:   map[string]interface{}{"action": turnstile.HoldAction, "code": turnstile.FailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		middleware.HandleError(w, err, requestID)
+		return
+	}
+
 	resp, err := h.service.HoldSeats(r.Context(), userID, userRole, req)
 	if err != nil {
 		middleware.HandleError(w, err, requestID)
@@ -270,7 +295,28 @@ func (h *Handler) ConfirmBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.ConfirmBatch(r.Context(), userID, userRole, req.Confirmations)
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, req.TurnstileToken, ip, turnstile.ConfirmBookingAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionBookingCaptcha,
+				ActorID:   &userID,
+				Details:   map[string]interface{}{"code": turnstile.FailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		middleware.HandleError(w, err, requestID)
+		return
+	}
+
+	confirmSvc := h.confirmSvc
+	if confirmSvc == nil {
+		confirmSvc = h.service
+	}
+
+	resp, err := confirmSvc.ConfirmBatch(r.Context(), userID, userRole, req.Confirmations)
 	if err != nil {
 		middleware.HandleError(w, err, requestID)
 		return

@@ -2,6 +2,9 @@ import { useState, useEffect } from "react";
 import { settingsService, SystemConfig } from "../service";
 import { toast } from "@/lib/toast";
 import { Save, RefreshCcw, Info } from "lucide-react";
+import { Switch } from "@/shared/components/ui/switch";
+
+const JAZZCASH_BANNER_KEY = "JAZZCASH_DOWN_BANNER";
 
 export const SettingsPage = () => {
     const [configs, setConfigs] = useState<SystemConfig[]>([]);
@@ -82,31 +85,45 @@ export const SettingsPage = () => {
                                 <p className="text-gray-600 text-sm">
                                     {config.description || "Manage this system setting."}
                                 </p>
-                                <div className="mt-4 flex items-center gap-4">
-                                    <input
-                                        type="text"
-                                        defaultValue={config.value}
-                                        id={`input-${config.key}`}
-                                        className="flex-1 max-w-md px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all font-medium"
-                                    />
-                                    <button
-                                        onClick={() => {
-                                            const input = document.getElementById(
-                                                `input-${config.key}`
-                                            ) as HTMLInputElement;
-                                            handleUpdate(config.key, input.value);
-                                        }}
-                                        disabled={saving === config.key}
-                                        className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
-                                    >
-                                        {saving === config.key ? (
-                                            <RefreshCcw className="w-4 h-4 animate-spin" />
-                                        ) : (
-                                            <Save className="w-4 h-4" />
-                                        )}
-                                        Save
-                                    </button>
-                                </div>
+                                {config.key === JAZZCASH_BANNER_KEY ? (
+                                    <div className="mt-4 flex items-center gap-3">
+                                        <Switch
+                                            checked={config.value === "true"}
+                                            disabled={saving === config.key}
+                                            onCheckedChange={(on) => handleUpdate(config.key, String(on))}
+                                            aria-label="Show JazzCash down banner"
+                                        />
+                                        <span className="text-sm font-medium text-gray-700">
+                                            {config.value === "true" ? "Banner is on" : "Banner is off"}
+                                        </span>
+                                    </div>
+                                ) : (
+                                    <div className="mt-4 flex items-center gap-4">
+                                        <input
+                                            type="text"
+                                            defaultValue={config.value}
+                                            id={`input-${config.key}`}
+                                            className="flex-1 max-w-md px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all font-medium"
+                                        />
+                                        <button
+                                            onClick={() => {
+                                                const input = document.getElementById(
+                                                    `input-${config.key}`
+                                                ) as HTMLInputElement;
+                                                handleUpdate(config.key, input.value);
+                                            }}
+                                            disabled={saving === config.key}
+                                            className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors"
+                                        >
+                                            {saving === config.key ? (
+                                                <RefreshCcw className="w-4 h-4 animate-spin" />
+                                            ) : (
+                                                <Save className="w-4 h-4" />
+                                            )}
+                                            Save
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                             <div className="text-right text-xs text-gray-400">
                                 Last updated: {new Date(config.updated_at).toLocaleString()}

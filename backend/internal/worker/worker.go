@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -12,20 +11,19 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	worker "github.com/hash-walker/giki-wallet/internal/worker/worker_db"
-	"github.com/hash-walker/giki-wallet/internal/common/dbpool"
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type JobWorker struct {
 	q              *worker.Queries
-	dbPool         *dbpool.CappedPool
+	dbPool         *pgxpool.Pool
 	mailer         *mailer.GraphSender
 	lastHeartbeat  time.Time
 	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
 	staleFetcher   func(ctx context.Context) []string
 }
 
-func NewWorker(dbPool *dbpool.CappedPool, mailer *mailer.GraphSender) *JobWorker {
+func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
 	return &JobWorker{
 		q:             worker.New(dbPool),
 		dbPool:        dbPool,
@@ -114,7 +112,10 @@ func (w *JobWorker) StartStatusTicker(ctx context.Context) {
 				middleware.LogAppError(err, "Error pruning jobs")
 			}
 			if err := w.q.PruneExpiredTokens(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning tokens")
+				middleware.LogAppError(err, "Error pruning access tokens")
+			}
+			if err := w.q.PruneExpiredRefreshTokens(ctx); err != nil {
+				middleware.LogAppError(err, "Error pruning refresh tokens")
 			}
 		case <-reconcileTicker.C:
 			w.runReconciliationSweep(ctx)
@@ -152,10 +153,6 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 func (w *JobWorker) processNextJob(ctx context.Context) {
 	job, err := w.q.FetchNextJob(ctx)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return
-		}
-		log.Printf("[worker] FetchNextJob failed: %v", err)
 		return
 	}
 

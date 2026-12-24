@@ -85,9 +85,11 @@ func main() {
 
 	// Config Service (Initialize early for dependencies)
 	configService := config_management.NewService(pool)
-	if err := configService.Initialize(ctx); err != nil {
+	initCtx, cancelInit := context.WithTimeout(ctx, 30*time.Second)
+	if err := configService.Initialize(initCtx); err != nil {
 		log.Printf("Warning: Failed to initialize system configs: %v", err)
 	}
+	cancelInit()
 	configHandler := config_management.NewHandler(configService)
 
 	// Load App Timezone
@@ -147,8 +149,12 @@ func main() {
 	}
 
 	server := &http.Server{
-		Addr:    ":" + port,
-		Handler: handler,
+		Addr:              ":" + port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      135 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 	// start the worker
 	transport.StartCleanupWorker(pool, 30*time.Second)

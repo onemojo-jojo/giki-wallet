@@ -12,13 +12,17 @@ const AUTH_COOKIE_LOCK = 'giki-wallet:refresh-access-token';
 let refreshController: AbortController | null = null;
 let authTransition: Promise<unknown> = Promise.resolve();
 
+export function hasAuthCookieLock(): boolean {
+    return typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function';
+}
+
 /**
  * Runs `run` while no other tab can write the refresh cookie. It must cover both the request and
  * storing its result. Not reentrant: `run` must never call this again or wait for something that
- * does. Without Web Locks there is no cross-tab protection.
+ * does. Without Web Locks tabs can overwrite each other's cookie, so refreshing is disabled there.
  */
 export async function withAuthCookieLock<T>(run: () => Promise<T>): Promise<T> {
-    if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    if (hasAuthCookieLock()) {
         return navigator.locks.request(AUTH_COOKIE_LOCK, run);
     }
     return run();

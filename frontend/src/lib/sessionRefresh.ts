@@ -1,3 +1,4 @@
+import { AppError, AuthErrorCode, normalizeRefreshFailure } from '@/lib/errors';
 import {
     type AuthSessionGeneration,
     AuthSessionStaleError,
@@ -52,15 +53,27 @@ async function executeWithTokenCompare(
  * Refresh tokens are single-use: if two tabs send the same one, the backend treats the
  * second as reuse and revokes every session. The auth cookie lock serializes the tabs, and the
  * token comparison lets the second tab adopt the token the first one stored. Other tabs learn
- * about the new token from the `storage` event. Without Web Locks this is best-effort.
+ * about the new token from the `storage` event.
+ *
+ * Without Web Locks the cookie may belong to an account that another tab used, and refreshing
+ * could then give this tab that account's token. The session ends instead, as if the refresh
+ * token had been rejected, and the user has to sign in again.
  */
 export async function obtainAccessToken(
     staleAccessToken: string | null,
     authGeneration: AuthSessionGeneration
 ): Promise<ObtainAccessTokenResult> {
-    const { waitForAuthTransition, withAuthCookieLock } = await import('@/shared/modules/auth/api');
+    const { hasAuthCookieLock, waitForAuthTransition, withAuthCookieLock } = await import('@/shared/modules/auth/api');
 
     // Wait before taking the lock: a pending sign-in or sign-out needs the lock to finish.
     await waitForAuthTransition();
+
+    if (!hasAuthCookieLock()) {
+        assertAuthSessionCurrent(authGeneration);
+        throw normalizeRefreshFailure(
+            new AppError(AuthErrorCode.INVALID_REFRESH_TOKEN, '', 401, { isAuthFailure: true })
+        );
+    }
+
     return withAuthCookieLock(() => executeWithTokenCompare(staleAccessToken, authGeneration));
 }

@@ -1,5 +1,6 @@
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createWebLocks, setWebLocks } from '@/test/webLocks';
 
 // Runs the real interceptor, auth store, stores and refresh code against a simulated server.
 // Only the network adapter and Web Locks are fake. The server mirrors the backend: refresh
@@ -187,26 +188,9 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 /** Long enough for any request that is not held by a gate or a lock to finish. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
-function setWebLocks(locks: unknown) {
-    Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
-}
-
-/** Exclusive, non-reentrant locks with the same queueing behaviour as navigator.locks.request. */
-function createWebLocks() {
-    const tails = new Map<string, Promise<unknown>>();
-    return {
-        request<T>(name: string, callback: () => Promise<T>): Promise<T> {
-            const run = (tails.get(name) ?? Promise.resolve()).then(callback);
-            tails.set(name, run.catch(() => {}));
-            return run;
-        },
-    };
-}
-
 beforeEach(() => {
     localStorage.clear();
     ({ server, adapter } = createServer());
-    setWebLocks(undefined);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -338,23 +322,22 @@ describe('late refresh from a previous session', () => {
         expect(server.count('post /auth/signout')).toBe(0);
     });
 
-    it("does not hold up or fail B's own requests", async () => {
+    it("does not affect B's own requests when cancelling it came too late", async () => {
         const tab = await tabSignedInAsA();
         tab.expireToken();
         const refreshOfA = server.gate('/auth/refresh');
-        // Keep A's refresh pending by ignoring cancellation.
         const abort = vi.spyOn(AbortController.prototype, 'abort').mockImplementation(() => {});
         const outcome = expect(tab.api.get('/wallet')).rejects.toMatchObject({ name: 'AuthSessionStaleError' });
         await refreshOfA.arrived;
         tab.signOut();
-        await tab.signIn('B');
+        const signingIn = tab.signIn('B');
+        refreshOfA.open();
+        await signingIn;
+        await outcome;
+        abort.mockRestore();
         tab.expireToken();
 
         expect(servedAs(await tab.api.get('/wallet'))).toBe('B');
-
-        abort.mockRestore();
-        refreshOfA.open();
-        await outcome;
     });
 });
 
@@ -520,38 +503,19 @@ describe('refresh answered by something other than the backend', () => {
 });
 
 describe('Web Locks', () => {
-    /** The second tab needs a refresh while the first tab's response is still on its way. */
-    async function refreshInTwoTabs(refreshesSentMeanwhile: number) {
+    it('let the second tab adopt the token the first one stored', async () => {
         const first = await tabSignedInAsA();
         first.expireToken();
-
         const firstRefresh = server.gate('/auth/refresh');
         const fromFirst = first.api.get('/wallet');
         await firstRefresh.arrived;
         const second = await openTab();
         expect(second.api).not.toBe(first.api);
         const fromSecond = second.api.get('/wallet');
-        const results = Promise.allSettled([fromFirst, fromSecond]);
-        await vi.waitFor(() => expect(server.count('get /wallet')).toBe(2));
-        await vi.waitFor(() => expect(server.count('post /auth/refresh')).toBe(refreshesSentMeanwhile));
-        await flush();
+        await settle();
         firstRefresh.open();
-        return results;
-    }
 
-    it('without the lock, two tabs reuse one refresh token and lose the session', async () => {
-        const results = await refreshInTwoTabs(2);
-
-        expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
-        expect(localStorage.getItem('auth_token')).toBeNull();
-    });
-
-    it('with the lock, the second tab adopts the token the first one stored', async () => {
-        setWebLocks(createWebLocks());
-
-        const results = await refreshInTwoTabs(1);
-
-        expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+        expect([servedAs(await fromFirst), servedAs(await fromSecond)]).toEqual(['A', 'A']);
         expect(server.count('post /auth/refresh')).toBe(1);
         expect(localStorage.getItem('auth_token')).toMatch(/^access-A/);
     });
@@ -579,12 +543,78 @@ describe('Web Locks', () => {
     });
 });
 
+describe('a browser without Web Locks', () => {
+    beforeEach(() => setWebLocks(undefined));
+
+    it("never uses A's credentials for B after a delayed refresh of A", async () => {
+        const first = await tabSignedInAsA();
+        first.expireToken();
+        const refreshOfA = server.gate('/auth/refresh');
+        const fromA = Promise.allSettled([first.api.get('/wallet')]);
+        await settle();
+        const second = await openTab();
+        await second.signIn('B');
+        refreshOfA.open();
+        await fromA;
+        await settle();
+        expect(second.auth.getState().user?.id).toBe('B');
+        expect(servedAs(await second.api.get('/wallet'))).toBe('B');
+
+        // B's next authenticated request after the access token expires.
+        second.expireToken();
+        const [next] = await Promise.allSettled([second.api.get('/wallet')]);
+
+        expect(next.status === 'fulfilled' ? `served as ${servedAs(next.value)}` : next.reason).toMatchObject({
+            code: 'SESSION_REFRESH_FAILED',
+            message: 'Your session has expired. Please log in again',
+        });
+        expect(second.auth.getState()).toMatchObject({ user: null, token: null });
+        expect(server.count('post /auth/refresh')).toBe(0);
+
+        await second.signIn('B');
+        expect(servedAs(await second.api.get('/wallet'))).toBe('B');
+    });
+
+    it('asks for sign-in when the access token expired before startup', async () => {
+        const tab = await tabSignedInAsA();
+        tab.expireToken();
+        const reloaded = await openTab();
+        await reloaded.auth.getState().loadMe();
+
+        expect(reloaded.auth.getState()).toMatchObject({ initialized: true, user: null, token: null });
+        expect(server.count('post /auth/refresh')).toBe(0);
+    });
+
+    it('settles every request when the session ends', async () => {
+        const tab = await tabSignedInAsA();
+        tab.expireToken();
+        const results = await Promise.allSettled([tab.api.get('/one'), tab.api.get('/two')]);
+
+        expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
+        expect(tab.auth.getState().token).toBeNull();
+    });
+
+    it("does not sign B out when A's late 401 arrives", async () => {
+        const first = await tabSignedInAsA();
+        first.expireToken();
+        const lateResponse = server.gate(HOLDS);
+        const outcome = expect(first.api.delete(HOLDS)).rejects.toMatchObject({ name: 'AuthSessionStaleError' });
+        await lateResponse.arrived;
+        const second = await openTab();
+        await second.signIn('B');
+        lateResponse.open();
+        await outcome;
+
+        expect(server.holds.B).toBe(2);
+        expect(servedAs(await second.api.get('/wallet'))).toBe('B');
+    });
+});
+
 describe('two tabs sharing one refresh cookie', () => {
     let first: Tab;
     let second: Tab;
 
     beforeEach(async () => {
-        setWebLocks(createWebLocks());
         first = await tabSignedInAsA();
     });
 
@@ -742,7 +772,6 @@ describe('a tab that has not noticed an account switch in another tab', () => {
     let other: Tab;
 
     beforeEach(async () => {
-        setWebLocks(createWebLocks());
         stale = await tabSignedInAsA();
         stale.transport.setState({ activeHolds: [{ id: 'hold-of-A' } as never] });
         other = await openTab();

@@ -2,8 +2,8 @@
 
     PROBE_URL=https://example.org python3 probe.py
 
-Exits 1 if a check fails. With DISCORD_WEBHOOK_URL set, it posts when the result
-changes from PREVIOUS_RESULT (the conclusion of the previous GitHub Actions run).
+Exits 1 if a check fails. The GitHub workflow then runs "probe.py notify", which
+posts to Discord when the result changes or the previous message was not delivered.
 Output is public in CI logs, so it never includes response bodies or the webhook.
 """
 import json
@@ -21,7 +21,11 @@ TIMEOUT = 10
 MIN_CERT_DAYS = 7
 ATTEMPTS = int(os.environ.get("PROBE_ATTEMPTS", "3"))
 RETRY_DELAY = float(os.environ.get("PROBE_RETRY_DELAY", "20"))
+POST_RETRY_DELAY = float(os.environ.get("PROBE_POST_RETRY_DELAY", "5"))
 HEADERS = {"User-Agent": "giki-wallet-probe"}  # Discord rejects urllib's default
+# Step names in .github/workflows/site-probe.yml. The next run reads their results.
+CHECK_STEP = "Check the site"
+NOTIFY_STEP = "Tell Discord"
 
 
 class CheckFailed(Exception):
@@ -96,14 +100,34 @@ def run_checks(base):
     return failures
 
 
-def message(failures, previous):
-    """The Discord text, or None if the result has not changed."""
-    if failures and previous != "failure":
+def previous_outcomes():
+    """The conclusions of the previous run's check and notify steps, "" if unknown."""
+    api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+    headers = {**HEADERS, "Authorization": f"Bearer {os.environ['GH_TOKEN']}"}
+
+    def get(path):
+        with urllib.request.urlopen(urllib.request.Request(api + path, headers=headers), timeout=TIMEOUT) as response:
+            return json.load(response)
+
+    try:
+        runs = get("/workflows/site-probe.yml/runs?status=completed&per_page=1")["workflow_runs"]
+        jobs = get(f"/runs/{runs[0]['id']}/jobs")["jobs"] if runs else []
+    except (OSError, ValueError, KeyError) as error:
+        print(f"previous result unknown ({type(error).__name__})")
+        return "", ""
+    steps = {step["name"]: step["conclusion"] or "" for job in jobs for step in job["steps"]}
+    return steps.get(CHECK_STEP, ""), steps.get(NOTIFY_STEP, "")
+
+
+def message(failures, previous_check, previous_notify):
+    """The Discord text, or None if the previous run already delivered this result."""
+    changed = bool(failures) != (previous_check == "failure")
+    if not changed and previous_notify != "failure":
+        return None
+    if failures:
         lines = [f"- {name}: {reason}" for name, reason in failures.items()]
         return "**[OUTSIDE CHECK FAILED]** The public site is not healthy.\n" + "\n".join(lines)
-    if not failures and previous == "failure":
-        return "**[OUTSIDE CHECK RESOLVED]** The public site is healthy again."
-    return None
+    return "**[OUTSIDE CHECK RESOLVED]** The public site is healthy again."
 
 
 def post(webhook, text):
@@ -115,11 +139,11 @@ def post(webhook, text):
             return True
         except (OSError, ValueError) as error:
             print(f"Discord post failed ({type(error).__name__})")
-            time.sleep(attempt * 5)
+            time.sleep(attempt * POST_RETRY_DELAY)
     return False
 
 
-def main():
+def check():
     base = os.environ["PROBE_URL"].rstrip("/") + "/"
     if urlsplit(base).scheme != "https":
         sys.exit("PROBE_URL must start with https://")
@@ -132,11 +156,24 @@ def main():
             break
     for name in CHECKS:
         print(f"{name}: {'FAILED, ' + failures[name] if name in failures else 'ok'}")
-    text = message(failures, os.environ.get("PREVIOUS_RESULT", ""))
+    if "RESULT_FILE" in os.environ:
+        with open(os.environ["RESULT_FILE"], "w") as file:
+            json.dump(failures, file)
+    sys.exit(1 if failures else 0)
+
+
+def notify():
     webhook = os.environ.get("DISCORD_WEBHOOK_URL")
-    delivered = not (text and webhook) or post(webhook, text)
-    sys.exit(1 if failures or not delivered else 0)
+    if not webhook:
+        print("DISCORD_WEBHOOK_URL is not set")
+        return
+    with open(os.environ["RESULT_FILE"]) as file:
+        text = message(json.load(file), *previous_outcomes())
+    # Failing this step makes the next run send the message again.
+    if text and not post(webhook, text):
+        sys.exit(1)
+    print("message sent" if text else "nothing new to send")
 
 
 if __name__ == "__main__":
-    main()
+    notify() if sys.argv[1:] == ["notify"] else check()

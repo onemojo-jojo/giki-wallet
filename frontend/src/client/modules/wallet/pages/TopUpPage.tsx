@@ -1,5 +1,5 @@
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { Button } from '@/shared/components/ui/button';
@@ -10,6 +10,8 @@ import { topUp } from '../api';
 import { getErrorMessage } from '@/lib/errors';
 import { TopUpRequest } from '../types';
 import JazzCashPayment from '../components/JazzCashPayment';
+import { JazzCashDownBanner } from '../components/JazzCashDownBanner';
+import { useJazzCashDown } from '../hooks/useJazzCashDown';
 import { useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
@@ -37,7 +39,7 @@ const TopUpPage = () => {
         balance,
         fetchBalance,
         formData,
-        status: paymentFlowStatus,
+        status,
         setAmount,
         setMobileNumber,
         setCnicLastSix,
@@ -45,17 +47,21 @@ const TopUpPage = () => {
         resetFormData
     } = useWalletModuleStore();
 
-    const topUpFormLocked = paymentFlowStatus === 'processing';
+    const { isJazzCashDown, refetch: refetchJazzCashDown } = useJazzCashDown();
+    // A payment that was already submitted stays on screen until it resolves.
+    const hasStartedPayment = formData.method === 'MWALLET' && status !== 'idle';
+
+    // A stale page can still submit; pick up the outage as soon as the backend refuses.
+    const handlePaymentFailure = useCallback(() => {
+        refetchJazzCashDown();
+    }, [refetchJazzCashDown]);
 
     useEffect(() => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Initialize form data on page load (skip while a JazzCash payment is still processing)
+    // Initialize form data on page load
     useEffect(() => {
-        if (useWalletModuleStore.getState().status === 'processing') {
-            return;
-        }
         resetFormData();
     }, [resetFormData]);
 
@@ -91,7 +97,7 @@ const TopUpPage = () => {
             const request: TopUpRequest = {
                 idempotency_key: formData.idempotency_key,
                 amount: parseFloat(formData.amount),
-                method: 'CARD'
+                method: 'CARD',
             };
 
             const result = await topUp(request);
@@ -106,6 +112,7 @@ const TopUpPage = () => {
             console.error('Payment error:', error);
             const errorMessage = getErrorMessage(error);
             toast.error(errorMessage);
+            handlePaymentFailure();
         } finally {
             setIsLoading(false);
         }
@@ -120,22 +127,23 @@ const TopUpPage = () => {
                 <h1 className="text-xl font-bold text-gray-900">Top Up</h1>
             </div>
 
-            <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
+            {isJazzCashDown && <JazzCashDownBanner />}
+
+            {(!isJazzCashDown || hasStartedPayment) && <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
                 {/* Payment Method Selection */}
-                <PaymentMethodSelector
+                {!isJazzCashDown && <PaymentMethodSelector
                     paymentMethod={formData.method === 'MWALLET' ? 'jazzcash' : 'card'}
                     onPaymentMethodChange={(method) => setMethod(method === 'jazzcash' ? 'MWALLET' : 'CARD')}
-                />
+                />}
 
                 {/* Simplified Form */}
-                <div className="space-y-3 mb-4">
+                {!isJazzCashDown && <div className="space-y-3 mb-4">
                     <Input
                         label="Amount (RS)"
                         type="number"
                         min="1"
                         step="1"
                         value={formData.amount}
-                        disabled={topUpFormLocked}
                         onChange={(e) => setAmount(e.target.value)}
                         placeholder="Enter amount"
                         className="bg-white border-gray-300"
@@ -150,7 +158,6 @@ const TopUpPage = () => {
                                 label="Mobile Number"
                                 type="tel"
                                 value={formData.mobile_number}
-                                disabled={topUpFormLocked}
                                 onChange={(e) => setMobileNumber(e.target.value.replace(/\D/g, ''))}
                                 placeholder="03XX-XXXXXXX"
                                 maxLength={11}
@@ -161,7 +168,6 @@ const TopUpPage = () => {
                                 label="Last 6 Digits of CNIC"
                                 type="text"
                                 value={formData.cnic_last_six}
-                                disabled={topUpFormLocked}
                                 onChange={(e) => setCnicLastSix(e.target.value.replace(/\D/g, '').slice(0, 6))}
                                 placeholder="XXXXXX"
                                 maxLength={6}
@@ -169,7 +175,7 @@ const TopUpPage = () => {
                             />
                         </>
                     )}
-                </div>
+                </div>}
 
                 {/* Payment Content */}
                 {formData.method === 'MWALLET' ? (
@@ -179,6 +185,7 @@ const TopUpPage = () => {
                         cnicLast6={formData.cnic_last_six}
                         maxLimit={maxLimit}
                         currentBalance={balance}
+                        onFailure={handlePaymentFailure}
                     />
                 ) : (
                     <Button
@@ -189,7 +196,7 @@ const TopUpPage = () => {
                         {isLoading ? 'Processing...' : 'Proceed to Payment'}
                     </Button>
                 )}
-            </div>
+            </div>}
         </div>
     );
 };

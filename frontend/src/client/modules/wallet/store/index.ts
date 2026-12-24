@@ -1,10 +1,10 @@
 import { create } from 'zustand';
 import { getBalance, getHistory, topUp, getTransactionStatus, type ApiTransaction } from '../api';
-import { type PaymentUncertainReason } from '../types';
+import { type TopUpRequest } from '../types';
 import { z } from 'zod';
 import { topUpFormSchema } from '../validators';
 
-export type PaymentFlowStatus = 'idle' | 'initiating' | 'processing' | 'success' | 'failed';
+export type PaymentFlowStatus = 'idle' | 'initiating' | 'processing' | 'crediting' | 'success' | 'failed';
 export type TopUpFormData = z.infer<typeof topUpFormSchema>;
 
 interface WalletState {
@@ -26,14 +26,12 @@ interface PaymentState {
     timeLeft: number;
     txnRefNo: string | null;
     errorMessage: string | null;
-    paymentUncertainReason: PaymentUncertainReason | null;
 
     // Actions
     setStatus: (status: PaymentFlowStatus) => void;
     setTimeLeft: (time: number | ((prev: number) => number)) => void;
     setTxnRefNo: (ref: string | null) => void;
     setErrorMessage: (msg: string | null) => void;
-    setPaymentUncertainReason: (reason: PaymentUncertainReason | null) => void;
     resetPaymentState: () => void;
 }
 
@@ -70,7 +68,6 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
     timeLeft: 120,
     txnRefNo: null,
     errorMessage: null,
-    paymentUncertainReason: null,
 
     // Initial Form Data State
     formData: {
@@ -109,85 +106,57 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
     })),
     setTxnRefNo: (txnRefNo) => set({ txnRefNo }),
     setErrorMessage: (errorMessage) => set({ errorMessage }),
-    setPaymentUncertainReason: (paymentUncertainReason) => set({ paymentUncertainReason }),
-    resetPaymentState: () => {
-        if (get().status === 'processing') {
-            return;
-        }
-        set({
-            status: 'idle',
-            timeLeft: 120,
-            txnRefNo: null,
-            errorMessage: null,
-            paymentUncertainReason: null,
-        });
-    },
+    resetPaymentState: () => set({
+        status: 'idle',
+        timeLeft: 120,
+        txnRefNo: null,
+        errorMessage: null
+    }),
 
     // TopUp Form Actions
-    setAmount: (amount) => {
-        if (get().status === 'processing') {
-            return;
+    setAmount: (amount) => set((state) => ({
+        formData: {
+            ...state.formData,
+            amount,
+            // Regenerate idempotency key when amount changes
+            idempotency_key: generateIdempotencyKey(),
         }
-        set((state) => ({
-            formData: {
-                ...state.formData,
-                amount,
-                idempotency_key: generateIdempotencyKey(),
-            }
-        }));
-    },
+    })),
 
-    setMobileNumber: (mobile_number) => {
-        if (get().status === 'processing') {
-            return;
+    setMobileNumber: (mobile_number) => set((state) => ({
+        formData: {
+            ...state.formData,
+            mobile_number,
+            // Regenerate idempotency key when mobile number changes
+            idempotency_key: generateIdempotencyKey(),
         }
-        set((state) => ({
-            formData: {
-                ...state.formData,
-                mobile_number,
-                idempotency_key: generateIdempotencyKey(),
-            }
-        }));
-    },
+    })),
 
-    setCnicLastSix: (cnic_last_six) => {
-        if (get().status === 'processing') {
-            return;
+    setCnicLastSix: (cnic_last_six) => set((state) => ({
+        formData: {
+            ...state.formData,
+            cnic_last_six,
+            // Regenerate idempotency key when CNIC changes
+            idempotency_key: generateIdempotencyKey(),
         }
-        set((state) => ({
-            formData: {
-                ...state.formData,
-                cnic_last_six,
-                idempotency_key: generateIdempotencyKey(),
-            }
-        }));
-    },
+    })),
 
-    setMethod: (method) => {
-        if (get().status === 'processing') {
-            return;
+    setMethod: (method) => set((state) => ({
+        formData: {
+            ...state.formData,
+            method,
+            // Regenerate idempotency key when payment method changes
+            idempotency_key: generateIdempotencyKey(),
         }
-        set((state) => ({
-            formData: {
-                ...state.formData,
-                method,
-                idempotency_key: generateIdempotencyKey(),
-            }
-        }));
-    },
+    })),
 
-    resetFormData: () => {
-        if (get().status === 'processing') {
-            return;
+    resetFormData: () => set({
+        formData: {
+            idempotency_key: generateIdempotencyKey(),
+            amount: '',
+            method: 'MWALLET',
+            mobile_number: '',
+            cnic_last_six: '',
         }
-        set({
-            formData: {
-                idempotency_key: generateIdempotencyKey(),
-                amount: '',
-                method: 'MWALLET',
-                mobile_number: '',
-                cnic_last_six: '',
-            }
-        });
-    },
+    }),
 }));

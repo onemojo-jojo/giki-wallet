@@ -16,9 +16,6 @@ export type PaymentMethod = 'MWALLET' | 'CARD';
 
 export type PaymentStatus = 'PENDING' | 'SUCCESS' | 'FAILED' | 'UNKNOWN';
 
-/** Client-side: payment still in flight after initiation or MPIN timeout without definitive gateway outcome */
-export type PaymentUncertainReason = 'initiation_timeout' | 'mpin_window_expired';
-
 export interface TopUpRequest {
     idempotency_key: string;
     amount: number;
@@ -32,6 +29,7 @@ export interface TopUpResult {
     txn_ref_no: string;
     status: PaymentStatus;
     message?: string;
+    credit_pending?: boolean;
     paymentMethod: PaymentMethod;
     redirect?: string;
     amount?: number;

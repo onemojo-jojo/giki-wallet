@@ -244,6 +244,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
 
     // --- Other Errors ---
     INVALID_RATING: 'Rating must be between 1 and 5',
+    GITHUB_UNAVAILABLE: 'GitHub contributors are unavailable right now. Please try again later.',
     UNEXPECTED_HTML_RESPONSE: 'The server returned an unexpected response. Please try again.',
 };
 

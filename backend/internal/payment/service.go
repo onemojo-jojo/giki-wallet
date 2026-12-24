@@ -128,9 +128,19 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 
 	existingPayment, err := s.q.GetByIdempotencyKey(ctx, idempotencyKey)
 	if err == nil {
-		return s.handleExistingTransaction(ctx, existingPayment)
+		return s.handleExistingTransaction(ctx, existingPayment, userID, payload)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+	}
+
+	// Only new top-ups are stopped: a retry of a submitted payment has already been resolved above.
+	// If the setting cannot be read, refuse too. Nothing has been recorded or charged yet.
+	jazzCashDown, err := s.configS.IsJazzCashDownBannerEnabled(ctx)
+	if err != nil {
+		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+	}
+	if jazzCashDown {
+		return nil, ErrTopUpsUnavailable
 	}
 
 	transaction, err := s.q.GetPendingTransaction(ctx, userID)
@@ -194,7 +204,7 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 			if fetchErr != nil {
 				return nil, commonerrors.Wrap(ErrDatabaseQuery, fetchErr)
 			}
-			return s.handleExistingTransaction(ctx, existing)
+			return s.handleExistingTransaction(ctx, existing, userID, payload)
 		}
 
 		return nil, commonerrors.Wrap(ErrTransactionCreation, err)
@@ -538,11 +548,20 @@ func (s *Service) creditWalletFromPayment(ctx context.Context, tx pgx.Tx, userID
 // PRIVATE SERVICE METHODS - Transaction Status
 // =============================================================================
 
-// handleExistingTransaction checks and returns status of an existing transaction
+// handleExistingTransaction checks and returns status of an existing transaction.
+// A reused key counts as a retry only when the owner, amount and method all match.
 func (s *Service) handleExistingTransaction(
 	ctx context.Context,
 	existing payment.GikiWalletGatewayTransaction,
+	userID uuid.UUID,
+	payload TopUpRequest,
 ) (*TopUpResult, error) {
+	if existing.UserID != userID ||
+		existing.Amount != int64(common.AmountToLowestUnit(payload.Amount)) ||
+		existing.PaymentMethod != string(payload.Method) {
+		return nil, ErrDuplicateIdempotencyKey
+	}
+
 	switch existing.Status {
 	case payment.CurrentStatus(PaymentStatusSuccess):
 		credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, existing.TxnRefNo)

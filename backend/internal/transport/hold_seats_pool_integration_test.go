@@ -224,6 +224,14 @@ func seedHoldSeatsDeadlockFixture(t *testing.T, ctx context.Context, pool *pgxpo
 	`, fixture.routeID, fixture.role).Scan(&fixture.tripID)
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, 1)
+	`, fixture.tripID, fixture.pickupStopID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, 2)
+	`, fixture.tripID, fixture.dropoffStopID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
 		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)
 		VALUES ($1, 'OUTBOUND', 10, false)
 	`, fixture.role)

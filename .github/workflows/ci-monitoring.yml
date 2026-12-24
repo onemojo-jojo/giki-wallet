@@ -1,0 +1,49 @@
+name: Monitoring checks
+
+on:
+  pull_request:
+    paths: ['monitoring/**', '.github/workflows/ci-monitoring.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monitoring-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  monitoring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate configuration and test rules
+        run: |
+          run() { docker run --rm -v "$PWD/monitoring:/m:ro" -v "$PWD/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro" --entrypoint "$@"; }
+          prometheus=$(grep -o 'prom/prometheus:.*' monitoring/docker-compose.yml)
+          alertmanager=$(grep -o 'prom/alertmanager:.*' monitoring/docker-compose.yml)
+          run promtool "$prometheus" check config /m/prometheus.yml
+          run promtool "$prometheus" test rules /m/tests/alerts_test.yml
+          run amtool "$alertmanager" check-config /m/alertmanager.yml
+          route() { run amtool "$alertmanager" config routes test --config.file=/m/alertmanager.yml --verify.receivers="$@"; }
+          route heartbeat alertname=Watchdog severity=none
+          route discord alertname=BackendDown severity=critical
+          route discord alertname=HostMemoryLow severity=warning
+      - name: Every alert has a runbook and both firing and quiet tests
+        run: |
+          python3 - <<'PY'
+          import re
+          alerts = re.findall(r'- alert: (\w+)', open('monitoring/alerts.yml').read())
+          runbooks = open('monitoring/RUNBOOKS.md').read()
+          tests = open('monitoring/tests/alerts_test.yml').read()
+          for a in alerts:
+              assert f'\n## {a}\n' in runbooks, f'{a}: no runbook'
+              assert re.search(rf'alertname: {a}\n +exp_alerts:\n', tests), f'{a}: no firing test'
+              assert re.search(rf'alertname: {a}\n +exp_alerts: \[\]', tests), f'{a}: no quiet test'
+          print(len(alerts), 'alerts checked')
+          PY
+      - name: Test delivery, recovery and heartbeat
+        run: bash monitoring/tests/delivery_test.sh

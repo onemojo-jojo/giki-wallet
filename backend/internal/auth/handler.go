@@ -281,7 +281,11 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 
 	tokenPair, err := h.service.RefreshToken(r.Context(), cookie.Value)
 	if err != nil {
-		h.clearRefreshTokenCookie(w)
+		// Keep the cookie on server-side failures such as a pool timeout: the token may still be valid.
+		var appErr *commonerrors.AppError
+		if std_errors.As(err, &appErr) && appErr.StatusCode == http.StatusUnauthorized {
+			h.clearRefreshTokenCookie(w)
+		}
 		middleware.HandleError(w, err, requestID)
 		return
 	}

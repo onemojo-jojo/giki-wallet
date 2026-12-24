@@ -68,7 +68,7 @@ const (
 )
 
 // MountRoutes registers handlers and cooperative per-route request deadlines.
-func (s *Server) MountRoutes(appURL string) {
+func (s *Server) MountRoutes() {
 
 	r := s.Router
 
@@ -94,6 +94,10 @@ func (s *Server) MountRoutes(appURL string) {
 		r.With(middleware.RequestDeadline(paymentStatusDeadline)).Group(func(r chi.Router) {
 			r.Use(s.Auth.Authenticate)
 			r.Get("/status/{txnRefNo}", s.Payment.CheckStatus)
+		})
+
+		r.With(middleware.RequestDeadline(defaultRequestDeadline)).Group(func(r chi.Router) {
+			r.Use(s.Auth.Authenticate)
 			r.Get("/limit", s.Config.GetMaxTopUpLimit)
 			r.Get("/jazzcash-banner", s.Config.GetJazzCashBanner)
 		})
@@ -104,14 +108,22 @@ func (s *Server) MountRoutes(appURL string) {
 		})
 	})
 
-	callbackDeadline := middleware.RequestDeadline(paymentCallbackDeadline, middleware.WithRedirectPending())
-	r.With(middleware.WithPaymentAppURL(appURL), callbackDeadline).Post("/booking/payment/response", s.Payment.CardCallBack)
-	r.With(middleware.WithPaymentAppURL(appURL), callbackDeadline).Post("/booking/payment/response/", s.Payment.CardCallBack)
+	callbackDeadline := middleware.RequestDeadline(paymentCallbackDeadline)
+	r.With(callbackDeadline).Post("/booking/payment/response", s.Payment.CardCallBack)
+	r.With(callbackDeadline).Post("/booking/payment/response/", s.Payment.CardCallBack)
 
+	// chi allows one mount per path. Gateway verification sits beside the default group,
+	// not inside it, because a nested deadline could never exceed the outer 30s.
 	r.Route("/admin", func(r chi.Router) {
-		r.Use(s.Auth.RequireLogin("/admin/signin"))
+		r.Use(s.Auth.Authenticate)
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
+
 		r.With(middleware.RequestDeadline(adminGatewayVerifyDeadline)).Post("/transactions/gateway/{txnRefNo}/verify", s.Payment.VerifyGatewayTransaction)
+
+		r.Group(func(r chi.Router) {
+			r.Use(middleware.RequestDeadline(defaultRequestDeadline))
+			s.mountAdminRoutes(r)
+		})
 	})
 
 	r.Group(func(r chi.Router) {
@@ -148,83 +160,78 @@ func (s *Server) MountRoutes(appURL string) {
 			r.Get("/balance", s.Wallet.GetBalance)
 			r.Get("/history", s.Wallet.GetHistory)
 		})
-
-		s.mountAdminRoutes(r)
 	})
 }
 
+// mountAdminRoutes registers the admin routes that use the default deadline.
+// The caller mounts /admin and applies authentication and role checks.
 func (s *Server) mountAdminRoutes(r chi.Router) {
-	r.Route("/admin", func(r chi.Router) {
-		r.Use(s.Auth.Authenticate)
+	r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("Admin Dashboard"))
+	})
+
+	r.Get("/routes", s.Transport.ListRoutes)
+	r.Get("/routes/{route_id}/template", s.Transport.GetRouteTemplate)
+
+	r.Get("/trips", s.Transport.HandleWeeklyTrips)
+	r.Post("/trips", s.Transport.CreateTrip)
+	r.Put("/trips/{trip_id}", s.Transport.UpdateTrip)
+	r.Delete("/trips/{trip_id}", s.Transport.DeleteTrip)
+	r.Patch("/trips/{id}/status", s.Transport.UpdateTripManualStatus)
+	r.Patch("/trips/batch-status", s.Transport.BatchUpdateTripManualStatus)
+	r.Post("/trips/{id}/cancel", s.Transport.CancelTrip)
+
+	// Transport Revenue
+	r.Get("/transport/transactions", s.Transport.AdminGetRevenueTransactions)
+	r.Get("/transport/trips/export", s.Transport.HandleExportTrips)
+	r.Route("/transport/quota-overrides", func(r chi.Router) {
+		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin))
+		r.Put("/", s.Transport.SetQuotaOverrides)
+		r.Delete("/", s.Transport.DeleteQuotaOverrides)
+	})
+
+	// Tickets Management
+	r.Get("/tickets", s.Transport.HandleAdminTickets)
+
+	r.Route("/users", func(r chi.Router) {
+		r.Get("/", s.User.HandlerListUsers)
+		r.Post("/", s.User.HandlerAdminCreateUser)    // Create User (Admin Flow)
+		r.Put("/{user_id}", s.User.HandlerUpdateUser) // Update User
+		r.Delete("/{user_id}", s.User.HandlerDeleteUser)
+		r.Patch("/{user_id}/status", s.User.HandlerUpdateUserStatus)
+		r.Post("/{user_id}/approve", s.User.HandlerApproveEmployee)
+		r.Post("/{user_id}/reject", s.User.HandlerRejectEmployee)
+	})
+
+	r.Route("/transactions/gateway", func(r chi.Router) {
+		r.Get("/", s.Payment.ListGatewayTransactions)
+		r.Get("/export", s.Payment.HandleExportGatewayTransactions)
+		r.Get("/{txnRefNo}/logs", s.Payment.GetTransactionAuditLogs)
+	})
+
+	r.Route("/finance", func(r chi.Router) {
+		r.Get("/liability", s.Payment.GetLiabilityBalance)
+		r.Get("/revenue", s.Payment.GetRevenueBalance)
+		r.Get("/revenue/period", s.Payment.GetRevenuePeriodVolume)
+	})
+	r.Get("/finance/transactions", s.Wallet.GetAdminTransactions)
+	r.Get("/audit-logs", s.AuditHandler.HandlerListSecurityEvents)
+
+	// Worker Status
+	r.Get("/worker/status", func(w http.ResponseWriter, r *http.Request) {
+		requestID := middleware.GetRequestID(r.Context())
+		status, err := s.Worker.GetStatus(r.Context())
+		if err != nil {
+			middleware.HandleError(w, err, requestID)
+			return
+		}
+		common.ResponseWithJSON(w, http.StatusOK, status, requestID)
+	})
+
+	// System Configuration
+	r.Route("/settings", func(r chi.Router) {
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
-
-		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte("Admin Dashboard"))
-		})
-
-		r.Get("/routes", s.Transport.ListRoutes)
-		r.Get("/routes/{route_id}/template", s.Transport.GetRouteTemplate)
-
-		r.Get("/trips", s.Transport.HandleWeeklyTrips)
-		r.Post("/trips", s.Transport.CreateTrip)
-		r.Put("/trips/{trip_id}", s.Transport.UpdateTrip)
-		r.Delete("/trips/{trip_id}", s.Transport.DeleteTrip)
-		r.Patch("/trips/{id}/status", s.Transport.UpdateTripManualStatus)
-		r.Patch("/trips/batch-status", s.Transport.BatchUpdateTripManualStatus)
-		r.Post("/trips/{id}/cancel", s.Transport.CancelTrip)
-
-		// Transport Revenue
-		r.Get("/transport/transactions", s.Transport.AdminGetRevenueTransactions)
-		r.Get("/transport/trips/export", s.Transport.HandleExportTrips)
-		r.Route("/transport/quota-overrides", func(r chi.Router) {
-			r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin))
-			r.Put("/", s.Transport.SetQuotaOverrides)
-			r.Delete("/", s.Transport.DeleteQuotaOverrides)
-		})
-
-		// Tickets Management
-		r.Get("/tickets", s.Transport.HandleAdminTickets)
-
-		r.Route("/users", func(r chi.Router) {
-			r.Get("/", s.User.HandlerListUsers)
-			r.Post("/", s.User.HandlerAdminCreateUser)    // Create User (Admin Flow)
-			r.Put("/{user_id}", s.User.HandlerUpdateUser) // Update User
-			r.Delete("/{user_id}", s.User.HandlerDeleteUser)
-			r.Patch("/{user_id}/status", s.User.HandlerUpdateUserStatus)
-			r.Post("/{user_id}/approve", s.User.HandlerApproveEmployee)
-			r.Post("/{user_id}/reject", s.User.HandlerRejectEmployee)
-		})
-
-		r.Route("/transactions/gateway", func(r chi.Router) {
-			r.Get("/", s.Payment.ListGatewayTransactions)
-			r.Get("/export", s.Payment.HandleExportGatewayTransactions)
-			r.Get("/{txnRefNo}/logs", s.Payment.GetTransactionAuditLogs)
-		})
-
-		r.Route("/finance", func(r chi.Router) {
-			r.Get("/liability", s.Payment.GetLiabilityBalance)
-			r.Get("/revenue", s.Payment.GetRevenueBalance)
-			r.Get("/revenue/period", s.Payment.GetRevenuePeriodVolume)
-		})
-		r.Get("/finance/transactions", s.Wallet.GetAdminTransactions)
-		r.Get("/audit-logs", s.AuditHandler.HandlerListSecurityEvents)
-
-		// Worker Status
-		r.Get("/worker/status", func(w http.ResponseWriter, r *http.Request) {
-			requestID := middleware.GetRequestID(r.Context())
-			status, err := s.Worker.GetStatus(r.Context())
-			if err != nil {
-				middleware.HandleError(w, err, requestID)
-				return
-			}
-			common.ResponseWithJSON(w, http.StatusOK, status, requestID)
-		})
-
-		// System Configuration
-		r.Route("/settings", func(r chi.Router) {
-			r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
-			r.Get("/", s.Config.ListConfigs)
-			r.Put("/{key}", s.Config.UpdateConfig)
-		})
+		r.Get("/", s.Config.ListConfigs)
+		r.Put("/{key}", s.Config.UpdateConfig)
 	})
 }

@@ -43,7 +43,15 @@ type Service struct {
 	configS       *config_management.Service
 	AppURL        string
 	workerS       workerEnqueuer
+
+	finalizationTimeout time.Duration
 }
+
+const (
+	auditUpdateTimeout  = 5 * time.Second
+	pollingQueryTimeout = 30 * time.Second
+	finalizationTimeout = 60 * time.Second // per phase, see runFinalizationTx
+)
 
 // workerEnqueuer is the minimal interface the payment service needs from the worker.
 type workerEnqueuer interface {
@@ -70,6 +78,8 @@ func NewService(dbPool *pgxpool.Pool, gatewayClient gateway.Gateway, walletS *wa
 		configS:       configS,
 		AppURL:        appURL,
 		workerS:       workerS,
+
+		finalizationTimeout: finalizationTimeout,
 	}
 }
 
@@ -245,6 +255,9 @@ func (s *Service) LogCardCallbackAudit(ctx context.Context, formData url.Values)
 }
 
 func (s *Service) MarkAuditFailed(ctx context.Context, auditID uuid.UUID, errorMsg string) {
+	// The audit outcome must still be recorded when the request's deadline is what failed.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditUpdateTimeout)
+	defer cancel()
 
 	err := s.q.MarkAuditFailed(ctx, payment.MarkAuditFailedParams{
 		ID:           auditID,
@@ -257,6 +270,9 @@ func (s *Service) MarkAuditFailed(ctx context.Context, auditID uuid.UUID, errorM
 }
 
 func (s *Service) MarkAuditProcessed(ctx context.Context, auditID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditUpdateTimeout)
+	defer cancel()
+
 	err := s.q.MarkAuditProcessed(ctx, auditID)
 	if err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to mark audit as processed: %w", err)), "audit-background")
@@ -587,7 +603,14 @@ func (s *Service) checkTransactionStatus(
 			}
 		}
 
-		return MapInquiryToTopUpResult(existing, *inquiryResult), nil
+		result := MapInquiryToTopUpResult(existing, *inquiryResult)
+		if paymentStatus == PaymentStatusSuccess && isTimeout(finalizeErr) {
+			// The status is saved but the credit timed out. Report PENDING so the client
+			// keeps polling: each status check runs the idempotent credit again.
+			result.Status = PaymentStatusPending
+			result.Message = "Payment received. Your balance is being updated."
+		}
+		return result, nil
 
 	case PaymentStatusPending, PaymentStatusUnknown:
 		if time.Since(existing.CreatedAt) > 180*time.Second {
@@ -613,7 +636,10 @@ func (s *Service) checkTransactionStatus(
 
 // startPollingForTransaction polls gateway for transaction status updates
 func (s *Service) startPollingForTransaction(txRefNo string) {
-	conn, err := s.dbPool.Acquire(context.Background())
+	// If no connection frees up in time, the row stays PENDING for the reconciliation sweep.
+	acquireCtx, cancelAcquire := context.WithTimeout(context.Background(), pollingQueryTimeout)
+	conn, err := s.dbPool.Acquire(acquireCtx)
+	cancelAcquire()
 	if err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to acquire db connection for polling: %w", err)), "polling-"+txRefNo)
 		return
@@ -624,7 +650,9 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 	paymentQ := payment.New(conn)
 
 	// Acquire polling lock
-	_, err = paymentQ.UpdatePollingStatus(context.Background(), txRefNo)
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), pollingQueryTimeout)
+	_, err = paymentQ.UpdatePollingStatus(lockCtx, txRefNo)
+	cancelLock()
 	if err != nil {
 		// polling already started or transaction not found
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling already started or transaction not found: %w", err)), "polling-"+txRefNo)
@@ -653,7 +681,8 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 
 // handlePollingTimeout handles timeout during polling
 func (s *Service) handlePollingTimeout(paymentQ *payment.Queries, txRefNo string) {
-	cleanupCtx := context.Background()
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), pollingQueryTimeout)
+	defer cancel()
 
 	if err := paymentQ.ClearPollingStatus(cleanupCtx, txRefNo); err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to clear polling status: %w", err)), "polling-"+txRefNo)
@@ -677,8 +706,8 @@ func (s *Service) pollTransactionOnce(ctx context.Context, txRefNo string) bool 
 	}
 
 	// 3. Database Transaction Block
-	done, _ := s.finalizeTransaction(ctx, txRefNo, inquiryResult)
-	return done
+	done, err := s.finalizeTransaction(ctx, txRefNo, inquiryResult)
+	return done && !isTimeout(err) // a credit that timed out is retried on the next tick
 }
 
 func (s *Service) finalizeTransaction(ctx context.Context, txRefNo string, inquiry *gateway.InquiryResponse) (bool, error) {
@@ -689,10 +718,17 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 	status := GatewayStatusToPaymentStatus(gwStatus)
 	isTerminal := status == PaymentStatusSuccess || status == PaymentStatusFailed
 
+	runTx := s.runFinalizationTx
+	if !isTerminal {
+		runTx = func(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+			return common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error { return fn(ctx, tx) })
+		}
+	}
+
 	// 1. PHASE 1: Update Status (PERSISTENT & INDEPENDENT)
 	// We want this to stick even if Phase 2 fails.
 	var existing payment.GikiWalletGatewayTransaction
-	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+	err := runTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		paymentQ := s.q.WithTx(tx)
 
 		var err error
@@ -732,7 +768,7 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 	// This runs in a SEPARATE transaction. If this fails (e.g. unique constraint),
 	// it won't roll back the Status Update from Phase 1.
 	if isTerminal && status == PaymentStatusSuccess {
-		creditErr := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		creditErr := runTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 			// Check for recovery logging inside the credit transaction
 			if existing.Status != payment.CurrentStatusSUCCESS {
 				middleware.LogAppError(fmt.Errorf("RECONCILIATION RECOVERY: Transaction %s recovered to SUCCESS from %s", txRefNo, existing.Status), "reconciliation-recovery")
@@ -757,6 +793,33 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 	}
 
 	return isTerminal, nil
+}
+
+// runFinalizationTx runs one phase of recording a terminal gateway result.
+//
+// Status and credit commit separately, and the reconciler skips SUCCESS rows, so giving
+// up between them leaves a paid top-up uncredited. A request deadline or one 5s pool
+// wait must not cause that: each phase gets its own budget, and a pool timeout is
+// retried within it (safe, because nothing ran). This does not make the two phases
+// atomic; a crash or a longer outage between them still needs #89.
+func (s *Service) runFinalizationTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.finalizationTimeout)
+	defer cancel()
+
+	for {
+		err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error { return fn(ctx, tx) })
+		var appErr *commonerrors.AppError
+		if errors.As(err, &appErr) && appErr.Code == commonerrors.ErrDBPoolTimeout.Code && ctx.Err() == nil {
+			continue
+		}
+		return err
+	}
+}
+
+func isTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) ||
+		commonerrors.HasCode(err, commonerrors.ErrDBPoolTimeout.Code) ||
+		commonerrors.HasCode(err, commonerrors.ErrRequestTimeout.Code)
 }
 
 func inquiryStatusCode(inquiry *gateway.InquiryResponse) string {

@@ -2,91 +2,41 @@ package middleware
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/hash-walker/giki-wallet/internal/common"
+	"github.com/stretchr/testify/require"
 )
 
-func TestRequestDeadlineJSONWhenNoWrite(t *testing.T) {
-	handler := RequestDeadline(20 * time.Millisecond)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestRequestDeadlineAnswersWhenHandlerDoesNot(t *testing.T) {
+	rec := httptest.NewRecorder()
+	RequestDeadline(10*time.Millisecond)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
-	}))
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req = req.WithContext(context.WithValue(req.Context(), requestIDKey, "test-req"))
-	rec := httptest.NewRecorder()
-
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusGatewayTimeout {
-		t.Fatalf("status=%d want 504", rec.Code)
-	}
-
-	var body common.APIResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	errObj, ok := body.Error.(map[string]interface{})
-	if !ok {
-		t.Fatalf("unexpected error shape: %T", body.Error)
-	}
-	if errObj["code"] != "REQUEST_TIMEOUT" {
-		t.Fatalf("code=%v", errObj["code"])
-	}
+	requireErrorResponse(t, rec, http.StatusGatewayTimeout, "REQUEST_TIMEOUT")
 }
 
-func TestRequestDeadlineSkipsWhenHandlerWrote(t *testing.T) {
-	handler := RequestDeadline(time.Millisecond)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-		time.Sleep(5 * time.Millisecond)
-	}))
-
+func TestRequestDeadlineKeepsHandlerResponse(t *testing.T) {
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d", rec.Code)
-	}
-}
-
-func TestRequestDeadlineRedirectPending(t *testing.T) {
-	handler := WithPaymentAppURL("https://app.example")(
-		RequestDeadline(20*time.Millisecond, WithRedirectPending())(
-			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				<-r.Context().Done()
-			}),
-		),
-	)
-
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("status=%d", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != "https://app.example/payment/pending" {
-		t.Fatalf("location=%q", loc)
-	}
-}
-
-func TestRequestDeadlineDoesNot504OnParentCancel(t *testing.T) {
-	handler := RequestDeadline(50 * time.Millisecond)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	RequestDeadline(10*time.Millisecond)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
-	}))
+		http.Redirect(w, r, "/payment/pending", http.StatusSeeOther)
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 
-	parent, cancel := context.WithCancel(context.Background())
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+	require.Equal(t, "/payment/pending", rec.Header().Get("Location"))
+}
+
+func TestRequestDeadlineIgnoresClientCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req = req.WithContext(context.WithValue(parent, requestIDKey, "test-cancel"))
 	rec := httptest.NewRecorder()
+	RequestDeadline(time.Minute)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx))
 
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code == http.StatusGatewayTimeout {
-		t.Fatalf("unexpected 504 on parent cancellation, status=%d", rec.Code)
-	}
+	require.Empty(t, rec.Body.String())
 }

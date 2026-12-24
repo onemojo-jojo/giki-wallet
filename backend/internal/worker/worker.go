@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -14,13 +15,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const (
+	jobQueryTimeout  = 30 * time.Second // fetching a job or recording its outcome
+	reconcileTimeout = 90 * time.Second // must outlast the gateway client's own 45s timeout
+	sweepTimeout     = 2 * time.Minute
+)
+
 type JobWorker struct {
-	q              *worker.Queries
-	dbPool         *pgxpool.Pool
-	mailer         *mailer.GraphSender
-	lastHeartbeat  time.Time
-	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
-	staleFetcher   func(ctx context.Context) []string
+	q             *worker.Queries
+	dbPool        *pgxpool.Pool
+	mailer        *mailer.GraphSender
+	lastHeartbeat time.Time
+	reconcileFunc func(ctx context.Context, txnRefNo string, attempt int) error
+	staleFetcher  func(ctx context.Context) []string
 }
 
 func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
@@ -99,31 +106,33 @@ func (w *JobWorker) StartStatusTicker(ctx context.Context) {
 			return
 		case <-ticker.C:
 			w.lastHeartbeat = time.Now()
-			if err := w.q.AutoOpenTrips(ctx); err != nil {
-				middleware.LogAppError(err, "Error opening trips")
-			}
-
-			if err := w.q.AutoCloseTrips(ctx); err != nil {
-				middleware.LogAppError(err, "Error closing trips")
-			}
+			w.runSweep(ctx, "Error opening trips", w.q.AutoOpenTrips)
+			w.runSweep(ctx, "Error closing trips", w.q.AutoCloseTrips)
 		case <-pruneTicker.C:
 			// Cleanup old data to maintain DB scale
-			if err := w.q.PruneCompletedJobs(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning jobs")
-			}
-			if err := w.q.PruneExpiredTokens(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning access tokens")
-			}
-			if err := w.q.PruneExpiredRefreshTokens(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning refresh tokens")
-			}
+			w.runSweep(ctx, "Error pruning jobs", w.q.PruneCompletedJobs)
+			w.runSweep(ctx, "Error pruning access tokens", w.q.PruneExpiredTokens)
+			w.runSweep(ctx, "Error pruning refresh tokens", w.q.PruneExpiredRefreshTokens)
 		case <-reconcileTicker.C:
 			w.runReconciliationSweep(ctx)
 		}
 	}
 }
 
+// runSweep gives each maintenance query its own deadline so one cannot starve the next.
+func (w *JobWorker) runSweep(ctx context.Context, failure string, query func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(ctx, sweepTimeout)
+	defer cancel()
+
+	if err := query(ctx); err != nil {
+		middleware.LogAppError(err, failure)
+	}
+}
+
 func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, sweepTimeout)
+	defer cancel()
+
 	if w.reconcileFunc == nil || w.staleFetcher == nil {
 		// Not wired yet — skip.
 		return
@@ -149,10 +158,16 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 	}
 }
 
-
 func (w *JobWorker) processNextJob(ctx context.Context) {
-	job, err := w.q.FetchNextJob(ctx)
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, jobQueryTimeout)
+	job, err := w.q.FetchNextJob(fetchCtx)
+	cancelFetch()
 	if err != nil {
+		// Only timeouts are logged: an empty queue is normal, and instant failures
+		// would repeat every 200ms on every worker.
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[worker] FetchNextJob timed out: %v", err)
+		}
 		return
 	}
 
@@ -176,19 +191,29 @@ func (w *JobWorker) processNextJob(ctx context.Context) {
 	case "SEND_PASSWORD_RESET_EMAIL":
 		processErr = w.handlePasswordReset(job.Payload)
 	case "RECONCILE_PAYMENT":
-		processErr = w.handlePaymentReconciliation(ctx, job.Payload)
+		reconcileCtx, cancelReconcile := context.WithTimeout(ctx, reconcileTimeout)
+		processErr = w.handlePaymentReconciliation(reconcileCtx, job.Payload)
+		cancelReconcile()
 	default:
 		log.Printf("Unknown job type: %s", job.JobType)
 		processErr = fmt.Errorf("unknown job type")
 	}
 
+	// A fresh deadline: the job may have used up its own.
+	recordCtx, cancelRecord := context.WithTimeout(ctx, jobQueryTimeout)
+	defer cancelRecord()
+
+	var recordErr error
 	if processErr != nil {
-		w.q.FailJob(ctx, worker.FailJobParams{
+		recordErr = w.q.FailJob(recordCtx, worker.FailJobParams{
 			ID:        job.ID,
 			LastError: common.StringToText(processErr.Error()),
 		})
 	} else {
-		w.q.CompleteJob(ctx, job.ID)
+		recordErr = w.q.CompleteJob(recordCtx, job.ID)
+	}
+	if recordErr != nil {
+		log.Printf("[worker] failed to record outcome of job %s: %v", job.ID, recordErr)
 	}
 }
 

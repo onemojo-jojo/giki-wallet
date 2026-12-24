@@ -85,9 +85,11 @@ func main() {
 
 	// Config Service (Initialize early for dependencies)
 	configService := config_management.NewService(pool)
-	if err := configService.Initialize(ctx); err != nil {
+	initCtx, cancelInit := context.WithTimeout(ctx, 30*time.Second)
+	if err := configService.Initialize(initCtx); err != nil {
 		log.Printf("Warning: Failed to initialize system configs: %v", err)
 	}
+	cancelInit()
 	configHandler := config_management.NewHandler(configService)
 
 	// Load App Timezone
@@ -123,7 +125,7 @@ func main() {
 	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler)
 	metrics := monitoring.New(pool)
 	srv.Router.Use(metrics.Middleware)
-	srv.MountRoutes(cfg.Server.AppURL)
+	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
 
 	allowedOrigins := []string{strings.TrimRight(cfg.Server.AppURL, "/")}

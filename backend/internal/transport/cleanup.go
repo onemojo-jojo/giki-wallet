@@ -6,11 +6,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/transport/transport_db"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	expiredHoldsQueryTimeout = 30 * time.Second
+	holdCleanupTimeout       = 30 * time.Second // per hold, so one blocked hold cannot stall the rest
 )
 
 // CleanupExpiredHolds runs periodically to reclaim seats from expired holds
@@ -19,7 +25,9 @@ func CleanupExpiredHolds(dbPool *pgxpool.Pool, q *transport_db.Queries) {
 	ctx := context.Background()
 
 	// Get list of expired holds (no transaction yet - just a query)
-	expiredHolds, err := q.GetExpiredHolds(ctx)
+	listCtx, cancelList := context.WithTimeout(ctx, expiredHoldsQueryTimeout)
+	expiredHolds, err := q.GetExpiredHolds(listCtx)
+	cancelList()
 	if err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, err), "cleanup-holds-get-expired")
 		return
@@ -47,42 +55,38 @@ func CleanupExpiredHolds(dbPool *pgxpool.Pool, q *transport_db.Queries) {
 
 // cleanupSingleHold processes a single expired hold in its own transaction
 func cleanupSingleHold(ctx context.Context, dbPool *pgxpool.Pool, q *transport_db.Queries, holdID, tripID uuid.UUID) error {
-	tx, err := dbPool.Begin(ctx)
-	if err != nil {
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
-	defer tx.Rollback(ctx)
+	ctx, cancel := context.WithTimeout(ctx, holdCleanupTimeout)
+	defer cancel()
 
-	qtx := q.WithTx(tx)
+	return common.WithTransaction(ctx, dbPool, func(tx pgx.Tx) error {
+		qtx := q.WithTx(tx)
 
-	// Lock the hold first (consistent lock order: hold -> trip, same as ConfirmBatch)
-	_, err = qtx.GetHoldForUpdate(ctx, holdID)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			// Hold already deleted (race with ConfirmBatch), this is fine
-			return nil
+		// Lock the hold first (consistent lock order: hold -> trip, same as ConfirmBatch)
+		if _, err := qtx.GetHoldForUpdate(ctx, holdID); err != nil {
+			if err == pgx.ErrNoRows {
+				// Hold already deleted (race with ConfirmBatch), this is fine
+				return nil
+			}
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 		}
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
 
-	// Then lock the trip
-	_, err = qtx.GetTripForUpdate(ctx, tripID)
-	if err != nil {
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
+		// Then lock the trip
+		if _, err := qtx.GetTripForUpdate(ctx, tripID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
 
-	// Give seat back
-	if err := qtx.IncrementTripSeat(ctx, tripID); err != nil {
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
+		// Give seat back
+		if err := qtx.IncrementTripSeat(ctx, tripID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
 
-	// Delete hold record
-	if err := qtx.DeleteHold(ctx, holdID); err != nil {
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
+		// Delete hold record
+		if err := qtx.DeleteHold(ctx, holdID); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
 
-	// Commit this individual transaction
-	return tx.Commit(ctx)
+		return nil
+	})
 }
 
 // StartCleanupWorker starts a background goroutine that runs cleanup periodically

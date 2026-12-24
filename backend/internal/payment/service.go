@@ -350,15 +350,24 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 		callback.Message = "Transaction has already completed"
 	}
 
-	if !alreadySuccessful {
-		updated, err := paymentQ.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
-			Status:            payment.CurrentStatus(paymentStatus),
-			TxnRefNo:          callback.TxnRefNo,
-			GatewayMessage:    pgtype.Text{String: callback.Message, Valid: callback.Message != ""},
-			GatewayStatusCode: pgtype.Text{String: callback.ResponseCode, Valid: callback.ResponseCode != ""},
-			GatewayRrn:        pgtype.Text{String: callback.RRN, Valid: callback.RRN != ""},
-			RawResponse:       marshalGatewayResponse(callback.Raw),
-		})
+	update := payment.UpdateGatewayTransactionStatusParams{
+		Status:            payment.CurrentStatus(paymentStatus),
+		TxnRefNo:          callback.TxnRefNo,
+		GatewayMessage:    pgtype.Text{String: callback.Message, Valid: callback.Message != ""},
+		GatewayStatusCode: pgtype.Text{String: callback.ResponseCode, Valid: callback.ResponseCode != ""},
+		GatewayRrn:        pgtype.Text{String: callback.RRN, Valid: callback.RRN != ""},
+		RawResponse:       marshalGatewayResponse(callback.Raw),
+	}
+	if isPaidCreditPending(gatewayTxn) && paymentStatus != PaymentStatusSuccess {
+		// The gateway confirmed this payment earlier, so a late response cannot undo it.
+		paymentStatus = PaymentStatusSuccess
+		callback.Status = gateway.StatusSuccess
+		callback.Message = "Transaction has already completed"
+		update = recoveredPaymentUpdate(gatewayTxn)
+	}
+
+	if !alreadySuccessful && paymentStatus != PaymentStatusSuccess {
+		updated, err := paymentQ.UpdateGatewayTransactionStatus(ctx, update)
 
 		if err != nil {
 			return nil, commonerrors.Wrap(ErrTransactionUpdate, err)
@@ -372,20 +381,18 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 	case PaymentStatusFailed:
 		s.MarkAuditFailed(ctx, auditID, fmt.Sprintf("Gateway logic: %s (%s)", callback.Message, callback.ResponseCode))
 	case PaymentStatusSuccess:
-		err = s.creditWalletFromPayment(ctx, tx, gatewayTxn.UserID, gatewayTxn.Amount, gatewayTxn.TxnRefNo)
+		creditErr, err := s.settlePaidTransaction(ctx, tx, gatewayTxn, update)
 		if err != nil {
-			if errors.Is(err, ErrIdempotentSuccess) {
-				return MapCardCallbackToTopUpResult(gatewayTxn, callback), nil
-			}
 			return nil, err
+		}
+		if creditErr != nil {
+			middleware.LogAppError(fmt.Errorf("wallet credit failed for paid card transaction %s: %w", gatewayTxn.TxnRefNo, creditErr), "payment-integrity")
+			s.MarkAuditFailed(ctx, auditID, creditErr.Error())
+			return markCreditPending(MapCardCallbackToTopUpResult(gatewayTxn, callback)), nil
 		}
 
 		s.MarkAuditProcessed(ctx, auditID)
 	}
-	if err != nil {
-		// Don't fail the whole operation for this
-	}
-
 	return MapCardCallbackToTopUpResult(gatewayTxn, callback), nil
 }
 
@@ -461,6 +468,9 @@ func (s *Service) initiateCardPayment(
 
 	if txn.Status != "PENDING" {
 		return "", fmt.Errorf("transaction is not pending")
+	}
+	if isPaidCreditPending(txn) {
+		return "", fmt.Errorf("transaction is already paid")
 	}
 
 	now := NowPKT()
@@ -619,6 +629,21 @@ func (s *Service) checkTransactionStatus(
 	ctx context.Context,
 	existing payment.GikiWalletGatewayTransaction,
 ) (*TopUpResult, error) {
+	if isPaidCreditPending(existing) {
+		// Already confirmed by the gateway: only the wallet credit is left. A failure is
+		// logged and the stored state below decides what the user sees.
+		if creditErr := s.creditPaidTransaction(ctx, existing.TxnRefNo); creditErr != nil {
+			middleware.LogAppError(fmt.Errorf("wallet credit retry failed for %s: %w", existing.TxnRefNo, creditErr), "payment-integrity")
+		}
+		return s.withStoredSuccess(ctx, &TopUpResult{
+			ID:            existing.ID,
+			TxnRefNo:      existing.TxnRefNo,
+			Status:        PaymentStatusPending,
+			PaymentMethod: PaymentMethod(existing.PaymentMethod),
+			Amount:        float64(existing.Amount),
+		})
+	}
+
 	// External API call - no transaction held
 	inquiryResult, err := s.gatewayClient.Inquiry(ctx, gateway.InquiryRequest{TxnRefNo: existing.TxnRefNo})
 
@@ -631,8 +656,7 @@ func (s *Service) checkTransactionStatus(
 	switch paymentStatus {
 	case PaymentStatusSuccess, PaymentStatusFailed:
 		if _, finalizeErr := s.finalizeTransaction(ctx, existing.TxnRefNo, inquiryResult); finalizeErr != nil {
-			if paymentStatus == PaymentStatusSuccess {
-				// Paid, but the credit rolled back. The row stays recoverable for the sweep.
+			if errors.Is(finalizeErr, errCreditPending) {
 				return markCreditPending(MapInquiryToTopUpResult(existing, *inquiryResult)), nil
 			}
 			err := commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("failed to finalize transaction: %w", finalizeErr))
@@ -675,6 +699,9 @@ func (s *Service) withStoredSuccess(ctx context.Context, result *TopUpResult) (*
 	stored, err := s.q.GetTransactionByTxnRefNo(ctx, result.TxnRefNo)
 	if err != nil {
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+	}
+	if isPaidCreditPending(stored) {
+		return markCreditPending(result), nil
 	}
 	if stored.Status != payment.CurrentStatusSUCCESS {
 		return result, nil
@@ -791,11 +818,88 @@ func (s *Service) finalizeTransaction(ctx context.Context, txRefNo string, inqui
 	return s.finalizeGatewayStatus(ctx, txRefNo, inquiry.Status, inquiry.Message, inquiryStatusCode(inquiry), inquiry.RRN, inquiry.Raw)
 }
 
+// paidCreditPendingCode in gateway_status_code marks a PENDING row whose payment the gateway
+// confirmed but whose wallet credit rolled back. The SQL guards use the same literal.
+const paidCreditPendingCode = "PAID_CREDIT_PENDING"
+
+// errCreditPending means the payment is recorded as paid and its credit is left to recovery.
+var errCreditPending = errors.New("payment confirmed but wallet credit pending")
+
+func isPaidCreditPending(txn payment.GikiWalletGatewayTransaction) bool {
+	return txn.Status != payment.CurrentStatusSUCCESS && txn.GatewayStatusCode.String == paidCreditPendingCode
+}
+
+// recoveredPaymentUpdate completes a paid row while keeping the confirmed gateway response.
+func recoveredPaymentUpdate(txn payment.GikiWalletGatewayTransaction) payment.UpdateGatewayTransactionStatusParams {
+	return payment.UpdateGatewayTransactionStatusParams{
+		Status:            payment.CurrentStatusSUCCESS,
+		TxnRefNo:          txn.TxnRefNo,
+		GatewayMessage:    pgtype.Text{String: "Wallet credited after a delayed retry", Valid: true},
+		GatewayStatusCode: pgtype.Text{String: "CREDIT_RECOVERED", Valid: true},
+		GatewayRrn:        txn.GatewayRrn,
+		RawResponse:       txn.RawResponse,
+	}
+}
+
+// completePaidTransaction stores SUCCESS and the deposit. Both commit or roll back with tx.
+func (s *Service) completePaidTransaction(ctx context.Context, tx pgx.Tx, existing payment.GikiWalletGatewayTransaction, update payment.UpdateGatewayTransactionStatusParams) error {
+	paymentQ := s.q.WithTx(tx)
+	if existing.Status != payment.CurrentStatusSUCCESS {
+		updated, err := paymentQ.UpdateGatewayTransactionStatus(ctx, update)
+		if err != nil {
+			return err
+		}
+		if updated != 1 {
+			return fmt.Errorf("status write refused for %s", existing.TxnRefNo)
+		}
+	}
+	if err := paymentQ.ClearPollingStatus(ctx, existing.TxnRefNo); err != nil {
+		return err
+	}
+	return s.creditWalletFromPayment(ctx, tx, existing.UserID, existing.Amount, existing.TxnRefNo)
+}
+
+// settlePaidTransaction completes a payment the gateway confirmed. If the credit fails, only
+// the savepoint rolls back and the row is recorded as paid in the same transaction, so there
+// is no gap in which a crash or a late failure could lose the payment. The caller must hold
+// the row lock and commit tx when err is nil, even if creditErr is set.
+func (s *Service) settlePaidTransaction(ctx context.Context, tx pgx.Tx, existing payment.GikiWalletGatewayTransaction, update payment.UpdateGatewayTransactionStatusParams) (creditErr, err error) {
+	savepoint, err := tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	creditErr = s.completePaidTransaction(ctx, savepoint, existing, update)
+	if creditErr == nil {
+		return nil, savepoint.Commit(ctx)
+	}
+	if err := savepoint.Rollback(ctx); err != nil {
+		return creditErr, err
+	}
+	if existing.Status == payment.CurrentStatusSUCCESS {
+		// The orphan sweep already recovers SUCCESS rows without a deposit.
+		return creditErr, nil
+	}
+	marked, err := s.q.WithTx(tx).MarkGatewayPaidCreditPending(ctx, payment.MarkGatewayPaidCreditPendingParams{
+		TxnRefNo:    existing.TxnRefNo,
+		GatewayRrn:  update.GatewayRrn,
+		RawResponse: update.RawResponse,
+	})
+	if err != nil {
+		return creditErr, err
+	}
+	if marked != 1 {
+		return creditErr, fmt.Errorf("could not record %s as paid", existing.TxnRefNo)
+	}
+	return creditErr, nil
+}
+
 // finalizeGatewayStatus stores the gateway result and, for SUCCESS, credits the wallet in
-// the same transaction. It reports whether the payment is resolved.
+// the same transaction. It reports whether the payment is resolved, or errCreditPending if
+// the payment was recorded as paid without its credit.
 func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwStatus gateway.Status, message, statusCode, rrn string, raw map[string]any) (bool, error) {
 	status := GatewayStatusToPaymentStatus(gwStatus)
 	isTerminal := status == PaymentStatusSuccess || status == PaymentStatusFailed
+	var creditErr error
 
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		paymentQ := s.q.WithTx(tx)
@@ -811,14 +915,30 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 			return paymentQ.ClearPollingStatus(ctx, txRefNo)
 		}
 
-		updated, updateErr := paymentQ.UpdateGatewayTransactionStatus(ctx, payment.UpdateGatewayTransactionStatusParams{
+		update := payment.UpdateGatewayTransactionStatusParams{
 			Status:            payment.CurrentStatus(status),
 			TxnRefNo:          txRefNo,
 			GatewayMessage:    pgtype.Text{String: message, Valid: message != ""},
 			GatewayStatusCode: pgtype.Text{String: statusCode, Valid: statusCode != ""},
 			GatewayRrn:        pgtype.Text{String: rrn, Valid: rrn != ""},
 			RawResponse:       marshalGatewayResponse(raw),
-		})
+		}
+		if isPaidCreditPending(existing) && status != PaymentStatusSuccess {
+			// The gateway confirmed this payment earlier: finish its credit instead.
+			middleware.LogAppError(fmt.Errorf("ignored late %s (code %s) for %s: already paid", status, statusCode, txRefNo), "payment-integrity")
+			status, isTerminal = PaymentStatusSuccess, true
+			update = recoveredPaymentUpdate(existing)
+		}
+
+		if status == PaymentStatusSuccess {
+			if existing.Status != payment.CurrentStatusSUCCESS {
+				middleware.LogAppError(fmt.Errorf("RECONCILIATION RECOVERY: Transaction %s recovered to SUCCESS from %s", txRefNo, existing.Status), "reconciliation-recovery")
+			}
+			creditErr, err = s.settlePaidTransaction(ctx, tx, existing, update)
+			return err
+		}
+
+		updated, updateErr := paymentQ.UpdateGatewayTransactionStatus(ctx, update)
 		if updateErr != nil {
 			return updateErr
 		}
@@ -826,22 +946,12 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 			return fmt.Errorf("status write refused for %s", txRefNo)
 		}
 
-		if status == PaymentStatusSuccess {
-			if cleaningErr := paymentQ.ClearPollingStatus(ctx, txRefNo); cleaningErr != nil {
-				return cleaningErr
-			}
-		}
-
-		if status == PaymentStatusSuccess {
-			if existing.Status != payment.CurrentStatusSUCCESS {
-				middleware.LogAppError(fmt.Errorf("RECONCILIATION RECOVERY: Transaction %s recovered to SUCCESS from %s", txRefNo, existing.Status), "reconciliation-recovery")
-			}
-			return s.creditWalletFromPayment(ctx, tx, existing.UserID, existing.Amount, existing.TxnRefNo)
-		}
-
 		return nil
 	})
 
+	if err == nil && creditErr != nil {
+		err = fmt.Errorf("%w: %w", errCreditPending, creditErr)
+	}
 	if err != nil {
 		middleware.LogAppError(fmt.Errorf("gateway finalization failed for %s: %w", txRefNo, err), "payment-finalizer")
 		return false, err
@@ -1192,6 +1302,11 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 		return s.recoverMissingWalletCredit(ctx, txnRefNo, attempt)
 	}
 
+	if isPaidCreditPending(txn) {
+		// Do not ask the gateway again: a late negative answer cannot undo a confirmed payment.
+		return s.recoverMissingWalletCredit(ctx, txnRefNo, attempt)
+	}
+
 	if txn.Status == payment.CurrentStatusFAILED {
 		log.Printf("[reconciliation] %s is already FAILED, skipping", txnRefNo)
 		return nil
@@ -1254,31 +1369,27 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 
 const orphanCreditMaxAttempts = 5
 
-// recoverMissingWalletCredit credits the wallet for a gateway row already marked SUCCESS.
-// A nil error means credited or retry queued; check for the deposit before reporting SUCCESS.
-func (s *Service) recoverMissingWalletCredit(ctx context.Context, txnRefNo string, attempt int) error {
-	credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, txnRefNo)
-	if depositErr != nil {
-		return fmt.Errorf("[reconciliation] HasJazzCashDeposit failed for %s: %w", txnRefNo, depositErr)
-	}
-	if credited {
-		return nil
-	}
-
-	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
-		paymentQ := s.q.WithTx(tx)
-		existing, err := paymentQ.GetTransactionByTxnRefNoForUpdate(ctx, txnRefNo)
+// creditPaidTransaction credits a payment the gateway confirmed: a SUCCESS row without its
+// deposit, or a PENDING row recorded as paid, which becomes SUCCESS in the same transaction.
+func (s *Service) creditPaidTransaction(ctx context.Context, txnRefNo string) error {
+	return common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		existing, err := s.q.WithTx(tx).GetTransactionByTxnRefNoForUpdate(ctx, txnRefNo)
 		if err != nil {
 			return err
 		}
-		if existing.Status != payment.CurrentStatusSUCCESS {
+		if existing.Status != payment.CurrentStatusSUCCESS && !isPaidCreditPending(existing) {
 			return nil
 		}
-		return s.creditWalletFromPayment(ctx, tx, existing.UserID, existing.Amount, existing.TxnRefNo)
+		return s.completePaidTransaction(ctx, tx, existing, recoveredPaymentUpdate(existing))
 	})
+}
 
+// recoverMissingWalletCredit credits a confirmed payment and queues a retry if that fails.
+// A nil error means credited or retry queued; check for the deposit before reporting SUCCESS.
+func (s *Service) recoverMissingWalletCredit(ctx context.Context, txnRefNo string, attempt int) error {
+	err := s.creditPaidTransaction(ctx, txnRefNo)
 	if err == nil {
-		log.Printf("[reconciliation] Recovered wallet credit for orphaned SUCCESS %s", txnRefNo)
+		log.Printf("[reconciliation] Wallet credit is complete for paid transaction %s", txnRefNo)
 		return nil
 	}
 

@@ -129,6 +129,8 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 
 	if result.Status == PaymentStatusSuccess {
 		http.Redirect(w, r, h.pService.AppURL+"/payment/success?txn="+result.TxnRefNo, http.StatusSeeOther)
+	} else if result.CreditPending {
+		http.Redirect(w, r, h.pService.AppURL+"/payment/pending?txn="+result.TxnRefNo, http.StatusSeeOther)
 	} else {
 		http.Redirect(w, r, h.pService.AppURL+"/payment/failed?txn="+result.TxnRefNo, http.StatusSeeOther)
 	}

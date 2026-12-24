@@ -4,9 +4,10 @@ VALUES ($1, $2,$3,$4, $5, $6, $7)
 RETURNING *;
 
 -- name: UpdateGatewayTransactionStatus :execrows
--- Never downgrades a committed SUCCESS; callers must treat 0 rows as a refused write.
--- updated_at also dates the polling lock, so it uses clock_timestamp(): NOW() is the
--- transaction start and could move it back behind a lock taken while this write waited.
+-- Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
+-- callers must treat 0 rows as a refused write.
+-- updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
+-- the transaction start and could move it back behind a lock taken while the write waited.
 UPDATE giki_wallet.gateway_transactions 
 SET status = sqlc.arg('status')::current_status, 
     gateway_message = sqlc.narg('gateway_message'), 
@@ -15,7 +16,23 @@ SET status = sqlc.arg('status')::current_status,
     raw_response = sqlc.narg('raw_response'),
     updated_at = clock_timestamp()
 WHERE txn_ref_no = sqlc.arg('txn_ref_no')
-  AND (status <> 'SUCCESS' OR sqlc.arg('status')::current_status = 'SUCCESS');
+  AND (
+    sqlc.arg('status')::current_status = 'SUCCESS'
+    OR (status <> 'SUCCESS' AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING')
+  );
+
+-- name: MarkGatewayPaidCreditPending :execrows
+-- Records that the gateway confirmed the payment although the wallet credit rolled back.
+-- PENDING keeps the row in the stale sweep, including when it was FAILED before.
+UPDATE giki_wallet.gateway_transactions
+SET status = 'PENDING',
+    gateway_message = 'Payment confirmed by the gateway; wallet credit pending',
+    gateway_status_code = 'PAID_CREDIT_PENDING',
+    gateway_rrn = sqlc.narg('gateway_rrn'),
+    raw_response = sqlc.narg('raw_response'),
+    updated_at = clock_timestamp()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND status <> 'SUCCESS';
 
 
 
@@ -30,6 +47,8 @@ WHERE idempotency_key = $1;
 SELECT * FROM giki_wallet.gateway_transactions
 WHERE user_id = $1
     AND status IN ('PENDING', 'UNKNOWN')
+-- A paid but uncredited top-up comes first: it must block a new charge.
+ORDER BY (gateway_status_code IS NOT DISTINCT FROM 'PAID_CREDIT_PENDING') DESC, created_at DESC
 LIMIT 1;    
 
 -- name: GetTransactionByTxnRefNo :one

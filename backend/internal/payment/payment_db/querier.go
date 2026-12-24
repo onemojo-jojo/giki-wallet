@@ -25,6 +25,7 @@ type Querier interface {
 	GetGatewayTransactionByRefDetailed(ctx context.Context, txnRefNo string) (GetGatewayTransactionByRefDetailedRow, error)
 	GetGatewayTransactions(ctx context.Context, arg GetGatewayTransactionsParams) ([]GetGatewayTransactionsRow, error)
 	GetGatewayTransactionsForExport(ctx context.Context, arg GetGatewayTransactionsForExportParams) ([]GetGatewayTransactionsForExportRow, error)
+	// A paid but uncredited top-up comes first: it must block a new charge.
 	GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error)
 	// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
 	// (a lock untouched for the whole lease belongs to a poller that died),
@@ -39,12 +40,16 @@ type Querier interface {
 	GetUnprocessedAudits(ctx context.Context, arg GetUnprocessedAuditsParams) ([]GikiWalletPaymentAuditLog, error)
 	MarkAuditFailed(ctx context.Context, arg MarkAuditFailedParams) error
 	MarkAuditProcessed(ctx context.Context, id uuid.UUID) error
+	// Records that the gateway confirmed the payment although the wallet credit rolled back.
+	// PENDING keeps the row in the stale sweep, including when it was FAILED before.
+	MarkGatewayPaidCreditPending(ctx context.Context, arg MarkGatewayPaidCreditPendingParams) (int64, error)
 	// Releases the lock its caller took at acquired_at. Nobody else can take the lock before
 	// the lease ends, so refusing a later release protects a newer poller's lock.
 	ReleasePollingLock(ctx context.Context, arg ReleasePollingLockParams) error
-	// Never downgrades a committed SUCCESS; callers must treat 0 rows as a refused write.
-	// updated_at also dates the polling lock, so it uses clock_timestamp(): NOW() is the
-	// transaction start and could move it back behind a lock taken while this write waited.
+	// Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
+	// callers must treat 0 rows as a refused write.
+	// updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
+	// the transaction start and could move it back behind a lock taken while the write waited.
 	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error)
 	//- update polling status
 	// Takes the polling lock if it is free or abandoned. updated_at dates the lock: later

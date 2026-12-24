@@ -128,29 +128,40 @@ func TestFailedResultDoesNotAdmitSecondPoller(t *testing.T) {
 
 // A status write whose transaction began before the lock was taken must not backdate it.
 func TestStatusWriteCannotShortenLock(t *testing.T) {
-	pool := openPaymentTestPool(t)
-	ctx := context.Background()
-	_, ref := seedPayment(t, pool, "PENDING", 0)
-	svc := newPaymentTestService(t, pool)
+	for name, write := range map[string]func(context.Context, *paymentdb.Queries, string) (int64, error){
+		"status update": func(ctx context.Context, q *paymentdb.Queries, ref string) (int64, error) {
+			return q.UpdateGatewayTransactionStatus(ctx, paymentdb.UpdateGatewayTransactionStatusParams{
+				Status: paymentdb.CurrentStatusPENDING, TxnRefNo: ref,
+			})
+		},
+		"paid, credit pending": func(ctx context.Context, q *paymentdb.Queries, ref string) (int64, error) {
+			return q.MarkGatewayPaidCreditPending(ctx, paymentdb.MarkGatewayPaidCreditPendingParams{TxnRefNo: ref})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := openPaymentTestPool(t)
+			ctx := context.Background()
+			_, ref := seedPayment(t, pool, "PENDING", 0)
+			svc := newPaymentTestService(t, pool)
 
-	tx, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback(ctx) }()
-	_, err = tx.Exec(ctx, `SELECT NOW()`)
-	require.NoError(t, err)
+			tx, err := pool.Begin(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback(ctx) }()
+			_, err = tx.Exec(ctx, `SELECT NOW()`)
+			require.NoError(t, err)
 
-	acquiredAt, err := takePollingLock(svc, ref)
-	require.NoError(t, err)
-	updated, err := svc.q.WithTx(tx).UpdateGatewayTransactionStatus(ctx, paymentdb.UpdateGatewayTransactionStatusParams{
-		Status: paymentdb.CurrentStatusPENDING, TxnRefNo: ref,
-	})
-	require.NoError(t, err)
-	require.EqualValues(t, 1, updated)
-	require.NoError(t, tx.Commit(ctx))
+			acquiredAt, err := takePollingLock(svc, ref)
+			require.NoError(t, err)
+			updated, err := write(ctx, svc.q.WithTx(tx), ref)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, updated)
+			require.NoError(t, tx.Commit(ctx))
 
-	held, lockedAt := lockState(t, svc, ref)
-	require.True(t, held)
-	require.False(t, lockedAt.Before(acquiredAt))
+			held, lockedAt := lockState(t, svc, ref)
+			require.True(t, held)
+			require.False(t, lockedAt.Before(acquiredAt))
+		})
+	}
 }
 
 func TestPollerReleasesItsLockAfterFailedResult(t *testing.T) {

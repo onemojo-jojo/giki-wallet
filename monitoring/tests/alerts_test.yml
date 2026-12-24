@@ -301,6 +301,67 @@ tests:
       - eval_time: 15m
         alertname: BackendHighErrorRate
         exp_alerts: []
+  - name: "A planned top-up pause is quiet, from its first 503 onwards"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '_x24 0+20x55'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="200"}'
+        values: '0+5x80'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "A backend restart during a planned pause is quiet"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+20x40 stale'
+    alert_rule_test:
+      - eval_time: 12m45s
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "Real top-up errors still fire during a planned pause"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+20x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="500"}'
+        values: '0+20x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+  - name: "A 503 from any other route still fires"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="503"}'
+        values: '0+20x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
   - name: "A high ratio on very few requests is quiet"
     interval: 15s
     input_series:

@@ -65,16 +65,23 @@ export type SignInPayload = {
     turnstile_token: string;
 };
 
+export type AuthTokensPayload = {
+    access_token: string;
+    expires_at: number;
+};
+
 export type AuthResponse = {
     id: string;
     name: string;
     email: string;
     phone_number?: string;
     user_type: 'STUDENT' | 'EMPLOYEE' | 'SUPER_ADMIN' | 'TRANSPORT_ADMIN' | 'FINANCE_ADMIN';
-    auth?: {
-        access_token: string;
-        expires_at: number;
-    };
+    auth?: AuthTokensPayload;
+};
+
+/** `/auth/refresh` only renews the tokens. The user's profile comes from `/auth/me`. */
+export type RefreshTokenResponse = {
+    auth: AuthTokensPayload;
 };
 
 export async function signUp(payload: SignUpPayload) {
@@ -89,9 +96,18 @@ export async function signIn(payload: SignInPayload) {
 }
 
 
-export async function getMe() {
+export type ProfileResponse = AuthResponse & {
+    /** Access token that this response was authenticated with. */
+    requestToken?: string;
+};
+
+export async function getMe(): Promise<ProfileResponse> {
     const res = await apiClient.get<AuthResponse>('/auth/me');
-    return res.data;
+    // Axios returns the config of the request that succeeded, including a retry's new token.
+    const authorization = res.config.headers.Authorization;
+    const requestToken =
+        typeof authorization === 'string' ? authorization.replace(/^Bearer /, '') : undefined;
+    return { ...res.data, requestToken };
 }
 
 
@@ -110,13 +126,13 @@ export async function signOut() {
     });
 }
 
-export async function refreshToken() {
+export async function refreshToken(): Promise<RefreshTokenResponse> {
     const controller = new AbortController();
     refreshController = controller;
-    const res = await apiClient.post<AuthResponse>('/auth/refresh', undefined, {
+    const res = await apiClient.post<RefreshTokenResponse>('/auth/refresh', undefined, {
         signal: controller.signal,
     });
-    return res.data;
+    return { auth: res.data.auth };
 }
 
 export async function requestPasswordReset(email: string, turnstileToken: string) {

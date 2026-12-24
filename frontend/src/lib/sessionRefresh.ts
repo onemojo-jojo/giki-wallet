@@ -30,7 +30,6 @@ async function refreshViaHttp(authGeneration: AuthSessionGeneration): Promise<Ob
 
     persistAccessTokenForSession(accessToken, authGeneration);
 
-    // Any profile fields are ignored: a refresh only renews tokens, and the backend leaves them blank.
     return { accessToken };
 }
 

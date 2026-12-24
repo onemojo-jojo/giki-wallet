@@ -180,13 +180,15 @@ export const useAuthStore = create<AuthState>()(
                 if (!loadMeContextStillValid()) {
                     return;
                 }
-                if (localStorage.getItem('auth_token') !== capturedToken) {
-                    // The token was renewed meanwhile, so load the profile that belongs to it.
+                const requestToken = data.requestToken ?? capturedToken;
+                if (localStorage.getItem('auth_token') !== requestToken) {
+                    // The user signed out or the account changed while this was loading, so this
+                    // profile is out of date. Load the one for the current token, if there is one.
                     await get().loadMe();
                     return;
                 }
                 set({
-                    token: capturedToken,
+                    token: requestToken,
                     user: mapAuthResponseToUser(data),
                     initialized: true,
                     authSessionGeneration: getAuthSessionGeneration(),

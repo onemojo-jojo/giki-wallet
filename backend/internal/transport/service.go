@@ -273,9 +273,20 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 				return ErrBusTypeMismatch
 			}
 
+			if trip.ComputedStatus == "FULL" {
+				return ErrTripFull
+			}
 			if trip.ComputedStatus != "OPEN" {
 				return ErrTripNotOpen
 			}
+		}
+
+		if err := validateHoldCount(req.Count); err != nil {
+			return err
+		}
+
+		if err := validateTripPickupDropoff(ctx, qtx, req.TripID, req.PickupStopID, req.DropoffStopID); err != nil {
+			return err
 		}
 
 		rule, quotaErr := qtx.GetQuotaRule(ctx, transport_db.GetQuotaRuleParams{
@@ -310,6 +321,10 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			return ErrQuotaExceeded
 		}
 
+		if int64(req.Count) > int64(trip.AvailableSeats) {
+			return ErrTripFull
+		}
+
 		holdDuration := 3 * time.Minute
 		if userRole == "TRANSPORT_ADMIN" || userRole == "SUPER_ADMIN" || userRole == "EMPLOYEE" {
 			holdDuration = 7 * time.Minute
@@ -320,7 +335,7 @@ func (s *Service) HoldSeats(ctx context.Context, userID uuid.UUID, userRole stri
 			// Decrement seat
 			_, decErr := qtx.DecreaseTripSeat(ctx, req.TripID)
 			if decErr != nil {
-				if common.IsUniqueConstraintViolation(decErr) || strings.Contains(decErr.Error(), "available_seats") {
+				if common.IsUniqueConstraintViolation(decErr) || strings.Contains(decErr.Error(), "available_seats") || errors.Is(decErr, pgx.ErrNoRows) {
 					return ErrTripFull
 				}
 				return commonerrors.Wrap(commonerrors.ErrDatabase, decErr)
@@ -404,6 +419,9 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			// Use FOR UPDATE to lock holds first (consistent lock order with reaper to prevent deadlocks)
 			hold, err := qtx.GetHoldForUpdate(ctx, item.HoldID)
 			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrHoldExpired
+				}
 				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 			}
 			// Verify hold belongs to requesting user
@@ -426,11 +444,22 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			}
 		}
 
+		quotaRuleCache := make(map[string]transport_db.GetQuotaRuleRow)
+
 		for i, item := range items {
 			hold := holds[i]
 
 			if time.Now().After(hold.ExpiresAt) {
 				return ErrHoldExpired
+			}
+
+			passengerName, nameErr := normalizePassengerName(item.PassengerName)
+			if nameErr != nil {
+				return nameErr
+			}
+			passengerRelation, relationErr := normalizePassengerRelation(item.PassengerRelation)
+			if relationErr != nil {
+				return relationErr
 			}
 
 			var trip transport_db.GetTripRow
@@ -444,6 +473,29 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 				tripCache[hold.TripID] = trip
 			}
 			price := trip.BasePrice
+
+			quotaCacheKey := userRole + "\x00" + trip.Direction
+			rule, ok := quotaRuleCache[quotaCacheKey]
+			if !ok {
+				rule, err = qtx.GetQuotaRule(ctx, transport_db.GetQuotaRuleParams{
+					UserRole:  userRole,
+					Direction: trip.Direction,
+				})
+				if err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return ErrNoQuotaPolicy
+					}
+					return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+				}
+				quotaRuleCache[quotaCacheKey] = rule
+			}
+			if err := validateDependentBookingAllowed(passengerRelation, rule.AllowDependentBooking); err != nil {
+				return err
+			}
+
+			if err := validateTripPickupDropoff(ctx, qtx, hold.TripID, hold.PickupStopID, hold.DropoffStopID); err != nil {
+				return err
+			}
 
 			var routeDetails transport_db.GetRouteDetailsForTripRow
 			if cachedRoute, exists := routeCache[hold.TripID]; exists {
@@ -469,8 +521,8 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 					TicketCode:        code,
 					PickupStopID:      hold.PickupStopID,
 					DropoffStopID:     hold.DropoffStopID,
-					PassengerName:     item.PassengerName,
-					PassengerRelation: item.PassengerRelation,
+					PassengerName:     passengerName,
+					PassengerRelation: passengerRelation,
 					PricePaid:         price,
 				})
 
@@ -506,7 +558,7 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 					int64(price),
 					"TRANSPORT_BOOKING",
 					ticketID.String(),
-					fmt.Sprintf("Ticket for %s", item.PassengerName),
+					fmt.Sprintf("Ticket for %s", passengerName),
 				)
 				if err != nil {
 					return err
@@ -521,7 +573,7 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			emailDetails = append(emailDetails, worker.TicketDetail{
 				SerialNo:      strconv.Itoa(int(ticketRow.SerialNo)),
 				TicketCode:    finalCode,
-				PassengerName: item.PassengerName,
+				PassengerName: passengerName,
 				RouteName:     routeDetails.RouteName,
 				TripTime:      trip.DepartureTime.In(s.loc).Format("Mon, 02 Jan 15:04"),
 				Price:         int(price / 100),

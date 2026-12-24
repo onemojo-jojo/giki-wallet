@@ -41,6 +41,13 @@ export enum AuthErrorCode {
 
     INVALID_VERIFICATION_TOKEN = 'INVALID_VERIFICATION_TOKEN',
     VERIFICATION_TOKEN_EXPIRED = 'VERIFICATION_TOKEN_EXPIRED',
+
+    INVALID_REFRESH_TOKEN = 'INVALID_REFRESH_TOKEN',
+    REFRESH_TOKEN_EXPIRED = 'REFRESH_TOKEN_EXPIRED',
+
+    CAPTCHA_REQUIRED = 'CAPTCHA_REQUIRED',
+    CAPTCHA_FAILED = 'CAPTCHA_FAILED',
+    CAPTCHA_INVALID = 'CAPTCHA_INVALID',
 }
 
 export enum UserErrorCode {
@@ -54,6 +61,12 @@ export enum UserErrorCode {
 
     MISSING_REG_ID = 'MISSING_REG_ID',
     INVALID_REG_ID = 'INVALID_REG_ID',
+
+    EMAIL_TAKEN = 'EMAIL_TAKEN',
+    STUDENT_EMAIL_AS_EMPLOYEE = 'STUDENT_EMAIL_AS_EMPLOYEE',
+    NOT_AN_EMPLOYEE = 'NOT_AN_EMPLOYEE',
+    ALREADY_VERIFIED = 'ALREADY_VERIFIED',
+    USER_HAS_DATA = 'USER_HAS_DATA',
 }
 
 export enum PaymentErrorCode {
@@ -90,6 +103,11 @@ export enum TransportErrorCode {
 
     INVALID_PASSENGER_NAME = 'INVALID_PASSENGER_NAME',
     CANCELLATION_CLOSED = 'CANCELLATION_CLOSED',
+
+    TRIP_NOT_OPEN = 'TRIP_NOT_OPEN',
+    BUS_TYPE_MISMATCH = 'BUS_TYPE_MISMATCH',
+    TRIP_HAS_BOOKINGS = 'TRIP_HAS_BOOKINGS',
+    MISSING_TRIP_IDS = 'MISSING_TRIP_IDS',
 }
 
 // Union type of all error code enums
@@ -129,7 +147,7 @@ export class AppError extends Error {
     }
 
     getUserMessage(): string {
-        return ERROR_MESSAGES[this.code] || this.message || 'An unexpected error occurred. Please try again.';
+        return selectUserFacingMessage(this.code, this.message, this.statusCode);
     }
 }
 
@@ -160,6 +178,13 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [AuthErrorCode.INVALID_VERIFICATION_TOKEN]: 'The verification link is invalid',
     [AuthErrorCode.VERIFICATION_TOKEN_EXPIRED]: 'The verification link has expired',
 
+    [AuthErrorCode.INVALID_REFRESH_TOKEN]: 'Your session has expired. Please log in again',
+    [AuthErrorCode.REFRESH_TOKEN_EXPIRED]: 'Your session has expired. Please log in again',
+
+    [AuthErrorCode.CAPTCHA_REQUIRED]: 'Security verification is required. Please complete the challenge and try again.',
+    [AuthErrorCode.CAPTCHA_FAILED]: 'Security verification failed. Please try again.',
+    [AuthErrorCode.CAPTCHA_INVALID]: 'Security verification is invalid or expired. Please try again.',
+
     // --- User Errors ---
     [UserErrorCode.EMAIL_RESTRICTED]: 'Please use your @giki.edu.pk email address',
     [UserErrorCode.INVALID_EMAIL]: 'Please enter a valid email address',
@@ -171,6 +196,12 @@ export const ERROR_MESSAGES: Record<string, string> = {
 
     [UserErrorCode.MISSING_REG_ID]: 'Registration ID is required',
     [UserErrorCode.INVALID_REG_ID]: 'Please enter a valid Registration ID',
+
+    [UserErrorCode.EMAIL_TAKEN]: 'Email address is already in use',
+    [UserErrorCode.STUDENT_EMAIL_AS_EMPLOYEE]: 'Student emails must register as Student, not Employee',
+    [UserErrorCode.NOT_AN_EMPLOYEE]: 'User is not an employee',
+    [UserErrorCode.ALREADY_VERIFIED]: 'User is already verified',
+    [UserErrorCode.USER_HAS_DATA]: 'Cannot delete user: User has associated tickets or transactions.',
 
     // --- Payment Errors ---
     [PaymentErrorCode.INVALID_PAYMENT_METHOD]: 'The selected payment method is not supported',
@@ -202,40 +233,124 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [TransportErrorCode.NO_QUOTA_POLICY]: 'Booking policy error. Please contact support',
     [TransportErrorCode.INVALID_PASSENGER_NAME]: 'Please enter a valid passenger name',
     [TransportErrorCode.CANCELLATION_CLOSED]: 'Cancellation is no longer allowed for this trip',
+    [TransportErrorCode.TRIP_NOT_OPEN]: 'Trip is not open for booking',
+    [TransportErrorCode.BUS_TYPE_MISMATCH]: 'This trip is not available for your account type',
+    [TransportErrorCode.TRIP_HAS_BOOKINGS]: 'Cannot delete trip with active bookings',
+    [TransportErrorCode.MISSING_TRIP_IDS]: 'At least one trip ID is required for export',
+
+    // --- Other Errors ---
+    INVALID_RATING: 'Rating must be between 1 and 5',
+    UNEXPECTED_HTML_RESPONSE: 'The server returned an unexpected response. Please try again.',
+    SESSION_REFRESH_FAILED: "We couldn't refresh your session. Please try again.",
 };
 
-export function extractAPIError(error: unknown): AppError {
-    const fallbackError = new AppError('UNKNOWN_ERROR', 'An unexpected error occurred', 500);
+const GENERIC_ERROR_MESSAGE = 'An unexpected error occurred. Please try again.';
+const NETWORK_ERROR_MESSAGE = 'Network Error';
+const TIMEOUT_ERROR_MESSAGE = 'The request timed out. Please try again.';
+const CANCELED_ERROR_MESSAGE = 'canceled';
 
-    if (typeof error === 'object' && error !== null && 'response' in error) {
+// Created in the browser with status 0, so their text never comes from the backend.
+const CLIENT_ERROR_CODES = new Set(['NETWORK_ERROR', 'ECONNABORTED', 'ERR_CANCELED', 'CLIENT_ERROR']);
+
+// Backend messages that may be shown as sent, by error code. A pattern must match the whole
+// message, so internal details added to an approved message are never displayed.
+const PUBLIC_BACKEND_MESSAGES = new Map<string, RegExp[]>([
+    [CommonErrorCode.CONFLICT, [
+        /^cannot reduce capacity below sold tickets count \(\d+\)$/,
+        /^Cannot delete trip: dependent records exist \(e\.g\. holds\/stops\)\. Please cancel instead\.$/,
+    ]],
+    [CommonErrorCode.INVALID_INPUT, [
+        /^Invalid input data$/,
+        /^booking open offset must be greater than close offset$/,
+        /^all user_ids must belong to active student accounts$/,
+    ]],
+]);
+
+function isPublicBackendMessage(code: string, message: unknown): message is string {
+    return typeof message === 'string'
+        && (PUBLIC_BACKEND_MESSAGES.get(code)?.some((pattern) => pattern.test(message)) ?? false);
+}
+
+function isAxiosLikeError(error: object): boolean {
+    return 'isAxiosError' in error || 'response' in error || 'config' in error || 'request' in error;
+}
+
+function isCanceledRequest(error: { code?: unknown; name?: unknown; message?: unknown }): boolean {
+    return error.code === 'ERR_CANCELED' || error.name === 'CanceledError' || error.name === 'AbortError';
+}
+
+function isTimeoutRequest(error: { code?: unknown; message?: unknown }): boolean {
+    if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+        return true;
+    }
+
+    return typeof error.message === 'string' && /timeout/i.test(error.message);
+}
+
+function selectUserFacingMessage(code: string, message: string | undefined, statusCode: number): string {
+    if (statusCode === 0 && CLIENT_ERROR_CODES.has(code)) {
+        return message || GENERIC_ERROR_MESSAGE;
+    }
+
+    if (statusCode < 500 && isPublicBackendMessage(code, message)) {
+        return message;
+    }
+
+    // This code covers two outcomes, so keep the more specific text when it is ours.
+    if (code === 'SESSION_REFRESH_FAILED' && message === SESSION_EXPIRED_MESSAGE) {
+        return message;
+    }
+
+    return ERROR_MESSAGES[code] || GENERIC_ERROR_MESSAGE;
+}
+
+export function extractAPIError(error: unknown): AppError {
+    const fallbackError = new AppError('UNKNOWN_ERROR', GENERIC_ERROR_MESSAGE, 500);
+
+    if (error instanceof AppError) {
+        return error;
+    }
+
+    if (typeof error === 'object' && error !== null && isAxiosLikeError(error)) {
         const axiosError = error as {
             response?: {
                 data?: APIResponse<unknown>;
                 status?: number;
             };
             message?: string;
+            code?: string;
+            name?: string;
         };
 
-        const responseData = axiosError.response?.data;
-        const statusCode = axiosError.response?.status || 500;
+        if (isCanceledRequest(axiosError)) {
+            return new AppError('ERR_CANCELED', CANCELED_ERROR_MESSAGE, 0);
+        }
+
+        if (!axiosError.response) {
+            if (isTimeoutRequest(axiosError)) {
+                return new AppError('ECONNABORTED', TIMEOUT_ERROR_MESSAGE, 0);
+            }
+
+            return new AppError('NETWORK_ERROR', NETWORK_ERROR_MESSAGE, 0);
+        }
+
+        const responseData = axiosError.response.data;
+        const statusCode = axiosError.response.status || 500;
 
         // Ensure responseData is an object before checking for properties with 'in'
-        if (responseData && typeof responseData === 'object' && 'error' in responseData && (responseData as any).error) {
-            const apiError = (responseData as any).error as APIError;
+        if (responseData && typeof responseData === 'object' && 'error' in responseData && responseData.error) {
+            const apiError = responseData.error;
+            const code = apiError.code || 'UNKNOWN_ERROR';
             return new AppError(
-                apiError.code || 'UNKNOWN_ERROR',
-                ERROR_MESSAGES[apiError.code] ? ERROR_MESSAGES[apiError.code] : (apiError.message || fallbackError.message),
+                code,
+                selectUserFacingMessage(code, apiError.message, statusCode),
                 statusCode,
                 apiError.details,
-                (responseData as any).meta?.request_id
+                responseData.meta?.request_id
             );
         }
 
-        return new AppError(
-            'UNKNOWN_ERROR',
-            axiosError.message || fallbackError.message,
-            statusCode
-        );
+        return new AppError('UNKNOWN_ERROR', GENERIC_ERROR_MESSAGE, statusCode);
     }
 
     if (error instanceof Error) {
@@ -280,8 +395,8 @@ function getAxiosResponseStatus(error: unknown): number | undefined {
 /** The only backend codes that mean the refresh token itself was rejected. */
 const DEFINITIVE_REFRESH_FAILURE_CODES = ['INVALID_REFRESH_TOKEN', 'REFRESH_TOKEN_EXPIRED'];
 
-const SESSION_EXPIRED_MESSAGE = 'Your session has expired. Please log in again';
-const SESSION_REFRESH_FAILED_MESSAGE = "We couldn't refresh your session. Please try again.";
+const SESSION_EXPIRED_MESSAGE = ERROR_MESSAGES[AuthErrorCode.INVALID_REFRESH_TOKEN];
+const SESSION_REFRESH_FAILED_MESSAGE = ERROR_MESSAGES.SESSION_REFRESH_FAILED;
 
 export function isRefreshUnauthorized(error: unknown): boolean {
     if (error instanceof AppError) {

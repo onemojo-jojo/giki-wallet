@@ -2,7 +2,10 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -189,4 +192,46 @@ func TestRevokedRefreshTokenRetainedUntilExpired(t *testing.T) {
 	err = pool.QueryRow(ctx, `SELECT revoked_at FROM giki_wallet.refresh_tokens WHERE token_hash = $1`, hash).Scan(&revokedAt)
 	require.NoError(t, err)
 	require.True(t, revokedAt.Valid)
+}
+
+func TestRefreshTokenEndpointReturnsOnlyTokens(t *testing.T) {
+	pool := openAuthTestPool(t)
+	ctx := context.Background()
+	userID := insertAuthTestUser(t, ctx, pool)
+	svc := NewService(pool, "integration-test-jwt-secret", nil)
+	oldToken, _ := seedRefreshToken(t, ctx, authdb.New(pool), userID)
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+	req.AddCookie(&http.Cookie{Name: refreshTokenCookieName, Value: oldToken})
+	rec := httptest.NewRecorder()
+	NewHandler(svc, nil, "/api/auth/refresh", nil).RefreshToken(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var body struct {
+		Success bool                       `json:"success"`
+		Data    map[string]json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.True(t, body.Success)
+	require.Len(t, body.Data, 1, "only the auth block may be returned")
+
+	var tokens map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body.Data["auth"], &tokens))
+	require.Len(t, tokens, 2)
+	require.Contains(t, tokens, "access_token")
+	require.Contains(t, tokens, "expires_at")
+
+	var accessToken string
+	require.NoError(t, json.Unmarshal(tokens["access_token"], &accessToken))
+	require.NotEmpty(t, accessToken)
+
+	// The rotated refresh token is sent only in the HttpOnly cookie.
+	cookies := rec.Result().Cookies()
+	require.Len(t, cookies, 1)
+	require.Equal(t, refreshTokenCookieName, cookies[0].Name)
+	require.True(t, cookies[0].HttpOnly)
+	require.NotEmpty(t, cookies[0].Value)
+	require.NotEqual(t, oldToken, cookies[0].Value)
+	require.NotContains(t, rec.Body.String(), cookies[0].Value)
 }

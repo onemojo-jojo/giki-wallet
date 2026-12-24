@@ -60,6 +60,10 @@ Thumbs.db
 # Logs
 *.log
 
+# deploy.sh state
+.deploy-pending
+.deploy.lock
+
 # Database
 *.db
 *.sqlite

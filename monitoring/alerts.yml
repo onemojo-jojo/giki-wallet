@@ -7,13 +7,18 @@ groups:
       # series on its first response and increase() ignores a series' first value, so
       # a series that is new since five minutes ago is counted in full. That needs a
       # scrape from back then; otherwise old totals would look new after an outage.
+      # A 503 from top-up is excluded: the backend returns it only while an admin has
+      # paused top-ups with the JazzCash outage banner (TOPUPS_UNAVAILABLE).
       - record: route:giki_backend_http_5xx:increase5m
         expr: |
           sum by (route) (
-            (increase(giki_backend_http_requests_total{status=~"5.."}[5m]) and giki_backend_http_requests_total offset 5m)
-            or
-            ((giki_backend_http_requests_total{status=~"5.."} unless giki_backend_http_requests_total offset 5m)
-              and on (job, instance) (up offset 5m == 1))
+            (
+              (increase(giki_backend_http_requests_total{status=~"5.."}[5m]) and giki_backend_http_requests_total offset 5m)
+              or
+              ((giki_backend_http_requests_total{status=~"5.."} unless giki_backend_http_requests_total offset 5m)
+                and on (job, instance) (up offset 5m == 1))
+            )
+            unless max_over_time(giki_backend_http_requests_total{route="/payment/topup",status="503"}[5m])
           )
 
       - alert: BackendDown

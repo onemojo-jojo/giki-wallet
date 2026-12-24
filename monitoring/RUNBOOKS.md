@@ -26,7 +26,7 @@ The backend is stopped, restarting, or too overloaded to answer.
 
 **Owner:** Backend
 
-At least 10 server errors and over 10% of requests failing in five minutes.
+At least 10 server errors and over 10% of requests failing in five minutes. Top-ups refused while the JazzCash outage banner is on are not counted.
 
 1. Prometheus: `route:giki_backend_http_5xx:increase5m` shows which routes fail.
 2. Check whether a database alert is firing as well. If so, start there.

@@ -903,3 +903,264 @@ tests:
               summary: "Alerting is working"
               description: "This alert is always firing and is only sent to the external heartbeat monitor."
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#watchdog"
+  - name: "December at its real traffic: 4 unusable answers an hour, no success"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="unknown"}'
+        values: '0x60 1x14 2x14 3x14 4x14 5x100'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="success"}'
+        values: '0+0.1x60 6x160'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="declined"}'
+        values: '0x220'
+    alert_rule_test:
+      - eval_time: 1h29m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+      - eval_time: 2h
+        alertname: PaymentGatewayFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "JazzCash wallet top-ups are failing"
+              description: "More than half of wallet top-ups got no usable answer from JazzCash. Customers may still have been charged. Ordinary declines are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentgatewayfailing"
+      - eval_time: 2h
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+  - name: "A sudden gateway outage at a busy time fires within minutes, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="success"}'
+        values: '0+2x60 120x20 120+2x100'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="timeout"}'
+        values: '0x60 0+2x20 40x100'
+    alert_rule_test:
+      - eval_time: 1h2m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+      - eval_time: 1h10m
+        alertname: PaymentGatewayFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "JazzCash wallet top-ups are failing"
+              description: "More than half of wallet top-ups got no usable answer from JazzCash. Customers may still have been charged. Ordinary declines are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentgatewayfailing"
+      - eval_time: 1h50m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+  - name: "Declines and canceled requests are not gateway failures"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="declined"}'
+        values: '0+3x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="canceled"}'
+        values: '0+1x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="success"}'
+        values: '0x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="timeout"}'
+        values: '0x30 2x90'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+      - eval_time: 2h
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+  - name: "Rejected credentials fire on the second refusal and then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="credentials"}'
+        values: '0x10 1x10 2x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="credentials"}'
+        values: '0x140'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: PaymentCredentialsRejected
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "JazzCash is rejecting our merchant account"
+              description: "JazzCash refused at least two requests in an hour because of our credentials or request details. Ask Finance whether JazzCash changed them."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentcredentialsrejected"
+      - eval_time: 1h30m
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+  - name: "Forged card callbacks cannot raise a credentials alert"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="card_callback",result="credentials"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+  - name: "Unsigned status checks fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="missing_hash"}'
+        values: '0x10 0+2x20 40x60'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="success"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PaymentInquiryFailing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PaymentInquiryFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "Payment status checks are failing"
+              description: "More than half of status checks with JazzCash fail, so paid top-ups cannot be confirmed or credited."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentinquiryfailing"
+      - eval_time: 1h
+        alertname: PaymentInquiryFailing
+        exp_alerts: []
+  - name: "Status checks of abandoned payments are not failures"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="unknown"}'
+        values: '0+5x60'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="pending"}'
+        values: '0+1x60'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="timeout"}'
+        values: '0x20 2x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: PaymentInquiryFailing
+        exp_alerts: []
+  - name: "Top-ups that stop succeeding fire per method, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_users_since_last_success{job="giki-backend",instance="backend:8080",method="MWALLET"}'
+        values: '0x10 4x10 5x20 0x20'
+      - series: 'giki_payment_users_since_last_success{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '7x20 8x20 0x20'
+      - series: 'giki_payment_last_success_timestamp_seconds{job="giki-backend",instance="backend:8080",method="MWALLET"}'
+        values: '100x60'
+      - series: 'giki_payment_last_success_timestamp_seconds{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '100x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: WalletTopUpsNotSucceeding
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: WalletTopUpsNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments", job: "giki-backend", instance: "backend:8080", method: "MWALLET"}
+            exp_annotations:
+              summary: "No wallet top-up is succeeding"
+              description: "At least five students have tried a JazzCash wallet top-up since the last one that worked. Ordinary declines are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#wallettopupsnotsucceeding"
+      - eval_time: 55m
+        alertname: WalletTopUpsNotSucceeding
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080", method: "CARD"}
+            exp_annotations:
+              summary: "No card top-up is succeeding"
+              description: "At least eight students have started a card top-up since the last one that worked. Some may simply have left the JazzCash page."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#cardtopupsnotsucceeding"
+      - eval_time: 55m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts: []
+  - name: "A method that has never worked is not reported as an outage"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_users_since_last_success{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '50x30'
+      - series: 'giki_payment_last_success_timestamp_seconds{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts: []
+  - name: "Money that does not match its record fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_uncredited{job="giki-backend",instance="backend:8080",kind="credit_pending"}'
+        values: '0x10 1x20 0x20'
+      - series: 'giki_payment_uncredited{job="giki-backend",instance="backend:8080",kind="success_without_deposit"}'
+        values: '0x50'
+      - series: 'giki_payment_credited_not_success{job="giki-backend",instance="backend:8080"}'
+        values: '0x10 1x20 0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentNotCredited
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PaymentNotCredited
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "A confirmed payment has not reached the wallet"
+              description: "JazzCash confirmed at least one payment, but the wallet has had no deposit for over 10 minutes despite automatic retries."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentnotcredited"
+      - eval_time: 40m
+        alertname: PaymentNotCredited
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: PaymentCreditedNotSuccess
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PaymentCreditedNotSuccess
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "A credited payment is not marked successful"
+              description: "At least one top-up has a wallet deposit while its payment record says otherwise. The records disagree."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentcreditednotsuccess"
+      - eval_time: 40m
+        alertname: PaymentCreditedNotSuccess
+        exp_alerts: []
+  - name: "Waiting wallet top-ups fire, unfinished card top-ups do not"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_pending{job="giki-backend",instance="backend:8080",method="MWALLET",age="10m_to_24h"}'
+        values: '4x10 5x30 0x20'
+      - series: 'giki_payment_pending{job="giki-backend",instance="backend:8080",method="CARD",age="10m_to_24h"}'
+        values: '50x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PaymentsStuckPending
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PaymentsStuckPending
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080", method: "MWALLET", age: "10m_to_24h"}
+            exp_annotations:
+              summary: "Wallet top-ups are stuck without a result"
+              description: "At least five wallet top-ups have had no final result for over 10 minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsstuckpending"
+      - eval_time: 55m
+        alertname: PaymentsStuckPending
+        exp_alerts: []
+  - name: "Payment metrics that stop updating fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_state_refresh_timestamp_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+60x10 600x30 2460+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentMetricsStale
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PaymentMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Payment monitoring has stopped updating"
+              description: "Payment records have not been read for over 10 minutes, so missing credits and stuck payments would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentmetricsstale"
+      - eval_time: 50m
+        alertname: PaymentMetricsStale
+        exp_alerts: []

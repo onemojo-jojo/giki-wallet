@@ -1,0 +1,35 @@
+name: Outside site check
+
+# A backup for the hosted uptime monitor, not a replacement: GitHub can delay or skip
+# scheduled runs and disables them after 60 days without repository activity.
+# It does nothing until the repository variable PROBE_URL is set (monitoring/README.md).
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # to read the previous result
+
+concurrency:
+  group: site-probe
+
+jobs:
+  probe:
+    if: vars.PROBE_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check certificate, frontend and readiness
+        env:
+          PROBE_URL: ${{ vars.PROBE_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREVIOUS_RESULT=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/site-probe.yml/runs?status=completed&per_page=1" --jq '.workflow_runs[0].conclusion // ""') || PREVIOUS_RESULT=""
+          export PREVIOUS_RESULT
+          python3 monitoring/probe/probe.py

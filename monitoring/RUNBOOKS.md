@@ -36,6 +36,61 @@ At least 10 server errors and over 10% of requests failing in five minutes. Top-
 
 **Possible false alarm:** A single client repeatedly calling one broken page.
 
+## FrontendUnavailable
+
+**Owner:** Server
+
+Nginx has not served the app page with a valid certificate for three minutes. The probe runs inside the server, so students may see a different error.
+
+1. Open the site from a phone on mobile data.
+2. `docker ps -a --filter name=giki_wallet_nginx` and `docker logs --tail 100 giki_wallet_nginx`.
+3. If the browser reports a certificate problem, check the files in `certs/transport` and their dates.
+4. If nginx serves the wrong page or a 404, check `docker logs giki_wallet_frontend`: it copies the built files at startup.
+
+**Recovered when:** `probe_success{check="frontend"}` is 1 and the site opens from outside.
+
+**Possible false alarm:** A deployment that takes over three minutes.
+
+## BackendNotReady
+
+**Owner:** Backend
+
+`/api/ready` has failed for two minutes. It fails when the backend is stopped or cannot get a working database connection within 1.5 seconds.
+
+1. Check for a database alert and start there if one is firing.
+2. `docker logs --tail 100 giki_wallet_backend` and look for `READINESS: database check failed`, which gives the reason.
+3. No such line means requests are not reaching the backend: check that it is running, then nginx.
+4. Restarting the backend does not fix a database outage.
+
+**Recovered when:** `/api/ready` returns `{"status":"ready"}`.
+
+**Possible false alarm:** A backend version from before `/ready` existed, which answers 404.
+
+## TLSCertificateExpiring
+
+**Owner:** Server
+
+The certificate that nginx serves expires in under 21 days.
+
+1. Ask whoever issues the certificate for a renewal.
+2. Install it in `certs/transport` and reload nginx: `docker exec giki_wallet_nginx nginx -s reload`.
+
+**Recovered when:** The new expiry date is over 21 days away.
+
+**Possible false alarm:** None known.
+
+## TLSCertificateExpiryCritical
+
+**Owner:** Server
+
+The certificate expires in under 7 days. Once it does, browsers refuse the site and payment callbacks may fail.
+
+1. Follow the steps for TLSCertificateExpiring today, and tell the hosting owner.
+
+**Recovered when:** The new expiry date is over 21 days away.
+
+**Possible false alarm:** A replaced certificate that nginx has not reloaded yet.
+
 ## BookingServerErrors
 
 **Owner:** Backend
@@ -229,3 +284,18 @@ This always fires and goes only to the external monitor. **You act when the exte
 **Recovered when:** The external monitor reports recovery.
 
 **Possible false alarm:** A network fault between the server and the external monitor.
+
+## Outside check
+
+**Owner:** Server
+
+Posted by the hosted uptime monitor or by the *Outside site check* GitHub workflow, not by Alertmanager.
+
+1. Open the site from a phone on mobile data. If it loads, wait for the next check.
+2. `certificate: cannot connect` with no other alert means the server, its network or DNS is unreachable from outside. Contact the hosting owner.
+3. `frontend: HTTP 404` means the page refers to an app file that does not exist, usually after a partial deployment. Check `deploy.log`.
+4. `readiness` failures: follow BackendNotReady.
+
+**Recovered when:** The check posts that it is resolved.
+
+**Possible false alarm:** A network fault between GitHub and the server.

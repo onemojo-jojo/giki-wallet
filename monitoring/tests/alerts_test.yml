@@ -373,6 +373,143 @@ tests:
       - eval_time: 9m30s
         alertname: BackendHighErrorRate
         exp_alerts: []
+  - name: "Frontend down fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x4 0x20 1x40'
+      - series: 'probe_success{job="site",instance="https://nginx/api/ready",check="readiness"}'
+        values: '1x64'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: FrontendUnavailable
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "site", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "The website is not loading"
+              description: "Nginx has not served the app page over a valid TLS connection for three minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendunavailable"
+      - eval_time: 5m
+        alertname: BackendNotReady
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+  - name: "An nginx restart during a deployment is quiet"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x4 0x6 1x40'
+      - series: 'probe_success{job="site",instance="https://nginx/api/ready",check="readiness"}'
+        values: '1x4 0x6 1x40'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: FrontendUnavailable
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: BackendNotReady
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+  - name: "Backend not ready fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/api/ready",check="readiness"}'
+        values: '1x4 0x20 1x40'
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x64'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BackendNotReady
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BackendNotReady
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend", job: "site", instance: "https://nginx/api/ready", check: "readiness"}
+            exp_annotations:
+              summary: "The backend cannot serve requests"
+              description: "The readiness check has failed for two minutes. The backend is stopped or cannot get a database connection."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendnotready"
+      - eval_time: 4m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BackendNotReady
+        exp_alerts: []
+  - name: "Certificate expiry warns, becomes critical, then resolves on renewal"
+    interval: 5m
+    input_series:
+      - series: 'probe_ssl_earliest_cert_expiry{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1818000x35 604800x12 10368000x12'
+    alert_rule_test:
+      - eval_time: 1h30m
+        alertname: TLSCertificateExpiring
+        exp_alerts: []
+      - eval_time: 2h30m
+        alertname: TLSCertificateExpiring
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "The TLS certificate expires in under 21 days"
+              description: "Renew it before browsers start refusing the site."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpiring"
+      - eval_time: 2h30m
+        alertname: TLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 3h30m
+        alertname: TLSCertificateExpiryCritical
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "site", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "The TLS certificate expires in under 7 days"
+              description: "Renew it now. Every student is locked out once it expires."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpirycritical"
+      - eval_time: 4h30m
+        alertname: TLSCertificateExpiring
+        exp_alerts: []
+      - eval_time: 4h30m
+        alertname: TLSCertificateExpiryCritical
+        exp_alerts: []
+  - name: "A working probe without a certificate date fires MetricsMissing"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "A metric that alerts depend on has disappeared"
+              description: "The target responds but a required metric is missing, so some alerts cannot fire."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#metricsmissing"
+  - name: "A working probe with a certificate date is quiet"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x80'
+      - series: 'probe_ssl_earliest_cert_expiry{job="site",instance="https://nginx/",check="frontend"}'
+        values: '9000000x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts: []
+  - name: "Failed readiness checks do not count as failing API requests"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/ready",status="503"}'
+        values: '0+2x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
   - name: "PostgreSQL down fires, then resolves"
     interval: 15s
     input_series:

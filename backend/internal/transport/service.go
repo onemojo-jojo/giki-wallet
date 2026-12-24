@@ -164,31 +164,58 @@ func (s *Service) UpdateTrip(ctx context.Context, tripID uuid.UUID, req CreateTr
 		return commonerrors.New(commonerrors.ErrInvalidInput.Code, commonerrors.ErrInvalidInput.StatusCode, "booking open offset must be greater than close offset")
 	}
 
-	// Check if new capacity is valid against sold tickets
-	soldCount, err := s.q.GetTripBookingCount(ctx, tripID)
-	if err != nil {
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
+	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		qtx := s.q.WithTx(tx)
 
-	if int64(req.TotalCapacity) < soldCount {
-		return commonerrors.New(commonerrors.ErrConflict.Code, commonerrors.ErrConflict.StatusCode, fmt.Sprintf("cannot reduce capacity below sold tickets count (%d)", soldCount))
-	}
+		if _, err := qtx.GetTripForUpdate(ctx, tripID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrTripNotFound
+			}
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
 
-	err = s.q.UpdateTrip(ctx, transport_db.UpdateTripParams{
-		ID:                        tripID,
-		DepartureTime:             req.DepartureTime,
-		BookingOpenOffsetMinutes:  req.BookingOpenOffsetMinutes,
-		BookingCloseOffsetMinutes: req.BookingCloseOffsetMinutes,
-		TotalCapacity:             int32(req.TotalCapacity),
-		BasePrice:                 common.AmountToLowestUnit(req.BasePrice),
-		BusType:                   req.BusType,
+		confirmedCount, err := qtx.GetTripBookingCount(ctx, tripID)
+		if err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		holdCount, err := qtx.CountHoldsByTripID(ctx, tripID)
+		if err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		remaining := int64(req.TotalCapacity) - confirmedCount - holdCount
+		if remaining < 0 {
+			return commonerrors.New(
+				commonerrors.ErrConflict.Code,
+				commonerrors.ErrConflict.StatusCode,
+				fmt.Sprintf(
+					"cannot reduce capacity to %d: %d confirmed ticket(s) and %d outstanding hold(s) require at least %d seat(s)",
+					req.TotalCapacity,
+					confirmedCount,
+					holdCount,
+					confirmedCount+holdCount,
+				),
+			)
+		}
+
+		if err := qtx.UpdateTrip(ctx, transport_db.UpdateTripParams{
+			ID:                        tripID,
+			DepartureTime:             req.DepartureTime,
+			BookingOpenOffsetMinutes:  req.BookingOpenOffsetMinutes,
+			BookingCloseOffsetMinutes: req.BookingCloseOffsetMinutes,
+			TotalCapacity:             int32(req.TotalCapacity),
+			AvailableSeats:            int32(remaining),
+			BasePrice:                 common.AmountToLowestUnit(req.BasePrice),
+			BusType:                   req.BusType,
+		}); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		return nil
 	})
 
-	if err != nil {
-		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
-
-	return nil
+	return err
 }
 
 func (s *Service) DeleteTrip(ctx context.Context, tripID uuid.UUID) error {

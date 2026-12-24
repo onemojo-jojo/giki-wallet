@@ -9,6 +9,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/transport"
@@ -29,6 +30,7 @@ type Server struct {
 	AuditHandler *audit.Handler
 	Config       *config_management.Handler
 	Feedback     *feedback.Handler
+	GitHub       *github.Handler
 }
 
 func NewServer(
@@ -42,6 +44,7 @@ func NewServer(
 	auditHandler *audit.Handler,
 	configHandler *config_management.Handler,
 	feedbackHandler *feedback.Handler,
+	githubHandler *github.Handler,
 ) *Server {
 	return &Server{
 		Router:       chi.NewRouter(),
@@ -55,6 +58,7 @@ func NewServer(
 		AuditHandler: auditHandler,
 		Config:       configHandler,
 		Feedback:     feedbackHandler,
+		GitHub:       githubHandler,
 	}
 }
 
@@ -92,6 +96,8 @@ func (s *Server) MountRoutes() {
 	r.With(s.Auth.Authenticate).Get("/auth/me", s.Auth.Me)
 
 	r.With(s.Auth.Authenticate).Post("/feedback", s.Feedback.CreateFeedback)
+
+	r.Get("/github/contributors", s.GitHub.GetContributors)
 
 	r.Route("/payment", func(r chi.Router) {
 		r.Group(func(r chi.Router) {

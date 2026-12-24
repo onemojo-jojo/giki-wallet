@@ -14,6 +14,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/config"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment"
@@ -120,7 +121,9 @@ func main() {
 	feedbackService := feedback.NewService(pool)
 	feedbackHandler := feedback.NewHandler(feedbackService)
 
-	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler)
+	githubHandler := github.NewHandler(github.NewContributorCache(nil))
+
+	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler, githubHandler)
 	metrics := monitoring.New(pool)
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()

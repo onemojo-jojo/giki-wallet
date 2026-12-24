@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { apiClient } from '@/lib/axios';
 
 export interface GitHubContributor {
     login: string;
@@ -6,9 +7,6 @@ export interface GitHubContributor {
     contributions: number;
     html_url: string;
 }
-
-// Nginx serves this from a shared cache so visitors do not use up GitHub's per-IP limit.
-export const CONTRIBUTORS_URL = '/gh/contributors';
 
 const GITHUB_PROFILE_HOST = 'github.com';
 const GITHUB_AVATAR_HOST = 'avatars.githubusercontent.com';
@@ -80,46 +78,10 @@ export const parseGitHubContributors = (value: unknown): GitHubContributor[] => 
     return value.map(parseGitHubContributor);
 };
 
-const githubErrorMessage = (status: number): string => {
-    if (status === 404) {
-        return 'GitHub repository not found';
-    }
-
-    if (status === 403) {
-        return 'GitHub API rate limit exceeded or access denied';
-    }
-
-    if (status === 401) {
-        return 'GitHub API request was unauthorized';
-    }
-
-    return `Failed to fetch contributors (HTTP ${status})`;
-};
-
+// The backend shares one cached list, so visitors do not use up GitHub's per-IP limit.
 export const fetchGitHubContributors = async (): Promise<GitHubContributor[]> => {
-    let response: Response;
-    try {
-        response = await fetch(CONTRIBUTORS_URL);
-    } catch {
-        throw new Error('Unable to reach GitHub');
-    }
-
-    if (response.status === 204) {
-        return [];
-    }
-
-    if (!response.ok) {
-        throw new Error(githubErrorMessage(response.status));
-    }
-
-    let data: unknown;
-    try {
-        data = await response.json();
-    } catch {
-        throw new Error('Invalid response from GitHub');
-    }
-
-    return parseGitHubContributors(data);
+    const response = await apiClient.get<unknown>('/github/contributors');
+    return parseGitHubContributors(response.data);
 };
 
 export const useGitHubContributors = () =>

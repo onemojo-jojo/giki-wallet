@@ -78,6 +78,7 @@ export enum PaymentErrorCode {
     DUPLICATE_IDEMPOTENCY = 'DUPLICATE_IDEMPOTENCY',
 
     GATEWAY_UNAVAILABLE = 'GATEWAY_UNAVAILABLE',
+    TOPUPS_UNAVAILABLE = 'TOPUPS_UNAVAILABLE',
 }
 
 export enum WalletErrorCode {
@@ -212,6 +213,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [PaymentErrorCode.DUPLICATE_IDEMPOTENCY]: 'This transaction is currently being processed',
 
     [PaymentErrorCode.GATEWAY_UNAVAILABLE]: 'Payment service is busy. Please try again later',
+    [PaymentErrorCode.TOPUPS_UNAVAILABLE]: 'JazzCash is currently down, so top-ups are unavailable. You can still book tickets if you have enough balance in your wallet.',
 
     // --- Wallet Errors ---
     [WalletErrorCode.WALLET_NOT_FOUND]: 'Wallet not found',

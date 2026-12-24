@@ -119,6 +119,13 @@ describe('getErrorMessage', () => {
         );
     });
 
+    it('explains the outage for TOPUPS_UNAVAILABLE without showing backend text', () => {
+        const error = { response: { status: 503, data: { success: false, error: { code: 'TOPUPS_UNAVAILABLE', message: 'raw backend text' } } } };
+        expect(getErrorMessage(error)).toBe(
+            'JazzCash is currently down, so top-ups are unavailable. You can still book tickets if you have enough balance in your wallet.'
+        );
+    });
+
     it('retains the original AppError code and status', () => {
         const original = new AppError(
             'CONFLICT',

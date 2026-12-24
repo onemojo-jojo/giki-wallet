@@ -126,6 +126,16 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
 
+	// Only new top-ups are stopped: a retry of a submitted payment has already been resolved above.
+	// If the setting cannot be read, refuse too. Nothing has been recorded or charged yet.
+	jazzCashDown, err := s.configS.IsJazzCashDownBannerEnabled(ctx)
+	if err != nil {
+		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+	}
+	if jazzCashDown {
+		return nil, ErrTopUpsUnavailable
+	}
+
 	transaction, err := s.q.GetPendingTransaction(ctx, userID)
 	if err == nil {
 		response, err := s.checkTransactionStatus(ctx, transaction)

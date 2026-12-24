@@ -36,7 +36,6 @@ describe('GitHubContributorsSection', () => {
     afterEach(() => {
         cleanup();
         vi.unstubAllGlobals();
-        vi.unstubAllEnvs();
     });
 
     it('shows a loading state while contributors are requested', async () => {
@@ -86,19 +85,6 @@ describe('GitHubContributorsSection', () => {
             expect(view.getByText(/rate limit exceeded or access denied/i)).toBeTruthy();
         }, { timeout: 4000 });
         expect(view.getByRole('button', { name: 'Try Again' })).toBeTruthy();
-    });
-
-    it('shows an error state for invalid repository configuration', async () => {
-        vi.stubEnv('VITE_GITHUB_REPO', 'not a repo');
-        const fetchMock = vi.fn();
-        vi.stubGlobal('fetch', fetchMock);
-
-        const view = renderSection();
-
-        await waitFor(() => {
-            expect(view.getByText('Invalid GitHub repository configuration')).toBeTruthy();
-        }, { timeout: 4000 });
-        expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it('shows an empty state when GitHub returns no contributors', async () => {

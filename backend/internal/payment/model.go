@@ -44,6 +44,9 @@ type TopUpResult struct {
 
 	// Useful for UI
 	Amount float64 `json:"amount,omitempty"`
+
+	// Paid but not credited yet: the reconciliation worker finishes it, not the live poller.
+	CreditPending bool `json:"credit_pending,omitempty"`
 }
 
 //type RedirectPayload struct {

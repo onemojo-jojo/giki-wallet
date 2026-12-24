@@ -49,7 +49,7 @@ func (h *Handler) TopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if response.PaymentMethod == PaymentMethodMWallet && response.Status == PaymentStatusPending {
+	if response.PaymentMethod == PaymentMethodMWallet && response.Status == PaymentStatusPending && !response.CreditPending {
 		go h.pService.startPollingForTransaction(response.TxnRefNo)
 	}
 

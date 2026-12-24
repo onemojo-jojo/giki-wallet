@@ -25,6 +25,7 @@ export const topUpResultSchema = z.object({
     txn_ref_no: z.string(),
     status: paymentStatusSchema,
     message: z.string().optional(),
+    credit_pending: z.boolean().optional(),
     paymentMethod: paymentMethodSchema,
     redirect: z.string().optional(),
     amount: z.number().optional()

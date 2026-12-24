@@ -4,7 +4,7 @@ import { type TopUpRequest } from '../types';
 import { z } from 'zod';
 import { topUpFormSchema } from '../validators';
 
-export type PaymentFlowStatus = 'idle' | 'initiating' | 'processing' | 'success' | 'failed';
+export type PaymentFlowStatus = 'idle' | 'initiating' | 'processing' | 'crediting' | 'success' | 'failed';
 export type TopUpFormData = z.infer<typeof topUpFormSchema>;
 
 interface WalletState {

@@ -342,6 +342,7 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
 
+	callback.Status = confirmedStatus(callback.Status, callback.ResponseCode)
 	paymentStatus := GatewayStatusToPaymentStatus(callback.Status)
 	alreadySuccessful := gatewayTxn.Status == payment.CurrentStatusSUCCESS
 	if alreadySuccessful && paymentStatus != PaymentStatusSuccess {
@@ -366,7 +367,7 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 		update = recoveredPaymentUpdate(gatewayTxn)
 	}
 
-	if !alreadySuccessful && paymentStatus != PaymentStatusSuccess {
+	if !alreadySuccessful && paymentStatus != PaymentStatusSuccess && !isInconclusive(gatewayTxn, paymentStatus) {
 		updated, err := paymentQ.UpdateGatewayTransactionStatus(ctx, update)
 
 		if err != nil {
@@ -437,6 +438,7 @@ func (s *Service) initiateMWalletPayment(
 		return nil, commonerrors.Wrap(ErrGatewayUnavailable, err)
 	}
 
+	mwResponse.Status = confirmedStatus(mwResponse.Status, mwResponse.ResponseCode)
 	mwStatus := GatewayStatusToPaymentStatus(mwResponse.Status)
 	if mwStatus == PaymentStatusSuccess {
 		return s.checkTransactionStatus(ctx, gatewayTxn)
@@ -651,6 +653,7 @@ func (s *Service) checkTransactionStatus(
 		return nil, commonerrors.Wrap(ErrGatewayUnavailable, err)
 	}
 
+	inquiryResult.Status = confirmedStatus(inquiryResult.Status, inquiryStatusCode(inquiryResult))
 	paymentStatus := GatewayStatusToPaymentStatus(inquiryResult.Status)
 
 	switch paymentStatus {
@@ -667,17 +670,17 @@ func (s *Service) checkTransactionStatus(
 		return s.withStoredSuccess(ctx, MapInquiryToTopUpResult(existing, *inquiryResult))
 
 	case PaymentStatusPending, PaymentStatusUnknown:
-		if time.Since(existing.CreatedAt) > 180*time.Second {
-			// Cosmetic only: tell the user it timed out.
-			// DB stays PENDING so the background reconciler can
-			// verify the real status with JazzCash via retries.
-			s.finalizeTransaction(ctx, existing.TxnRefNo, inquiryResult)
-			result := MapInquiryToTopUpResult(existing, *inquiryResult)
-			result.Status = PaymentStatusFailed
-			result.Message = "Transaction has timed out. Please try again."
-			return s.withStoredSuccess(ctx, result)
+		result := MapInquiryToTopUpResult(existing, *inquiryResult)
+		overdue := time.Since(existing.CreatedAt) > 180*time.Second
+		if overdue {
+			// JazzCash has not confirmed a failure, so do not invite a second payment.
+			// The background reconciler keeps checking and stores the final status.
+			result.Status = PaymentStatusPending
 		}
-		return s.withStoredSuccess(ctx, MapInquiryToTopUpResult(existing, *inquiryResult))
+		if overdue || paymentStatus == PaymentStatusUnknown {
+			result.Message = "Payment is still being processed. Please check again shortly."
+		}
+		return s.withStoredSuccess(ctx, result)
 
 	default:
 		return MapInquiryToTopUpResult(existing, *inquiryResult), nil
@@ -893,11 +896,30 @@ func (s *Service) settlePaidTransaction(ctx context.Context, tx pgx.Tx, existing
 	return creditErr, nil
 }
 
+// staleReviewCode in gateway_status_code flags a payment unresolved for 24 hours for an admin.
+const staleReviewCode = "STALE_REVIEW"
+
+// confirmedStatus accepts FAILED only with a known failure code. Anything else is UNKNOWN,
+// which keeps the payment recoverable.
+func confirmedStatus(status gateway.Status, code string) gateway.Status {
+	if status == gateway.StatusFailed && !gateway.IsDefinitiveFailureResponseCode(code) {
+		return gateway.StatusUnknown
+	}
+	return status
+}
+
+// isInconclusive reports a gateway result that must not change the stored row: UNKNOWN says
+// nothing about the payment, and PENDING cannot undo a confirmed failure.
+func isInconclusive(existing payment.GikiWalletGatewayTransaction, status PaymentStatus) bool {
+	return status == PaymentStatusUnknown ||
+		(status == PaymentStatusPending && existing.Status == payment.CurrentStatusFAILED)
+}
+
 // finalizeGatewayStatus stores the gateway result and, for SUCCESS, credits the wallet in
 // the same transaction. It reports whether the payment is resolved, or errCreditPending if
 // the payment was recorded as paid without its credit.
 func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwStatus gateway.Status, message, statusCode, rrn string, raw map[string]any) (bool, error) {
-	status := GatewayStatusToPaymentStatus(gwStatus)
+	status := GatewayStatusToPaymentStatus(confirmedStatus(gwStatus, statusCode))
 	isTerminal := status == PaymentStatusSuccess || status == PaymentStatusFailed
 	var creditErr error
 
@@ -936,6 +958,15 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 			}
 			creditErr, err = s.settlePaidTransaction(ctx, tx, existing, update)
 			return err
+		}
+
+		if isInconclusive(existing, status) {
+			log.Printf("[payment] %s keeps %s: gateway result %s is inconclusive", txRefNo, existing.Status, status)
+			return nil
+		}
+		if status == PaymentStatusPending && existing.GatewayStatusCode.String == staleReviewCode {
+			// Still unresolved, so keep the review flag for the admin.
+			update.GatewayStatusCode, update.GatewayMessage = existing.GatewayStatusCode, existing.GatewayMessage
 		}
 
 		updated, updateErr := paymentQ.UpdateGatewayTransactionStatus(ctx, update)
@@ -1246,6 +1277,10 @@ func (s *Service) GetTransactionAuditLogs(ctx context.Context, txnRefNo string) 
 // StalePendingRefNos returns gateway txn refs needing reconciliation:
 // stale PENDING/UNKNOWN rows and SUCCESS rows missing a JAZZCASH_DEPOSIT header.
 func (s *Service) StalePendingRefNos(ctx context.Context) []string {
+	if err := s.q.MarkStalePendingGatewayReview(ctx); err != nil {
+		middleware.LogAppError(fmt.Errorf("[reconciliation] MarkStalePendingGatewayReview failed: %w", err), "reconciliation-review")
+	}
+
 	txns, err := s.q.GetStalePendingTransactions(ctx, pollingLeaseSeconds)
 	if err != nil {
 		middleware.LogAppError(fmt.Errorf("[reconciliation] GetStalePendingTransactions failed: %w", err), "reconciliation-sweep")

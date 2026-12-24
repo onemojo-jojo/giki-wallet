@@ -1,5 +1,5 @@
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWebLocks, setWebLocks } from '@/test/webLocks';
 
 // Runs the real interceptor, auth store, stores and refresh code against a simulated server.
@@ -187,6 +187,12 @@ const servedAs = (response: AxiosResponse) => (response.data as { servedAs: Acco
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 /** Long enough for any request that is not held by a gate or a lock to finish. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+
+// The first load compiles the app's modules, which can take seconds on a busy machine. Do it here so
+// that it does not count towards the first test's time limit.
+beforeAll(async () => {
+    await openTab();
+}, 60_000);
 
 beforeEach(() => {
     localStorage.clear();

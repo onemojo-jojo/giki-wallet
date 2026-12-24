@@ -25,6 +25,8 @@ function createServer() {
         holds: { A: 2, B: 2 } as Record<Account, number>,
         requests: [] as string[],
         timeouts: new Map<string, number | undefined>(),
+        /** Profile fields sent with refreshed tokens. The backend sends no real profile. */
+        refreshProfile: {} as object,
         /** Replaces the reply for a URL. */
         override: null as ((url: string) => Reply | null) | null,
 
@@ -76,7 +78,8 @@ function createServer() {
         }
         sent.revoked = true;
         const next = server.issue(sent.account);
-        return { status: 200, data: signedIn(sent.account, next.access), cookie: next.refresh };
+        const auth = { access_token: next.access, expires_at: 1 };
+        return { status: 200, data: { success: true, data: { ...server.refreshProfile, auth } }, cookie: next.refresh };
     }
 
     function handle(config: InternalAxiosRequestConfig, url: string): Reply {
@@ -99,6 +102,9 @@ function createServer() {
         if (!liveAccessTokens.has(token)) return rejected('INVALID_TOKEN');
 
         const account = token.split('-')[1] as Account;
+        if (url === '/auth/me') {
+            return { status: 200, data: { success: true, data: { id: account, name: account, email: account, user_type: 'STUDENT' } } };
+        }
         if (url === HOLDS && config.method === 'delete') server.holds[account] = 0;
         return { status: 200, data: { success: true, data: { servedAs: account } } };
     }
@@ -145,7 +151,11 @@ type SimulatedServer = ReturnType<typeof createServer>['server'];
 let server: SimulatedServer;
 let adapter: ReturnType<typeof createServer>['adapter'];
 
-/** Loads a fresh copy of the app's modules, as a separate browser tab would. */
+/**
+ * Loads a fresh copy of the app's modules, as a separate browser tab would.
+ * Lazy imports resolve to the newest copy, so a tab that has to refresh must send its refresh
+ * before another tab opens. Otherwise it would silently run the other tab's modules.
+ */
 async function openTab() {
     vi.resetModules();
     const { apiClient } = await import('@/lib/axios');
@@ -174,18 +184,20 @@ async function tabSignedInAsA(): Promise<Tab> {
 
 const servedAs = (response: AxiosResponse) => (response.data as { servedAs: Account }).servedAs;
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+/** Long enough for any request that is not held by a gate or a lock to finish. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
 function setWebLocks(locks: unknown) {
     Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
 }
 
-/** Exclusive lock with the same queueing behaviour as navigator.locks.request. */
+/** Exclusive, non-reentrant locks with the same queueing behaviour as navigator.locks.request. */
 function createWebLocks() {
-    let tail: Promise<unknown> = Promise.resolve();
+    const tails = new Map<string, Promise<unknown>>();
     return {
-        request<T>(_name: string, callback: () => Promise<T>): Promise<T> {
-            const run = tail.then(callback);
-            tail = run.catch(() => {});
+        request<T>(name: string, callback: () => Promise<T>): Promise<T> {
+            const run = (tails.get(name) ?? Promise.resolve()).then(callback);
+            tails.set(name, run.catch(() => {}));
             return run;
         },
     };
@@ -511,13 +523,13 @@ describe('Web Locks', () => {
     /** The second tab needs a refresh while the first tab's response is still on its way. */
     async function refreshInTwoTabs(refreshesSentMeanwhile: number) {
         const first = await tabSignedInAsA();
-        const second = await openTab();
-        expect(second.api).not.toBe(first.api);
         first.expireToken();
 
         const firstRefresh = server.gate('/auth/refresh');
         const fromFirst = first.api.get('/wallet');
         await firstRefresh.arrived;
+        const second = await openTab();
+        expect(second.api).not.toBe(first.api);
         const fromSecond = second.api.get('/wallet');
         const results = Promise.allSettled([fromFirst, fromSecond]);
         await vi.waitFor(() => expect(server.count('get /wallet')).toBe(2));
@@ -545,27 +557,229 @@ describe('Web Locks', () => {
     });
 
     it('sends no refresh when the user signs out while waiting for the lock', async () => {
-        let grantLock = () => {};
-        let markWaiting = () => {};
-        const waiting = new Promise<void>((resolve) => (markWaiting = resolve));
-        setWebLocks({
-            request: async (_name: string, callback: () => Promise<unknown>) => {
-                const granted = new Promise<void>((resolve) => (grantLock = resolve));
-                markWaiting();
-                await granted;
-                return callback();
-            },
-        });
+        const locks = createWebLocks();
+        const request = vi.spyOn(locks, 'request');
+        setWebLocks(locks);
         const tab = await tabSignedInAsA();
+        const lockName = request.mock.calls[0]?.[0] ?? 'giki-wallet:refresh-access-token';
+        let releaseLock = () => {};
+        const held = locks.request(lockName, () => new Promise<void>((resolve) => (releaseLock = resolve)));
+        request.mockClear();
         tab.expireToken();
         const outcome = expect(tab.api.get('/wallet')).rejects.toMatchObject({ name: 'AuthSessionStaleError' });
-        await waiting;
+        await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
 
         tab.signOut();
-        grantLock();
+        releaseLock();
+        await held;
         await outcome;
 
         expect(server.count('post /auth/refresh')).toBe(0);
         expect(tab.auth.getState().token).toBeNull();
+    });
+});
+
+describe('two tabs sharing one refresh cookie', () => {
+    let first: Tab;
+    let second: Tab;
+
+    beforeEach(async () => {
+        setWebLocks(createWebLocks());
+        first = await tabSignedInAsA();
+    });
+
+    async function openSecondTab() {
+        second = await openTab();
+        expect(second.api).not.toBe(first.api);
+    }
+
+    /** Leaves the first tab's refresh of A waiting for its response, then opens the second tab. */
+    async function startRefreshOfA(urls = ['/wallet']) {
+        first.expireToken();
+        const response = server.gate('/auth/refresh');
+        const request = Promise.allSettled(urls.map((url) => first.api.get(url)));
+        await response.arrived;
+        await openSecondTab();
+        return { response, request };
+    }
+
+    async function expectBStaysSignedIn() {
+        await settle();
+        expect(server.cookie).toMatch(/^refresh-B/);
+        expect(localStorage.getItem('auth_token')).toMatch(/^access-B/);
+        expect(second.auth.getState().user?.id).toBe('B');
+
+        // The cookie must still work: B's next refresh has to return B's data.
+        second.expireToken();
+        expect(servedAs(await second.api.get('/wallet'))).toBe('B');
+        expect(second.auth.getState().user?.id).toBe('B');
+        expect(server.cookie).toMatch(/^refresh-B/);
+    }
+
+    const signInMethods: [string, () => Promise<void>][] = [
+        ['sign-in', () => second.signIn('B')],
+        ['email verification', () => second.auth.getState().verifyAndLogin('email-token')],
+    ];
+
+    it.each(signInMethods)("a delayed refresh success cannot replace B's cookie after %s", async (_name, signInAsB) => {
+        const refreshOfA = await startRefreshOfA();
+        const signingIn = signInAsB();
+        await settle();
+        refreshOfA.response.open();
+        await Promise.all([signingIn, refreshOfA.request]);
+
+        await expectBStaysSignedIn();
+    });
+
+    it.each(signInMethods)("a delayed refresh 401 cannot clear B's cookie after %s", async (_name, signInAsB) => {
+        server.revokeRefreshToken(server.cookie);
+        const refreshOfA = await startRefreshOfA();
+        const signingIn = signInAsB();
+        await settle();
+        refreshOfA.response.open();
+        const [, [resultOfA]] = await Promise.all([signingIn, refreshOfA.request]);
+
+        expect(resultOfA.status).toBe('rejected');
+        await expectBStaysSignedIn();
+    });
+
+    it("a sign-out that waited for B's sign-in does not clear B's cookie", async () => {
+        await openSecondTab();
+        const signInOfB = server.gate('/auth/signin');
+        const signingIn = second.signIn('B');
+        await signInOfB.arrived;
+        first.signOut();
+        await settle();
+        signInOfB.open();
+        await signingIn;
+
+        await expectBStaysSignedIn();
+        expect(server.count('post /auth/signout')).toBe(0);
+    });
+
+    it("a delayed refresh cannot restore A's cookie after sign-out in the other tab", async () => {
+        const refreshOfA = await startRefreshOfA();
+        second.signOut();
+        await settle();
+        refreshOfA.response.open();
+        const [resultOfA] = await refreshOfA.request;
+        await settle();
+
+        expect(resultOfA).toMatchObject({ status: 'rejected', reason: { name: 'AuthSessionStaleError' } });
+        expect(server.count('post /auth/signout')).toBe(1);
+        expect(server.cookie).toBeNull();
+        expect(localStorage.getItem('auth_token')).toBeNull();
+    });
+
+    it("does not replay A's delayed request with B's credentials", async () => {
+        first.expireToken();
+        const lateResponse = server.gate(HOLDS);
+        const outcome = expect(first.api.delete(HOLDS)).rejects.toMatchObject({ name: 'AuthSessionStaleError' });
+        await lateResponse.arrived;
+        await openSecondTab();
+        await second.signIn('B');
+        lateResponse.open();
+        await outcome;
+
+        expect(server.count(`delete ${HOLDS}`)).toBe(1);
+        expect(server.count('post /auth/refresh')).toBe(0);
+        expect(server.holds.B).toBe(2);
+        await expectBStaysSignedIn();
+    });
+
+    it('does not deadlock when a tab signs in while its own refresh waits for the lock', async () => {
+        server.revokeRefreshToken(server.cookie);
+        const refreshOfA = await startRefreshOfA();
+        const waiting = Promise.allSettled([second.api.get('/wallet')]);
+        await settle();
+        const signingIn = second.signIn('B');
+        await settle();
+        refreshOfA.response.open();
+        await signingIn;
+        const [result] = await waiting;
+
+        expect(result).toMatchObject({ status: 'rejected', reason: { name: 'AuthSessionStaleError' } });
+        expect(server.count('post /auth/refresh')).toBe(1);
+        await expectBStaysSignedIn();
+    });
+
+    it('shares one refresh between concurrent requests in both tabs', async () => {
+        const urls = ['/one', '/two', '/three'];
+        const refreshOfA = await startRefreshOfA(urls);
+        const fromSecond = Promise.all(urls.map((url) => second.api.get(url)));
+        await settle();
+        refreshOfA.response.open();
+
+        const fromFirst = (await refreshOfA.request).map((result) => result.status === 'fulfilled' && servedAs(result.value));
+        expect(fromFirst).toEqual(['A', 'A', 'A']);
+        expect((await fromSecond).map(servedAs)).toEqual(['A', 'A', 'A']);
+        expect(server.count('post /auth/refresh')).toBe(1);
+        expect(server.cookie).toMatch(/^refresh-A/);
+    });
+
+    it('keeps the session, settles every request and frees the lock after a transient failure', async () => {
+        first.expireToken();
+        server.override = (url) => (url === '/auth/refresh' ? { status: 503, data: {} } : null);
+        const results = await Promise.allSettled([first.api.get('/one'), first.api.get('/two')]);
+
+        expect(results.map((result) => result.status)).toEqual(['rejected', 'rejected']);
+        expect(first.auth.getState().user?.id).toBe('A');
+        expect(server.cookie).toMatch(/^refresh-A/);
+        expect(server.count('post /auth/signout')).toBe(0);
+
+        server.override = null;
+        expect(servedAs(await first.api.get('/one'))).toBe('A');
+        await openSecondTab();
+        await second.signIn('B');
+        await expectBStaysSignedIn();
+    });
+});
+
+describe('profile after a refresh', () => {
+    const blankProfile = { id: '00000000-0000-0000-0000-000000000000', name: '', email: '', user_type: '' };
+
+    describe.each([
+        ['only tokens', {}],
+        ['a blank profile', blankProfile],
+    ])('that returns %s', (_name, profile) => {
+        beforeEach(() => {
+            server.refreshProfile = profile;
+        });
+
+        it('keeps the signed-in user', async () => {
+            const tab = await tabSignedInAsA();
+            const user = tab.auth.getState().user;
+            tab.expireToken();
+            await tab.api.get('/wallet');
+
+            expect(tab.auth.getState().user).toEqual(user);
+        });
+
+        it('loads the user before startup completes', async () => {
+            await tabSignedInAsA();
+            const reloaded = await openTab();
+            reloaded.expireToken();
+            const startedWithoutUser = vi.fn();
+            reloaded.auth.subscribe((state) => {
+                if (state.initialized && !state.user) startedWithoutUser();
+            });
+            await reloaded.auth.getState().loadMe();
+
+            expect(startedWithoutUser).not.toHaveBeenCalled();
+            expect(reloaded.auth.getState()).toMatchObject({ initialized: true, user: { id: 'A', name: 'A' } });
+            expect(reloaded.auth.getState().token).toBe(localStorage.getItem('auth_token'));
+        });
+    });
+
+    it('finishes startup when the profile still fails to load after a refresh', async () => {
+        await tabSignedInAsA();
+        const reloaded = await openTab();
+        reloaded.expireToken();
+        server.override = (url) =>
+            url === '/auth/me' && server.count('post /auth/refresh') > 0 ? { status: 503, data: {} } : null;
+        await reloaded.auth.getState().loadMe();
+
+        expect(reloaded.auth.getState().initialized).toBe(true);
+        expect(localStorage.getItem('auth_token')).toMatch(/^access-A/);
     });
 });

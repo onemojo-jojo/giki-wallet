@@ -1,4 +1,3 @@
-import type { AuthResponse } from '@/shared/modules/auth/api';
 import {
     type AuthSessionGeneration,
     AuthSessionStaleError,
@@ -6,11 +5,8 @@ import {
     persistAccessTokenForSession,
 } from '@/shared/session/authSessionGeneration';
 
-const REFRESH_LOCK = 'giki-wallet:refresh-access-token';
-
 export type ObtainAccessTokenResult = {
     accessToken: string;
-    authResponse?: AuthResponse;
 };
 
 function assertAuthSessionCurrent(authGeneration: AuthSessionGeneration): void {
@@ -20,10 +16,9 @@ function assertAuthSessionCurrent(authGeneration: AuthSessionGeneration): void {
 }
 
 async function refreshViaHttp(authGeneration: AuthSessionGeneration): Promise<ObtainAccessTokenResult> {
-    const { refreshToken, waitForAuthTransition } = await import('@/shared/modules/auth/api');
+    const { refreshToken } = await import('@/shared/modules/auth/api');
 
     // The session may have ended while waiting for the lock or for a sign-in/sign-out.
-    await waitForAuthTransition();
     assertAuthSessionCurrent(authGeneration);
 
     const data = await refreshToken();
@@ -35,10 +30,8 @@ async function refreshViaHttp(authGeneration: AuthSessionGeneration): Promise<Ob
 
     persistAccessTokenForSession(accessToken, authGeneration);
 
-    return {
-        accessToken,
-        authResponse: data,
-    };
+    // Any profile fields are ignored: a refresh only renews tokens, and the backend leaves them blank.
+    return { accessToken };
 }
 
 async function executeWithTokenCompare(
@@ -58,19 +51,17 @@ async function executeWithTokenCompare(
 /**
  * Cross-tab refresh coordination.
  * Refresh tokens are single-use: if two tabs send the same one, the backend treats the
- * second as reuse and revokes every session. Web Locks serializes the tabs, and the token
- * comparison lets the second tab adopt the token the first one stored. Other tabs learn
+ * second as reuse and revokes every session. The auth cookie lock serializes the tabs, and the
+ * token comparison lets the second tab adopt the token the first one stored. Other tabs learn
  * about the new token from the `storage` event. Without Web Locks this is best-effort.
  */
 export async function obtainAccessToken(
     staleAccessToken: string | null,
     authGeneration: AuthSessionGeneration
 ): Promise<ObtainAccessTokenResult> {
-    const run = () => executeWithTokenCompare(staleAccessToken, authGeneration);
+    const { waitForAuthTransition, withAuthCookieLock } = await import('@/shared/modules/auth/api');
 
-    if (typeof navigator !== 'undefined' && navigator.locks?.request) {
-        return navigator.locks.request(REFRESH_LOCK, run);
-    }
-
-    return run();
+    // Wait before taking the lock: a pending sign-in or sign-out needs the lock to finish.
+    await waitForAuthTransition();
+    return withAuthCookieLock(() => executeWithTokenCompare(staleAccessToken, authGeneration));
 }

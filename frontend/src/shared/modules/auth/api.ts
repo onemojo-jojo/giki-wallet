@@ -5,15 +5,30 @@ const SIGN_OUT_TIMEOUT_MS = 10_000;
 
 // Sign-in, email verification, sign-out and refresh responses all write the same HttpOnly
 // refresh cookie, and the browser applies whichever arrives last. Sign-ins and sign-outs
-// therefore run one at a time, and each cancels a refresh left over from before it.
+// therefore run one at a time, and each cancels a refresh left over from before it. That only
+// covers this tab, so all four also hold AUTH_COOKIE_LOCK, which every tab shares.
+const AUTH_COOKIE_LOCK = 'giki-wallet:refresh-access-token';
+
 let refreshController: AbortController | null = null;
 let authTransition: Promise<unknown> = Promise.resolve();
+
+/**
+ * Runs `run` while no other tab can write the refresh cookie. It must cover both the request and
+ * storing its result. Not reentrant: `run` must never call this again or wait for something that
+ * does. Without Web Locks there is no cross-tab protection.
+ */
+export async function withAuthCookieLock<T>(run: () => Promise<T>): Promise<T> {
+    if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+        return navigator.locks.request(AUTH_COOKIE_LOCK, run);
+    }
+    return run();
+}
 
 function runAuthTransition<T>(run: () => Promise<T>): Promise<T> {
     refreshController?.abort();
     refreshController = null;
 
-    const result = authTransition.then(run);
+    const result = authTransition.then(() => withAuthCookieLock(run));
     authTransition = result.catch(() => { });
     return result;
 }
@@ -87,9 +102,12 @@ export async function verifyEmail(token: string) {
 
 
 export async function signOut() {
-    await runAuthTransition(() =>
-        apiClient.post('/auth/signout', undefined, { timeout: SIGN_OUT_TIMEOUT_MS })
-    );
+    await runAuthTransition(async () => {
+        // The caller already removed its token. If there is one now, someone signed in while this
+        // waited, and the cookie to be cleared would be theirs.
+        if (localStorage.getItem('auth_token')) return;
+        await apiClient.post('/auth/signout', undefined, { timeout: SIGN_OUT_TIMEOUT_MS });
+    });
 }
 
 export async function refreshToken() {

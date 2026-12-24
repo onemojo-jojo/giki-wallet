@@ -165,8 +165,7 @@ export const useAuthStore = create<AuthState>()(
             const capturedToken = localStorage.getItem('auth_token');
 
             const loadMeContextStillValid = (): boolean =>
-                isAuthSessionGenerationCurrent(authGeneration) &&
-                localStorage.getItem('auth_token') === capturedToken;
+                isAuthSessionGenerationCurrent(authGeneration);
 
             try {
                 if (!capturedToken) {
@@ -179,6 +178,11 @@ export const useAuthStore = create<AuthState>()(
                 }
                 const data = await getMe();
                 if (!loadMeContextStillValid()) {
+                    return;
+                }
+                if (localStorage.getItem('auth_token') !== capturedToken) {
+                    // The token was renewed meanwhile, so load the profile that belongs to it.
+                    await get().loadMe();
                     return;
                 }
                 set({
@@ -242,15 +246,11 @@ export const useAuthStore = create<AuthState>()(
                     throw new AuthSessionStaleError();
                 }
 
-                const authResponse = outcome.authResponse;
-
+                // Only the token changes. During startup, loadMe() still has to load the profile
+                // before the app is marked as initialized.
                 set({
                     token: outcome.accessToken,
-                    user: authResponse?.id
-                        ? mapAuthResponseToUser(authResponse)
-                        : get().user,
                     error: null,
-                    initialized: true,
                     authSessionGeneration: getAuthSessionGeneration(),
                     tokenAdoptedBeforeGenerationSync: false,
                 });

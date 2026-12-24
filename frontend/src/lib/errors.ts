@@ -256,6 +256,7 @@ const CLIENT_ERROR_CODES = new Set(['NETWORK_ERROR', 'ECONNABORTED', 'ERR_CANCEL
 const PUBLIC_BACKEND_MESSAGES = new Map<string, RegExp[]>([
     [CommonErrorCode.CONFLICT, [
         /^cannot reduce capacity below sold tickets count \(\d+\)$/,
+        /^cannot reduce capacity to \d+: \d+ confirmed ticket\(s\) and \d+ outstanding hold\(s\) require at least \d+ seat\(s\)$/,
         /^Cannot delete trip: dependent records exist \(e\.g\. holds\/stops\)\. Please cancel instead\.$/,
     ]],
     [CommonErrorCode.INVALID_INPUT, [

@@ -57,6 +57,8 @@ func TestUpdateTripCapacityPostgreSQL(t *testing.T) {
 
 		err := svc.UpdateTrip(ctx, fix.tripID, req)
 		requireConflict(t, err)
+		// The frontend shows this text only if it matches the approved wording in errors.ts.
+		require.ErrorContains(t, err, "cannot reduce capacity to 32: 30 confirmed ticket(s) and 10 outstanding hold(s) require at least 40 seat(s)")
 	})
 
 	t.Run("valid reduction with holds recomputes available seats", func(t *testing.T) {
@@ -196,7 +198,7 @@ func TestUpdateTripExpiredUnreleasedHoldThenReaperPostgreSQL(t *testing.T) {
 		DropoffStopID: fix.dropoffStopID,
 		Count:         3,
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrTripFull)
 	confirmed, holds = countTripSeatReservations(t, ctx, pool, fix.tripID)
 	capacity, available = readTripSeatCounts(t, ctx, pool, fix.tripID)
 	require.Equal(t, int64(30), confirmed)
@@ -274,7 +276,7 @@ func TestUpdateTripConcurrentWithHoldSeatsPostgreSQL(t *testing.T) {
 		requireConflict(t, uErr)
 		return
 	}
-	require.Error(t, hErr, "HoldSeats should not take more seats than capacity allows after a successful update")
+	require.ErrorIs(t, hErr, ErrTripFull, "HoldSeats should not take more seats than capacity allows after a successful update")
 }
 
 func seedTripCapacityFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, totalCapacity, availableSeats int) tripCapacityFixture {
@@ -303,6 +305,11 @@ func seedTripCapacityFixture(t *testing.T, ctx context.Context, pool *pgxpool.Po
 			$1, now() + interval '2 days', 120, 60, 'OUTBOUND', $2, $3, $4, 'OPEN', 50000
 		) RETURNING id
 	`, fix.routeID, fix.role, totalCapacity, availableSeats).Scan(&fix.tripID))
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order)
+		VALUES ($1, $2, 1), ($1, $3, 2)
+	`, fix.tripID, fix.pickupStopID, fix.dropoffStopID)
+	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)
 		VALUES ($1, 'OUTBOUND', 50, false)

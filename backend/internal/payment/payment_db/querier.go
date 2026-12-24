@@ -12,6 +12,8 @@ import (
 )
 
 type Querier interface {
+	// Only for SUCCESS, which is final. A FAILED payment can return to PENDING and be polled
+	// again, so clearing it here would let two pollers overlap.
 	ClearPollingStatus(ctx context.Context, txnRefNo string) error
 	// =============================================================================
 	// AUDIT LOG QUERIES
@@ -24,11 +26,12 @@ type Querier interface {
 	GetGatewayTransactions(ctx context.Context, arg GetGatewayTransactionsParams) ([]GetGatewayTransactionsRow, error)
 	GetGatewayTransactionsForExport(ctx context.Context, arg GetGatewayTransactionsForExportParams) ([]GetGatewayTransactionsForExportRow, error)
 	GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error)
-	// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled,
+	// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
+	// (a lock untouched for the whole lease belongs to a poller that died),
 	// and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
 	// only a definitive gateway result may end recovery. After 24 hours a transaction is
 	// retried at most every 6 hours so abandoned payments do not flood the gateway.
-	GetStalePendingTransactions(ctx context.Context) ([]GikiWalletGatewayTransaction, error)
+	GetStalePendingTransactions(ctx context.Context, leaseSeconds int32) ([]GikiWalletGatewayTransaction, error)
 	// SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
 	GetSuccessfulGatewayMissingDepositRefNos(ctx context.Context) ([]string, error)
 	GetTransactionByTxnRefNo(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error)
@@ -36,10 +39,17 @@ type Querier interface {
 	GetUnprocessedAudits(ctx context.Context, arg GetUnprocessedAuditsParams) ([]GikiWalletPaymentAuditLog, error)
 	MarkAuditFailed(ctx context.Context, arg MarkAuditFailedParams) error
 	MarkAuditProcessed(ctx context.Context, id uuid.UUID) error
+	// Releases the lock its caller took at acquired_at. Nobody else can take the lock before
+	// the lease ends, so refusing a later release protects a newer poller's lock.
+	ReleasePollingLock(ctx context.Context, arg ReleasePollingLockParams) error
 	// Never downgrades a committed SUCCESS; callers must treat 0 rows as a refused write.
+	// updated_at also dates the polling lock, so it uses clock_timestamp(): NOW() is the
+	// transaction start and could move it back behind a lock taken while this write waited.
 	UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error)
 	//- update polling status
-	UpdatePollingStatus(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error)
+	// Takes the polling lock if it is free or abandoned. updated_at dates the lock: later
+	// writes to the row can only extend it.
+	UpdatePollingStatus(ctx context.Context, arg UpdatePollingStatusParams) (GikiWalletGatewayTransaction, error)
 }
 
 var _ Querier = (*Queries)(nil)

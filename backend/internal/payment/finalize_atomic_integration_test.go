@@ -266,7 +266,7 @@ func TestPollTransactionOnce_KeepsPollingOnFinalizeError(t *testing.T) {
 	}
 
 	q := paymentdb.New(pool)
-	_, err = q.UpdatePollingStatus(ctx, txnRefNo)
+	_, err = q.UpdatePollingStatus(ctx, paymentdb.UpdatePollingStatusParams{TxnRefNo: txnRefNo, LeaseSeconds: pollingLeaseSeconds})
 	require.NoError(t, err)
 	done := svc.pollTransactionOnce(ctx, txnRefNo)
 	require.False(t, done, "poller should continue when finalize fails")

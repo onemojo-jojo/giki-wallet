@@ -3,22 +3,36 @@ INSERT INTO giki_wallet.gateway_transactions(user_id, idempotency_key, bill_ref_
 VALUES ($1, $2,$3,$4, $5, $6, $7)
 RETURNING *;
 
--- name: UpdateGatewayTransactionStatus :one
--- Prevents overwriting terminal SUCCESS and prevents downgrading SUCCESS/FAILED without gateway recovery rules.
+-- name: UpdateGatewayTransactionStatus :execrows
+-- Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
+-- callers must treat 0 rows as a refused write.
+-- updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
+-- the transaction start and could move it back behind a lock taken while the write waited.
 UPDATE giki_wallet.gateway_transactions 
 SET status = sqlc.arg('status')::current_status, 
     gateway_message = sqlc.narg('gateway_message'), 
     gateway_status_code = sqlc.narg('gateway_status_code'),
     gateway_rrn = sqlc.narg('gateway_rrn'),
     raw_response = sqlc.narg('raw_response'),
-    updated_at = NOW()
+    updated_at = clock_timestamp()
 WHERE txn_ref_no = sqlc.arg('txn_ref_no')
-  AND CASE status
-    WHEN 'SUCCESS' THEN sqlc.arg('status')::current_status = 'SUCCESS'
-    WHEN 'FAILED' THEN sqlc.arg('status')::current_status IN ('FAILED', 'SUCCESS')
-    ELSE TRUE
-  END
-RETURNING *;
+  AND (
+    sqlc.arg('status')::current_status = 'SUCCESS'
+    OR (status <> 'SUCCESS' AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING')
+  );
+
+-- name: MarkGatewayPaidCreditPending :execrows
+-- Records that the gateway confirmed the payment although the wallet credit rolled back.
+-- PENDING keeps the row in the stale sweep, including when it was FAILED before.
+UPDATE giki_wallet.gateway_transactions
+SET status = 'PENDING',
+    gateway_message = 'Payment confirmed by the gateway; wallet credit pending',
+    gateway_status_code = 'PAID_CREDIT_PENDING',
+    gateway_rrn = sqlc.narg('gateway_rrn'),
+    raw_response = sqlc.narg('raw_response'),
+    updated_at = clock_timestamp()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND status <> 'SUCCESS';
 
 
 
@@ -33,6 +47,8 @@ WHERE idempotency_key = $1;
 SELECT * FROM giki_wallet.gateway_transactions
 WHERE user_id = $1
     AND status IN ('PENDING', 'UNKNOWN')
+-- A paid but uncredited top-up comes first: it must block a new charge.
+ORDER BY (gateway_status_code IS NOT DISTINCT FROM 'PAID_CREDIT_PENDING') DESC, created_at DESC
 LIMIT 1;    
 
 -- name: GetTransactionByTxnRefNo :one
@@ -48,55 +64,32 @@ FOR UPDATE;
 --- update polling status
 
 -- name: UpdatePollingStatus :one
+-- Takes the polling lock if it is free or abandoned. updated_at dates the lock: later
+-- writes to the row can only extend it.
 UPDATE giki_wallet.gateway_transactions
 SET is_polling = TRUE,
-    polling_started_at = NOW(),
-    polling_owner_id = gen_random_uuid(),
-    updated_at = NOW()
-WHERE txn_ref_no = $1 AND is_polling = FALSE
+    updated_at = clock_timestamp()
+WHERE txn_ref_no = sqlc.arg('txn_ref_no')
+  AND (
+    is_polling = FALSE
+    OR updated_at < clock_timestamp() - make_interval(secs => sqlc.arg('lease_seconds')::int)
+  )
 RETURNING *;
 
--- name: TouchPollingLease :exec
--- Renews the polling lease while a poller is actively running (see pollingLeaseSeconds in payment service).
+-- name: ReleasePollingLock :exec
+-- Releases the lock its caller took at acquired_at. Nobody else can take the lock before
+-- the lease ends, so refusing a later release protects a newer poller's lock.
 UPDATE giki_wallet.gateway_transactions
-SET polling_started_at = NOW(),
-    updated_at = NOW()
+SET is_polling = FALSE
 WHERE txn_ref_no = sqlc.arg('txn_ref_no')
-  AND is_polling = TRUE
-  AND polling_owner_id = sqlc.arg('polling_owner_id');
+  AND clock_timestamp() < sqlc.arg('acquired_at')::timestamptz + make_interval(secs => sqlc.arg('lease_seconds')::int);
 
 -- name: ClearPollingStatus :exec
--- Unconditional clear (terminal finalization); drops any active poller identity.
+-- Only for SUCCESS, which is final. A FAILED payment can return to PENDING and be polled
+-- again, so clearing it here would let two pollers overlap.
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = FALSE,
-    polling_started_at = NULL,
-    polling_owner_id = NULL,
-    updated_at = NOW()
+SET is_polling = FALSE
 WHERE txn_ref_no = $1;
-
--- name: ClearPollingStatusForOwner :exec
-UPDATE giki_wallet.gateway_transactions
-SET is_polling = FALSE,
-    polling_started_at = NULL,
-    polling_owner_id = NULL,
-    updated_at = NOW()
-WHERE txn_ref_no = sqlc.arg('txn_ref_no')
-  AND polling_owner_id = sqlc.arg('polling_owner_id');
-
--- name: ClearExpiredPollingLocks :exec
--- Clears polling locks whose lease expired (crashed poller or rolled-back finalization while is_polling stayed true).
--- Interval must match payment.pollingLeaseSeconds (150s).
--- When polling_started_at is NULL, updated_at is used as a conservative fallback (see stale-pending queries).
-UPDATE giki_wallet.gateway_transactions
-SET is_polling = FALSE,
-    polling_started_at = NULL,
-    polling_owner_id = NULL,
-    updated_at = NOW()
-WHERE is_polling = TRUE
-  AND (
-    (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
-    OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
-  );
 
 -- =============================================================================
 -- AUDIT LOG QUERIES
@@ -162,14 +155,6 @@ WHERE
 ORDER BY gt.created_at DESC
 LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
 
--- name: ForceUpdateGatewayTransactionStatus :one
-UPDATE giki_wallet.gateway_transactions
-SET status = sqlc.arg('status')::current_status
-WHERE txn_ref_no = sqlc.arg('txn_ref_no')
-RETURNING *;
-
-
-
 -- name: GetGatewayTransactionsForExport :many
 SELECT 
     gt.txn_ref_no,
@@ -231,48 +216,28 @@ JOIN giki_wallet.users u ON gt.user_id = u.id
 WHERE gt.txn_ref_no = $1;
 
 -- name: GetStalePendingTransactions :many
--- Fetch PENDING/UNKNOWN transactions older than 3 minutes (no upper age limit),
--- not actively polled (unless the polling lease expired), and not already having a pending RECONCILE_PAYMENT job.
+-- Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
+-- (a lock untouched for the whole lease belongs to a poller that died),
+-- and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
+-- only a definitive gateway result may end recovery. After 24 hours a transaction is
+-- retried at most every 6 hours so abandoned payments do not flood the gateway.
 SELECT gt.* FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
   AND (
     gt.is_polling = FALSE
-    OR (
-      gt.is_polling = TRUE
-      AND (
-        (gt.polling_started_at IS NOT NULL AND gt.polling_started_at < NOW() - INTERVAL '150 seconds')
-        OR (gt.polling_started_at IS NULL AND gt.updated_at < NOW() - INTERVAL '150 seconds')
-      )
-    )
+    OR gt.updated_at < clock_timestamp() - make_interval(secs => sqlc.arg('lease_seconds')::int)
   )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
     WHERE j.job_type = 'RECONCILE_PAYMENT'
-      AND j.status = 'PENDING'
       AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
+      AND (
+        j.status = 'PENDING'
+        OR (gt.created_at < NOW() - INTERVAL '24 hours' AND j.created_at > NOW() - INTERVAL '6 hours')
+      )
   )
 ORDER BY gt.created_at ASC;
-
--- name: MarkStalePendingGatewayReview :exec
--- Flag long-unresolved PENDING/UNKNOWN rows for admin attention without asserting gateway failure.
-UPDATE giki_wallet.gateway_transactions
-SET gateway_message = 'Payment unresolved for 24+ hours — needs JazzCash verification (status unchanged)',
-    gateway_status_code = 'STALE_REVIEW',
-    updated_at = NOW()
-WHERE status IN ('PENDING', 'UNKNOWN')
-  AND (
-    is_polling = FALSE
-    OR (
-      is_polling = TRUE
-      AND (
-        (polling_started_at IS NOT NULL AND polling_started_at < NOW() - INTERVAL '150 seconds')
-        OR (polling_started_at IS NULL AND updated_at < NOW() - INTERVAL '150 seconds')
-      )
-    )
-  )
-  AND created_at < NOW() - INTERVAL '24 hours'
-  AND COALESCE(gateway_status_code, '') <> 'STALE_REVIEW';
 
 -- name: GetSuccessfulGatewayMissingDepositRefNos :many
 -- SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).

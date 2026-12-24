@@ -31,11 +31,6 @@ func openPaymentTestPool(t *testing.T) *pgxpool.Pool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, pool.Ping(ctx))
-
-	// System wallets are created lazily in production; seed for wallet credit paths.
-	walletSvc := wallet.NewService(pool, "integration-test-ledger-secret")
-	_, err = walletSvc.GetSystemWalletByName(ctx, wallet.GikiWallet, wallet.SystemWalletLiability)
-	require.NoError(t, err)
 	return pool
 }
 
@@ -271,9 +266,9 @@ func TestPollTransactionOnce_KeepsPollingOnFinalizeError(t *testing.T) {
 	}
 
 	q := paymentdb.New(pool)
-	acquired, err := q.UpdatePollingStatus(ctx, txnRefNo)
+	_, err = q.UpdatePollingStatus(ctx, paymentdb.UpdatePollingStatusParams{TxnRefNo: txnRefNo, LeaseSeconds: pollingLeaseSeconds})
 	require.NoError(t, err)
-	done := svc.pollTransactionOnce(ctx, txnRefNo, acquired.PollingOwnerID)
+	done := svc.pollTransactionOnce(ctx, txnRefNo)
 	require.False(t, done, "poller should continue when finalize fails")
 	require.Equal(t, "PENDING", gatewayTxnStatus(t, ctx, pool, txnRefNo))
 }

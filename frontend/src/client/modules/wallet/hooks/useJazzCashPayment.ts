@@ -6,6 +6,8 @@ import { TopUpRequest } from '../types';
 
 export const JAZZCASH_PAYMENT_TIMEOUT_SECONDS = 180;
 const JAZZCASH_URGENT_PHASE_SECONDS = 60;
+const POLL_INTERVAL_MS = 1000;
+const CREDITING_POLL_INTERVAL_MS = 10000;
 
 export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast6: string) => {
 
@@ -74,15 +76,23 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         setErrorMessage(msg);
     }, [clearAllTimers, setStatus, setErrorMessage]);
 
+    // Paid but not credited yet: stop the countdown so it never asks the user to pay again.
+    const handleCreditPending = useCallback(() => {
+        if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+        timerIntervalRef.current = null;
+        setStatus('crediting');
+    }, [setStatus]);
+
     const pollOnce = useCallback(async (currentTxnRefNo: string) => {
         try {
             const result = await getTransactionStatus(currentTxnRefNo);
             if (result.status === 'SUCCESS') handleSuccess();
+            else if (result.credit_pending) handleCreditPending();
             else if (result.status === 'FAILED') handleFailure(result.message || "Transaction failed");
         } catch (err) {
             // Silently ignore poll errors, wait for next cycle
         }
-    }, [handleSuccess, handleFailure]);
+    }, [handleSuccess, handleFailure, handleCreditPending]);
 
     const startPolling = useCallback(() => {
         if (pollTimeoutRef.current) return;
@@ -91,17 +101,21 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
             pollTimeoutRef.current = null;
 
             const { status: currentStatus, txnRefNo: currentTxnRefNo } = useWalletModuleStore.getState();
-            if (currentStatus !== 'processing' || !currentTxnRefNo) return;
+            if ((currentStatus !== 'processing' && currentStatus !== 'crediting') || !currentTxnRefNo) return;
 
             await pollOnce(currentTxnRefNo);
 
+            // Polling was restarted while this request was in flight.
+            if (pollTimeoutRef.current) return;
+
             const { status: nextStatus, txnRefNo: nextTxnRefNo } = useWalletModuleStore.getState();
-            if (nextStatus === 'processing' && nextTxnRefNo) {
-                pollTimeoutRef.current = setTimeout(tick, 1000);
+            if ((nextStatus === 'processing' || nextStatus === 'crediting') && nextTxnRefNo) {
+                pollTimeoutRef.current = setTimeout(tick, nextStatus === 'crediting' ? CREDITING_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
             }
         };
 
-        pollTimeoutRef.current = setTimeout(tick, 1000);
+        const { status: startStatus } = useWalletModuleStore.getState();
+        pollTimeoutRef.current = setTimeout(tick, startStatus === 'crediting' ? CREDITING_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
     }, [pollOnce]);
 
     const initiatePayment = async () => {
@@ -134,7 +148,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
                 amount: parseFloat(formData.amount),
                 method: formData.method,
                 phone_number: formData.mobile_number,
-                cnic_last6: formData.cnic_last_six
+                cnic_last6: formData.cnic_last_six,
             };
 
             // This awaits the initial API response (the "res" you mentioned)
@@ -145,6 +159,9 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
             } else if (result.redirect) {
                 const url = result.redirect.startsWith('/') ? window.location.origin + result.redirect : result.redirect;
                 window.location.assign(url);
+            } else if (result.credit_pending) {
+                setTxnRefNo(result.txn_ref_no);
+                handleCreditPending();
             } else if (result.status === 'PENDING') {
                 setTxnRefNo(result.txn_ref_no || null);
                 // Even if this returns quickly (e.g., in 2s), the timer is still at ~98s.
@@ -162,6 +179,11 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
             isActive.current = false;
         }
     };
+
+    // Keep following a paid top-up, including after leaving this page and coming back.
+    useEffect(() => {
+        if (status === 'crediting') startPolling();
+    }, [status, startPolling]);
 
     // Auto-Wake on visibility change
     useEffect(() => {

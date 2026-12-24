@@ -29,6 +29,7 @@ export interface TopUpResult {
     txn_ref_no: string;
     status: PaymentStatus;
     message?: string;
+    credit_pending?: boolean;
     paymentMethod: PaymentMethod;
     redirect?: string;
     amount?: number;

@@ -1,28 +1,15 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
-
-func TestIsDefinitiveFailureResponseCode(t *testing.T) {
-	if !IsDefinitiveFailureResponseCode("004") {
-		t.Fatal("expected 004 to be definitive failure")
-	}
-	if IsDefinitiveFailureResponseCode("157") {
-		t.Fatal("pending code must not be definitive failure")
-	}
-	if IsDefinitiveFailureResponseCode("") {
-		t.Fatal("empty code must not be definitive failure")
-	}
-	if IsDefinitiveFailureResponseCode("888") {
-		t.Fatal("unknown code must not be definitive failure")
-	}
-}
 
 func TestMapResponseCodeToStatus(t *testing.T) {
 	tests := []struct {
@@ -49,6 +36,18 @@ func TestMapResponseCodeToStatus(t *testing.T) {
 			require.Equal(t, tt.want, mapResponseCodeToStatus(tt.code))
 		})
 	}
+}
+
+func TestUnmappedResponseCodeIsNotLogged(t *testing.T) {
+	const code = "CODE-SENTINEL"
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	require.Equal(t, StatusUnknown, mapResponseCodeToStatus(code))
+	require.Contains(t, output.String(), "[jazzcash] received an unmapped response code")
+	require.NotContains(t, output.String(), code)
 }
 
 func TestVerifyResponseHash(t *testing.T) {

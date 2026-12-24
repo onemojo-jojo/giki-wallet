@@ -99,6 +99,7 @@ func (s *Server) MountRoutes() {
 			r.Post("/topup", s.Payment.TopUp)
 			r.Get("/status/{txnRefNo}", s.Payment.CheckStatus)
 			r.Get("/limit", s.Config.GetMaxTopUpLimit)
+			r.Get("/jazzcash-banner", s.Config.GetJazzCashBanner)
 		})
 		// Make this public so window.location.assign can access it without headers
 		r.Get("/page/{txnRefNo}", s.Payment.CardPaymentPage)
@@ -131,7 +132,7 @@ func (s *Server) MountRoutes() {
 	})
 
 	r.Route("/admin", func(r chi.Router) {
-		r.Use(s.Auth.RequireLogin("/admin/signin"))
+		r.Use(s.Auth.Authenticate)
 		r.Use(auth.RequireRole(auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin))
 
 		r.Get("/dashboard", func(w http.ResponseWriter, r *http.Request) {

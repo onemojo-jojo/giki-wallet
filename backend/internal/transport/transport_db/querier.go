@@ -53,11 +53,12 @@ type Querier interface {
 	GetTripForUpdate(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	GetTripInfoForExport(ctx context.Context, dollar_1 []uuid.UUID) ([]GetTripInfoForExportRow, error)
 	GetTripPrice(ctx context.Context, id uuid.UUID) (int32, error)
+	GetTripStopSequence(ctx context.Context, arg GetTripStopSequenceParams) (int32, error)
 	GetTripsForExport(ctx context.Context, dollar_1 []uuid.UUID) ([]GetTripsForExportRow, error)
 	GetTripsForWeekWithStops(ctx context.Context, arg GetTripsForWeekWithStopsParams) ([]GetTripsForWeekWithStopsRow, error)
 	GetUserEmailAndName(ctx context.Context, id uuid.UUID) (GetUserEmailAndNameRow, error)
 	GetUserTicketsByID(ctx context.Context, userID uuid.UUID) ([]GetUserTicketsByIDRow, error)
-	// Counts CONFIRMED tickets + ACTIVE HOLDS for the same calendar week (Mon-Sun) as the given reference time, for a specific direction.
+	// Counts CONFIRMED tickets + ACTIVE HOLDS for the quota week [week_start, week_end) in the application timezone.
 	GetWeeklyTicketCountByDirection(ctx context.Context, arg GetWeeklyTicketCountByDirectionParams) (int64, error)
 	GetWeeklyTicketStats(ctx context.Context, arg GetWeeklyTicketStatsParams) (GetWeeklyTicketStatsRow, error)
 	// =============================================

@@ -147,6 +147,11 @@ Copy `.env.example` to `.env` and configure:
 | `JAZZCASH_PASSWORD` | JazzCash merchant password |
 | `JAZZCASH_INTEGRITY_SALT` | JazzCash HMAC integrity salt |
 | `APP_URL` | Public-facing URL (e.g., `https://giktransport.giki.edu.pk`) |
+| `VITE_TURNSTILE_SITE_KEY` | **Public** Cloudflare Turnstile site key (frontend build-time only) |
+| `TURNSTILE_SECRET` | **Private** Turnstile secret (backend only; required when `ENV=production`) |
+| `TURNSTILE_HOSTNAMES` | Comma-separated hostnames allowed in Siteverify responses (required when `ENV=production`) |
+
+Turnstile protects login, sign-up, password reset, seat holds, and booking confirmation. Wallet top-up does not use Turnstile. Create a **managed** Turnstile widget in the [Cloudflare dashboard](https://dash.cloudflare.com/?to=/:account/turnstile) and add every user-facing hostname (e.g. `giktransport.giki.edu.pk`). Use Cloudflare’s [test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) locally with `ENV=development` (`1x00000000000000000000AA` / `1x0000000000000000000000000000000AA`). Production rejects those test credentials and must not list `localhost` or `127.0.0.1` in `TURNSTILE_HOSTNAMES`. Never commit real production secrets. Each protected request sends `turnstile_token` and is verified server-side for the matching action: `login`, `signup`, `forgot_password`, `reset_password`, `hold`, `confirm_booking`. A return trip needs a fresh token for each hold. A misconfigured `TURNSTILE_SECRET` is reported as an external-service error.
 
 ---
 
@@ -222,13 +227,13 @@ All endpoints are served under `/api` via the Nginx reverse proxy. Authenticatio
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/health` | Health check |
-| `POST` | `/auth/register` | User registration |
-| `POST` | `/auth/signin` | Login (rate-limited) |
+| `POST` | `/auth/register` | User registration (requires `turnstile_token`) |
+| `POST` | `/auth/signin` | Login (rate-limited; requires `turnstile_token`) |
 | `POST` | `/auth/refresh` | Refresh access token |
 | `POST` | `/auth/signout` | Logout / revoke refresh token |
 | `GET` | `/auth/verify` | Email verification |
-| `POST` | `/auth/forgot-password` | Request password reset (rate-limited) |
-| `POST` | `/auth/reset-password` | Reset password (rate-limited) |
+| `POST` | `/auth/forgot-password` | Request password reset (rate-limited; requires `turnstile_token`) |
+| `POST` | `/auth/reset-password` | Reset password (rate-limited; requires `turnstile_token`) |
 | `GET` | `/transport/weekly-summary` | Weekly trip schedule |
 | `GET` | `/transport/routes` | List all routes |
 
@@ -244,10 +249,10 @@ All endpoints are served under `/api` via the Nginx reverse proxy. Authenticatio
 | `GET` | `/payment/limit` | Get max top-up limit |
 | **Transport** | | |
 | `GET` | `/transport/quota` | Get user's booking quota |
-| `POST` | `/transport/holds` | Hold seats (with TTL) |
+| `POST` | `/transport/holds` | Hold seats (with TTL; requires `turnstile_token`) |
 | `GET` | `/transport/holds/active` | List active holds |
 | `DELETE` | `/transport/holds/active` | Release all active holds |
-| `POST` | `/transport/confirm` | Confirm batch booking |
+| `POST` | `/transport/confirm` | Confirm batch booking (requires `turnstile_token`) |
 | `GET` | `/transport/tickets` | List user's tickets |
 | `DELETE` | `/transport/tickets/:ticket_id` | Cancel a ticket |
 | **Wallet** | | |
@@ -307,9 +312,9 @@ cat SCHEMA_DIAGRAM.dbml
 
 The project uses **GitHub Actions** for continuous deployment:
 
-1. **On push to `main`** → builds 4 Docker images in parallel:
-   - `giki-wallet-backend`
-   - `giki-wallet-frontend`
+1. **On push to `main`** → builds 4 Docker images:
+   - `giki-wallet-frontend` first, and the production build fails if `VITE_TURNSTILE_SITE_KEY` is missing or a Cloudflare test key
+   - `giki-wallet-backend` only after the frontend and migrations builds succeed
    - `giki-wallet-nginx`
    - `giki-wallet-migrations`
 2. Images are pushed to **GitHub Container Registry** (`ghcr.io`)
@@ -328,10 +333,23 @@ Internet → Nginx (:443 TLS) → Backend (:8080)
 ```bash
 # On the production server, set up the cron job:
 crontab -e
-# Add: */2 * * * * /opt_2/giki-wallet/deploy.sh >> /opt_2/giki-wallet/deploy.log 2>&1
+# Add: */2 * * * * /opt_2/giki-wallet-deploy/deploy.sh >> /opt_2/giki-wallet-deploy/deploy.log 2>&1
 ```
 
-The [deploy.sh](deploy.sh) script compares image digests before restarting — no-op if nothing changed.
+The [deploy.sh](deploy.sh) script pulls the images, then compares each container with its pulled image — no-op if everything matches and is healthy. Otherwise it:
+
+1. Runs the migrations and checks that they exit with code 0. The old backend keeps running, and is not replaced if they fail or time out.
+2. Updates the backend and frontend, waits for them, then checks that each container runs the pulled image, is healthy and is not restarting.
+3. Restarts Nginx, or recreates it if its image changed.
+
+- **Retries:** `.deploy-pending` exists from the start of a deployment until every step succeeds. A failed or interrupted deployment is retried on the next run, even without a new image. Failures are only reported in `deploy.log`.
+- **Overlapping runs:** a run exits if another one holds `.deploy.lock` (requires `flock`).
+- **Timeouts:** `MIGRATION_TIMEOUT` (default 600 seconds) and `READY_TIMEOUT` (default 180 seconds, for the application and then for Nginx). A migration that times out is not stopped; the next run waits for it.
+- **Migrations must be backward compatible:** the previous backend version runs against the new schema until it is replaced.
+- **No automatic rollback:** if the new backend does not become ready, the old container is already gone.
+- **Maintenance:** stopped application containers are started again on the next run, so disable the cron job first.
+
+The production folder, `/opt_2/giki-wallet-deploy`, is not a Git checkout. It has its own copies of `deploy.sh` and `docker-compose.yml`, so changes to either file here must be applied there by hand. The production Compose file also has a `metrics` service that generates the Nginx site config. `deploy.sh` updates it after the application, and reloads Nginx on runs with nothing to deploy. Problems with `metrics` are logged as warnings and never fail a deployment, so they are not retried until the next one.
 
 ---
 

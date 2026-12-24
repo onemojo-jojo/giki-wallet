@@ -36,7 +36,7 @@ An authorized operator does this on the server. Merging to `main` does **not** i
 
 1. **Copy this folder** to its own directory, such as `/opt_2/giki-wallet-monitoring`, not inside the deployment folder.
 2. **Remove the old copies.** If the production Compose file has `prometheus`, `postgres-exporter` or `node-exporter`, run `docker compose rm -sf prometheus postgres-exporter node-exporter` there and delete those three services from it. The old `prometheus_data` volume keeps past metrics until you remove it.
-3. **Create the database login** with `sql/create_monitoring_role.sql`, then set a new random password with `\password giki_monitor`. `pg_stat_statements` must be enabled (migration 024 and `shared_preload_libraries`).
+3. **Create the database login** with `sql/create_monitoring_role.sql`, then set a new random password with `\password giki_monitor`. `pg_stat_statements` is not needed.
 4. **Create a Discord webhook** in a private channel.
 5. **Create the heartbeat check** at a hosted service that alerts when pings stop and accepts `POST` (Healthchecks.io, for example). Use a period of 1 minute and a grace time of 5 minutes. Have it notify by email or phone, not only Discord.
 6. **Write the secrets.** Type each value at the prompt so that it stays out of the shell history:
@@ -87,6 +87,22 @@ An authorized operator does this on the server. Merging to `main` does **not** i
 - **Turn off:** `docker compose down`. Pause the heartbeat check first. To stop the GitHub check, delete `PROBE_URL`. Add `-v` only to delete stored metrics and silences.
 - **Readiness:** `/ready` tests only the database. Docker and `deploy.sh` must keep using `/health`, because restarting the backend does not fix a database outage.
 - **Application network:** Prometheus and two exporters join it, so `docker compose down` in the deployment folder cannot remove the network while monitoring runs. `deploy.sh` never does this.
+
+## Backend metrics
+
+The backend serves these at `/metrics`, which nginx does not publish. Labels come from fixed sets: the HTTP method (`other` if unknown), the route template and the status code.
+
+| Metric | Meaning |
+|---|---|
+| `giki_backend_http_requests_total` | Requests by method, route and status. 500, 502, 503 and 504 start at zero for every route |
+| `giki_backend_http_request_duration_seconds` | Request duration, with the same labels and buckets up to 120 s |
+| `giki_backend_http_requests_in_flight` | Requests being handled now |
+| `giki_backend_panics_recovered_total` | Handler crashes that were recovered |
+| `giki_backend_build_info` | Commit (`revision`) and Go version of the running build |
+| `giki_backend_db_pool_*` | Connection pool state, waits and cancellations |
+| `go_*`, `process_*` | Go runtime, memory, open files and start time |
+
+New metrics must not use labels taken from users, payments, raw paths or gateway messages.
 
 ## Test
 

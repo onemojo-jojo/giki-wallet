@@ -190,6 +190,59 @@ tests:
       - eval_time: 8m
         alertname: BackendHighErrorRate
         exp_alerts: []
+  - name: "Booking errors fire on a series that starts at zero"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="500"}'
+        values: '0x24 3x55'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 5m45s
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BookingServerErrors
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are failing with server errors"
+              description: "At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors"
+      - eval_time: 16m
+        alertname: BookingServerErrors
+        exp_alerts: []
+  - name: "One recovered panic fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_panics_recovered_total{job="giki-backend",instance="backend:8080"}'
+        values: '0x20 1x100'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackendPanics
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BackendPanics
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backend", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "The backend hit a programming error"
+              description: "A request crashed its handler in the last 15 minutes. The backend kept running, but the request may have stopped partway."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendpanics"
+      - eval_time: 21m
+        alertname: BackendPanics
+        exp_alerts: []
+  - name: "A restart after an old panic is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_panics_recovered_total{job="giki-backend",instance="backend:8080"}'
+        values: '4x80 0x40'
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: BackendPanics
+        exp_alerts: []
   - name: "Two booking errors are below the minimum sample"
     interval: 15s
     input_series:

@@ -3,10 +3,12 @@
 groups:
   - name: giki-wallet
     rules:
-      # 5xx responses in the last five minutes, by route. The backend creates each
-      # series on its first response and increase() ignores a series' first value, so
-      # a series that is new since five minutes ago is counted in full. That needs a
-      # scrape from back then; otherwise old totals would look new after an outage.
+      # 5xx responses in the last five minutes, by route. The backend starts its known
+      # 5xx series at zero, but older versions and responses outside a full route
+      # (such as /admin/*) create a series on the first response. increase() ignores a
+      # series' first value, so a series that is new since five minutes ago is counted
+      # in full. That needs a scrape from back then; otherwise old totals would look
+      # new after an outage.
       # A 503 from top-up is excluded: the backend returns it only while an admin has
       # paused top-ups with the JazzCash outage banner (TOPUPS_UNAVAILABLE).
       # Readiness checks are excluded because BackendNotReady covers them.
@@ -46,6 +48,16 @@ groups:
           summary: More than 10% of API requests are failing
           description: At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate
+
+      - alert: BackendPanics
+        expr: increase(giki_backend_panics_recovered_total[15m]) > 0
+        labels:
+          severity: warning
+          component: backend
+        annotations:
+          summary: The backend hit a programming error
+          description: A request crashed its handler in the last 15 minutes. The backend kept running, but the request may have stopped partway.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendpanics
 
       - alert: FrontendUnavailable
         expr: probe_success{check="frontend"} == 0

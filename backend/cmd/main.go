@@ -129,6 +129,9 @@ func main() {
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
 	srv.Router.Get("/ready", monitoring.Readiness(pool))
+	if err := metrics.InitRoutes(srv.Router); err != nil {
+		log.Printf("Warning: error counters do not start at zero: %v", err)
+	}
 
 	allowedOrigins := []string{strings.TrimRight(cfg.Server.AppURL, "/")}
 	if os.Getenv("ENV") != "production" {

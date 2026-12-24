@@ -36,6 +36,21 @@ At least 10 server errors and over 10% of requests failing in five minutes. Top-
 
 **Possible false alarm:** A single client repeatedly calling one broken page.
 
+## BackendPanics
+
+**Owner:** Backend
+
+A request crashed inside its handler. The backend recovered and kept running. This is always a bug, never a rejected request.
+
+1. `docker logs --since 20m giki_wallet_backend 2>&1 | grep -A 30 'PANIC RECOVERED'` shows the route and the stack trace. Do not paste it into Discord: paths can contain payment references.
+2. If the route is a payment or booking route, check that the affected request did not leave a payment, ticket or balance half done.
+3. If it started after a deployment, `giki_backend_build_info` shows which commit is running. Consider rolling back.
+4. Open an issue with the stack trace, without customer data.
+
+**Recovered when:** 15 minutes pass without another panic. The bug remains until it is fixed.
+
+**Possible false alarm:** None known. A panic outside a request stops the backend and raises BackendDown instead if it stays down.
+
 ## FrontendUnavailable
 
 **Owner:** Server

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useBlocker } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 import { useAuthStore } from '@/shared/stores/authStore';
@@ -41,11 +41,13 @@ export const TransportPage = () => {
 
     const [showConfirmModal, setShowConfirmModal] = useState(false);
     const [confirming, setConfirming] = useState(false);
+    const skipNavigationBlockRef = useRef(false);
     const timeLeft = useHoldTimer(activeHolds);
     const turnstile = useTurnstile();
 
     const blocker = useBlocker(
         ({ currentLocation, nextLocation }) =>
+            !skipNavigationBlockRef.current &&
             activeHolds.length > 0 &&
             currentLocation.pathname !== nextLocation.pathname &&
             !nextLocation.pathname.includes('/transport/passengers')
@@ -163,8 +165,9 @@ export const TransportPage = () => {
                 passengerRelation: passengers[h.id]?.relation || 'SELF'
             }));
             await confirmBooking(confirmations, turnstileToken);
+            skipNavigationBlockRef.current = true;
             setShowConfirmModal(false);
-            navigate('/transport/tickets');
+            navigate('/tickets');
         } catch (error) {
             console.error('Failed to confirm booking:', error);
         } finally {

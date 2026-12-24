@@ -52,7 +52,8 @@ interface TransportState {
 
     // Actions
     fetchData: (showLoading?: boolean) => Promise<void>;
-    releaseAllHolds: () => Promise<void>;
+    /** Resolves to whether the seats were released, even if the refresh that follows fails. */
+    releaseAllHolds: () => Promise<boolean>;
     setDirection: (d: 'OUTBOUND' | 'INBOUND') => void;
     setRoundTrip: (enabled: boolean) => void;
     updatePassenger: (holdId: string, passenger: Passenger) => void;
@@ -195,14 +196,18 @@ export const useTransportStore = create<TransportState>((set, get) => ({
         try {
             await releaseAllActiveHolds();
             await get().fetchData(false);
+            // A failed refresh keeps the old holds, but those seats are already released.
+            if (get().error !== null) set({ activeHolds: [] });
             get().resetBookingFlow();
             toast.success('Reservations released');
+            return true;
         } catch (e) {
             const msg = getErrorMessage(e);
             toast.error(msg);
             if (e instanceof AppError) {
                 logError(e, { action: 'releaseAllHolds' });
             }
+            return false;
         } finally {
             set({ loading: false });
         }

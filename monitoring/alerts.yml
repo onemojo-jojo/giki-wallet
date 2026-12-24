@@ -1,38 +1,217 @@
+# Thresholds are provisional until measured against production baselines.
+# Tests: monitoring/tests/alerts_test.yml. Actions: monitoring/RUNBOOKS.md.
 groups:
   - name: giki-wallet
     rules:
-      - alert: DatabaseConnectionPressure
-        expr: giki_backend_db_pool_connections{state="acquired"} / clamp_min(giki_backend_db_pool_max_connections, 1) > 0.8
+      # 5xx responses in the last five minutes, by route. The backend creates each
+      # series on its first response and increase() ignores a series' first value, so
+      # a series that is new since five minutes ago is counted in full. That needs a
+      # scrape from back then; otherwise old totals would look new after an outage.
+      - record: route:giki_backend_http_5xx:increase5m
+        expr: |
+          sum by (route) (
+            (increase(giki_backend_http_requests_total{status=~"5.."}[5m]) and giki_backend_http_requests_total offset 5m)
+            or
+            ((giki_backend_http_requests_total{status=~"5.."} unless giki_backend_http_requests_total offset 5m)
+              and on (job, instance) (up offset 5m == 1))
+          )
+
+      - alert: BackendDown
+        expr: up{job="giki-backend"} == 0
         for: 2m
         labels:
-          severity: warning
+          severity: critical
+          component: backend
         annotations:
-          summary: Backend database pool is over 80% acquired
-          description: Check booking request volume, slow queries, and pool wait metrics.
+          summary: Backend is not responding
+          description: Prometheus has not been able to read backend metrics for two minutes. Students probably cannot use the app.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backenddown
 
-      - alert: DatabasePoolWaiting
-        expr: increase(giki_backend_db_pool_empty_acquire_total[5m]) > 0
-        for: 1m
+      - alert: BackendHighErrorRate
+        expr: |
+          sum(route:giki_backend_http_5xx:increase5m) >= 10
+          and
+          sum(route:giki_backend_http_5xx:increase5m) / sum(increase(giki_backend_http_requests_total[5m])) > 0.1
+        for: 2m
         labels:
-          severity: warning
+          severity: critical
+          component: backend
         annotations:
-          summary: Backend requests waited for a database connection
-          description: Empty pool acquisitions increased in the last five minutes.
+          summary: More than 10% of API requests are failing
+          description: At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate
 
       - alert: BookingServerErrors
-        expr: sum(increase(giki_backend_http_requests_total{route=~".*/(holds|confirm).*",status=~"5.."}[5m])) > 0
+        expr: sum(route:giki_backend_http_5xx:increase5m{route=~"/transport/(holds|holds/active|confirm|tickets/.*)"}) >= 3
         for: 1m
         labels:
           severity: warning
+          component: booking
         annotations:
-          summary: Booking API returned server errors
-          description: Inspect backend logs and PostgreSQL metrics for the affected interval.
+          summary: Booking requests are failing with server errors
+          description: At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors
 
-      - alert: PostgreSQLConnectionPressure
-        expr: sum(pg_stat_activity_count{state!="idle"}) / clamp_min(pg_settings_max_connections, 1) > 0.8
+      - alert: DatabasePoolExhausted
+        expr: giki_backend_db_pool_connections{state="acquired"} >= ignoring (state) giki_backend_db_pool_max_connections
+        for: 1m
+        labels:
+          severity: critical
+          component: database-pool
+        annotations:
+          summary: Backend has no free database connections
+          description: Every pool connection has been in use for a minute, so requests are queueing or timing out.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databasepoolexhausted
+
+      - alert: DatabaseConnectionPressure
+        expr: giki_backend_db_pool_connections{state="acquired"} / ignoring (state) giki_backend_db_pool_max_connections > 0.8
         for: 2m
         labels:
           severity: warning
+          component: database-pool
         annotations:
-          summary: PostgreSQL active connections exceed 80% of configured maximum
-          description: Check connection consumers and database query duration before raising max_connections.
+          summary: Backend database pool is over 80% in use
+          description: Look for slow queries, long transactions and payment polling before considering a larger pool.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databaseconnectionpressure
+
+      - alert: DatabasePoolWaiting
+        expr: |
+          rate(giki_backend_db_pool_acquire_duration_seconds_total[5m]) / rate(giki_backend_db_pool_acquire_total[5m]) > 0.25
+          and
+          increase(giki_backend_db_pool_acquire_total[5m]) >= 20
+        for: 2m
+        labels:
+          severity: warning
+          component: database-pool
+        annotations:
+          summary: Requests wait too long for a database connection
+          description: Getting a connection took over 250 ms on average in the last five minutes.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databasepoolwaiting
+
+      - alert: DatabaseAcquireCanceled
+        expr: increase(giki_backend_db_pool_canceled_acquire_total[5m]) >= 10
+        for: 1m
+        labels:
+          severity: warning
+          component: database-pool
+        annotations:
+          summary: Requests gave up waiting for a database connection
+          description: At least 10 requests timed out or were abandoned in five minutes while waiting for a connection.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databaseacquirecanceled
+
+      - alert: PostgreSQLDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: postgresql
+        annotations:
+          summary: PostgreSQL is not accepting monitoring connections
+          description: The database is down, is out of connections, or is rejecting the monitoring login.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqldown
+
+      - alert: PostgreSQLConnectionPressure
+        expr: sum by (instance) (pg_stat_activity_count) / on (instance) max by (instance) (pg_settings_max_connections) > 0.8
+        for: 2m
+        labels:
+          severity: warning
+          component: postgresql
+        annotations:
+          summary: PostgreSQL is using over 80% of its connections
+          description: Idle connections count towards the limit too. Find out what holds them before raising max_connections.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqlconnectionpressure
+
+      - alert: HostDiskSpaceLow
+        expr: min by (instance) (node_filesystem_avail_bytes{fstype=~"ext[234]|xfs|btrfs"} / node_filesystem_size_bytes) < 0.15
+        for: 10m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: A server disk has less than 15% free space
+          description: Free space before PostgreSQL runs out. Do not delete database files.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostdiskspacelow
+
+      - alert: HostDiskSpaceCritical
+        expr: min by (instance) (node_filesystem_avail_bytes{fstype=~"ext[234]|xfs|btrfs"} / node_filesystem_size_bytes) < 0.05
+        for: 2m
+        labels:
+          severity: critical
+          component: host
+        annotations:
+          summary: A server disk has less than 5% free space
+          description: PostgreSQL stops accepting writes when its disk is full. Act now.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostdiskspacecritical
+
+      - alert: HostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1
+        for: 5m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: The server has less than 10% memory available
+          description: The kernel may kill the backend or PostgreSQL if memory runs out.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostmemorylow
+
+      - alert: ScrapeTargetDown
+        expr: up{job!="giki-backend"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: Part of monitoring is not reporting
+          description: An exporter or Alertmanager cannot be read, so its alerts cannot fire.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#scrapetargetdown
+
+      - alert: MetricsMissing
+        expr: |
+          (up{job="giki-backend"} == 1 unless on (instance) giki_backend_db_pool_max_connections)
+          or (up{job="giki-backend"} == 1 unless on (instance) giki_backend_db_pool_connections{state="acquired"})
+          or (pg_up == 1 unless on (instance) pg_settings_max_connections)
+          or (pg_up == 1 unless on (instance) pg_stat_activity_count)
+          or (up{job="host"} == 1 unless on (instance) node_filesystem_avail_bytes{fstype=~"ext[234]|xfs|btrfs"})
+          or (up{job="host"} == 1 unless on (instance) node_memory_MemAvailable_bytes)
+        for: 10m
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: A metric that alerts depend on has disappeared
+          description: The target responds but a required metric is missing, so some alerts cannot fire.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#metricsmissing
+
+      - alert: RuleEvaluationFailing
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: Prometheus cannot evaluate some alert rules
+          description: The affected alerts cannot fire until this is fixed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#ruleevaluationfailing
+
+      - alert: DiscordDeliveryFailing
+        expr: sum(increase(alertmanager_notifications_failed_total{integration="discord"}[15m])) > 0
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: Discord notifications are failing
+          description: Some alerts did not reach Discord. The heartbeat is also paused so that the external monitor reports this.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#discorddeliveryfailing
+
+      # Always firing. Alertmanager forwards it to an external monitor that alerts when
+      # it stops, which covers the loss of the server, Prometheus or Alertmanager. It
+      # also stops while Discord delivery fails, as Discord cannot report that itself.
+      - alert: Watchdog
+        expr: vector(1) unless on () (sum(increase(alertmanager_notifications_failed_total{integration="discord"}[15m])) > 0)
+        labels:
+          severity: none
+          component: monitoring
+        annotations:
+          summary: Alerting is working
+          description: This alert is always firing and is only sent to the external heartbeat monitor.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#watchdog

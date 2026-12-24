@@ -149,6 +149,9 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 			}
 			return nil, err
 		}
+		if response.CreditPending {
+			return nil, commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("%s is paid but not credited yet", response.TxnRefNo))
+		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
@@ -583,14 +586,15 @@ func (s *Service) handleExistingTransaction(
 				return nil, recoverErr
 			}
 		}
-		return &TopUpResult{
+		// A nil recovery error can also mean the credit failed again and a retry was queued.
+		return s.withStoredSuccess(ctx, &TopUpResult{
 			ID:            existing.ID,
 			TxnRefNo:      existing.TxnRefNo,
 			Status:        PaymentStatusSuccess,
 			Message:       "Transaction has already completed",
 			PaymentMethod: PaymentMethod(existing.PaymentMethod),
 			Amount:        float64(existing.Amount),
-		}, nil
+		})
 
 	case payment.CurrentStatus(PaymentStatusPending),
 		payment.CurrentStatus(PaymentStatusUnknown),
@@ -627,6 +631,10 @@ func (s *Service) checkTransactionStatus(
 	switch paymentStatus {
 	case PaymentStatusSuccess, PaymentStatusFailed:
 		if _, finalizeErr := s.finalizeTransaction(ctx, existing.TxnRefNo, inquiryResult); finalizeErr != nil {
+			if paymentStatus == PaymentStatusSuccess {
+				// Paid, but the credit rolled back. The row stays recoverable for the sweep.
+				return markCreditPending(MapInquiryToTopUpResult(existing, *inquiryResult)), nil
+			}
 			err := commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("failed to finalize transaction: %w", finalizeErr))
 			err = err.WithDetails("internal_error", finalizeErr.Error())
 			return nil, err
@@ -652,17 +660,34 @@ func (s *Service) checkTransactionStatus(
 	}
 }
 
-// withStoredSuccess reports SUCCESS when the payment is already committed, so a late
-// or ambiguous gateway response never prompts the user to pay a second time.
+// markCreditPending reports a top-up the gateway confirmed but the wallet has not received.
+func markCreditPending(result *TopUpResult) *TopUpResult {
+	result.Status = PaymentStatusPending
+	result.Message = "Payment received. Your wallet will be credited shortly. Please do not pay again."
+	result.CreditPending = true
+	return result
+}
+
+// withStoredSuccess applies a committed SUCCESS to the result, so a late or ambiguous
+// gateway response never prompts the user to pay a second time. It reports SUCCESS only
+// once the deposit exists; until then the paid top-up stays PENDING and recoverable.
 func (s *Service) withStoredSuccess(ctx context.Context, result *TopUpResult) (*TopUpResult, error) {
-	if result.Status == PaymentStatusSuccess {
-		return result, nil
-	}
 	stored, err := s.q.GetTransactionByTxnRefNo(ctx, result.TxnRefNo)
 	if err != nil {
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
-	if stored.Status == payment.CurrentStatusSUCCESS {
+	if stored.Status != payment.CurrentStatusSUCCESS {
+		return result, nil
+	}
+
+	credited, err := s.walletS.HasJazzCashDeposit(ctx, result.TxnRefNo)
+	if err != nil {
+		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+	}
+	if !credited {
+		return markCreditPending(result), nil
+	}
+	if result.Status != PaymentStatusSuccess {
 		result.Status = PaymentStatusSuccess
 		result.Message = "Transaction has already completed"
 	}
@@ -1215,6 +1240,7 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 const orphanCreditMaxAttempts = 5
 
 // recoverMissingWalletCredit credits the wallet for a gateway row already marked SUCCESS.
+// A nil error means credited or retry queued; check for the deposit before reporting SUCCESS.
 func (s *Service) recoverMissingWalletCredit(ctx context.Context, txnRefNo string, attempt int) error {
 	credited, depositErr := s.walletS.HasJazzCashDeposit(ctx, txnRefNo)
 	if depositErr != nil {

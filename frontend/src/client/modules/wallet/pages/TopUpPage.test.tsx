@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -97,6 +97,84 @@ describe("TopUpPage JazzCash banner", () => {
         vi.mocked(getTransactionStatus).mockResolvedValue({ status: "SUCCESS", txn_ref_no: "T1" } as Awaited<ReturnType<typeof getTransactionStatus>>)
         expect(await screen.findByText("Payment Successful!", {}, { timeout: 4000 })).toBeInTheDocument()
         expect(topUp).toHaveBeenCalledTimes(1)
+    })
+
+    describe("paid but uncredited top-up", () => {
+        const pending = { status: "PENDING", txn_ref_no: "T1" } as Awaited<ReturnType<typeof topUp>>
+        const creditPending = { ...pending, credit_pending: true }
+        const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+        const submit = async () => {
+            mockBanner(() => Promise.resolve({ data: { enabled: false } }))
+            renderPage()
+            await advance(0)
+            fireEvent.change(screen.getByPlaceholderText("Enter amount"), { target: { value: "100" } })
+            fireEvent.change(screen.getByPlaceholderText("03XX-XXXXXXX"), { target: { value: "03001234567" } })
+            fireEvent.click(payButton()!)
+            await advance(0)
+        }
+        const expectCrediting = () => {
+            expect(screen.getByText("Payment Received")).toBeInTheDocument()
+            expect(screen.getByText(/Please do not pay again/)).toBeInTheDocument()
+            expect(screen.queryByRole("button", { name: "Try Again" })).not.toBeInTheDocument()
+            expect(payButton()).not.toBeInTheDocument()
+        }
+
+        beforeEach(() => { vi.useFakeTimers() })
+        afterEach(() => { vi.useRealTimers() })
+
+        it("never times out, and succeeds once credited", async () => {
+            vi.mocked(topUp).mockResolvedValue(creditPending)
+            vi.mocked(getTransactionStatus).mockResolvedValue(creditPending)
+            await submit()
+            expectCrediting()
+
+            await advance(200_000)
+            expectCrediting()
+            // One poll every 10 seconds, not several overlapping loops.
+            expect(vi.mocked(getTransactionStatus).mock.calls.length).toBeLessThanOrEqual(20)
+
+            vi.mocked(getTransactionStatus).mockResolvedValue({ ...pending, status: "SUCCESS" })
+            await advance(10_000)
+            expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+            expect(topUp).toHaveBeenCalledTimes(1)
+        })
+
+        it("switches from waiting for approval when polling finds it paid", async () => {
+            vi.mocked(topUp).mockResolvedValue(pending)
+            vi.mocked(getTransactionStatus).mockResolvedValue(creditPending)
+            await submit()
+            expect(screen.getByText("Waiting for Approval...")).toBeInTheDocument()
+
+            await advance(1_000)
+            expectCrediting()
+            await advance(200_000)
+            expectCrediting()
+            expect(vi.mocked(getTransactionStatus).mock.calls.length).toBeLessThanOrEqual(21)
+        })
+
+        it("keeps following it after leaving the page and returning", async () => {
+            vi.mocked(topUp).mockResolvedValue(creditPending)
+            vi.mocked(getTransactionStatus).mockResolvedValue(creditPending)
+            await submit()
+            cleanup()
+
+            renderPage()
+            await advance(0)
+            expectCrediting()
+            vi.mocked(getTransactionStatus).mockResolvedValue({ ...pending, status: "SUCCESS" })
+            await advance(10_000)
+            expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        })
+
+        it("still times out a top-up that was never paid", async () => {
+            vi.mocked(topUp).mockResolvedValue(pending)
+            vi.mocked(getTransactionStatus).mockResolvedValue(pending)
+            await submit()
+
+            await advance(181_000)
+            expect(screen.getByText("Payment timed out. Please try again.")).toBeInTheDocument()
+            expect(screen.getByRole("button", { name: "Try Again" })).toBeInTheDocument()
+        })
     })
 
     it("shows the outage on a stale page once the backend refuses", async () => {

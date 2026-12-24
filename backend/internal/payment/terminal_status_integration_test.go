@@ -1,13 +1,19 @@
 package payment
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hash-walker/giki-wallet/internal/auth"
+	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	paymentdb "github.com/hash-walker/giki-wallet/internal/payment/payment_db"
 	"github.com/jackc/pgx/v5"
@@ -155,6 +161,124 @@ func TestRepeatedSuccessIsIdempotent(t *testing.T) {
 	_, err = svc.GetTransactionStatus(ctx, ref)
 	require.NoError(t, err)
 	requireCreditedOnce(t, pool, svc, userID, ref)
+}
+
+// recordingWorker accepts every retry without running it.
+type recordingWorker struct {
+	jobs []ReconcilePaymentRef
+}
+
+func (w *recordingWorker) EnqueueIn(_ context.Context, _ string, payload interface{}, _ time.Duration) error {
+	w.jobs = append(w.jobs, payload.(ReconcilePaymentRef))
+	return nil
+}
+
+func TestQueuedCreditRetryIsNotReportedAsSuccess(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	userID, ref := seedPayment(t, pool, "SUCCESS", 0)
+	ctx := auth.WithUser(context.Background(), userID, "STUDENT")
+	worker := &recordingWorker{}
+	svc := newPaymentTestService(t, pool)
+	svc.workerS = worker
+	svc.creditWalletHook = func(context.Context, pgx.Tx, uuid.UUID, int64, string) error {
+		return errors.New("simulated credit failure")
+	}
+	row, err := svc.q.GetTransactionByTxnRefNo(ctx, ref)
+	require.NoError(t, err)
+	req := TopUpRequest{IdempotencyKey: row.IdempotencyKey, Amount: testPaymentPaisa / 100, Method: PaymentMethodMWallet}
+
+	// The credit fails and the retry is queued: paid, but with no spendable funds yet.
+	body, err := json.Marshal(req)
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	NewHandler(svc, nil).TopUp(rec, httptest.NewRequest(http.MethodPost, "/payment/topup", bytes.NewReader(body)).WithContext(ctx))
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	require.Contains(t, rec.Body.String(), `"status":"PENDING"`)
+	require.Contains(t, rec.Body.String(), `"credit_pending":true`)
+	require.Equal(t, []ReconcilePaymentRef{{TxnRefNo: ref, Attempt: 2}}, worker.jobs)
+	credited, err := svc.walletS.HasJazzCashDeposit(ctx, ref)
+	require.NoError(t, err)
+	require.False(t, credited)
+
+	// The worker owns this payment, so the handler must not start the live poller.
+	require.Never(t, func() bool {
+		polled, pollErr := svc.q.GetTransactionByTxnRefNo(ctx, ref)
+		return pollErr != nil || polled.IsPolling.Bool
+	}, 300*time.Millisecond, 20*time.Millisecond)
+
+	// A late gateway failure must not turn the uncredited payment into SUCCESS or FAILED.
+	svc.gatewayClient = scriptedGateway{status: gateway.StatusFailed, code: "999"}
+	result, err := svc.GetTransactionStatus(ctx, ref)
+	require.NoError(t, err)
+	require.Equal(t, PaymentStatusPending, result.Status)
+	require.Contains(t, svc.StalePendingRefNos(ctx), ref)
+
+	// Once credits work again, the queued retry and a repeat of it credit exactly once.
+	svc.creditWalletHook = nil
+	for range 2 {
+		require.NoError(t, svc.ReconcileTransaction(ctx, ref, worker.jobs[0].Attempt))
+		requireCreditedOnce(t, pool, svc, userID, ref)
+	}
+	for range 2 {
+		result, err = svc.InitiatePayment(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, PaymentStatusSuccess, result.Status)
+	}
+	requireCreditedOnce(t, pool, svc, userID, ref)
+}
+
+// The gateway confirms the payment but the credit rolls back, so the row is still PENDING.
+func TestPaidButUncreditedStatusCheckIsCreditPending(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	// Older than 180s, when an unpaid top-up would be reported as timed out.
+	userID, ref := seedPayment(t, pool, "PENDING", 10*time.Minute)
+	ctx := auth.WithUser(context.Background(), userID, "STUDENT")
+	svc := newPaymentTestService(t, pool)
+	svc.configS = config_management.NewService(pool)
+	require.NoError(t, svc.configS.Initialize(ctx))
+	svc.gatewayClient = scriptedGateway{status: gateway.StatusSuccess, code: "000"}
+	svc.creditWalletHook = func(context.Context, pgx.Tx, uuid.UUID, int64, string) error {
+		return errors.New("simulated credit failure")
+	}
+
+	result, err := svc.GetTransactionStatus(ctx, ref)
+	require.NoError(t, err)
+	require.Equal(t, PaymentStatusPending, result.Status)
+	require.True(t, result.CreditPending)
+	require.Equal(t, "PENDING", gatewayTxnStatus(t, ctx, pool, ref))
+	require.Contains(t, svc.StalePendingRefNos(ctx), ref)
+
+	// A new top-up is still refused while the earlier one is paid but uncredited.
+	_, err = svc.InitiatePayment(ctx, topUpRequest(PaymentMethodMWallet))
+	require.ErrorContains(t, err, ErrTransactionUpdate.Message)
+	var records int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM giki_wallet.gateway_transactions WHERE user_id = $1`, userID).Scan(&records))
+	require.Equal(t, 1, records)
+
+	svc.creditWalletHook = nil
+	result, err = svc.GetTransactionStatus(ctx, ref)
+	require.NoError(t, err)
+	require.Equal(t, PaymentStatusSuccess, result.Status)
+	require.False(t, result.CreditPending)
+	requireCreditedOnce(t, pool, svc, userID, ref)
+}
+
+// The user's own retry with the same key can also finish the credit.
+func TestUserRetryCreditsPaidTopUpOnce(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	userID, ref := seedPayment(t, pool, "SUCCESS", 0)
+	ctx := auth.WithUser(context.Background(), userID, "STUDENT")
+	svc := newPaymentTestService(t, pool)
+	row, err := svc.q.GetTransactionByTxnRefNo(ctx, ref)
+	require.NoError(t, err)
+	req := TopUpRequest{IdempotencyKey: row.IdempotencyKey, Amount: testPaymentPaisa / 100, Method: PaymentMethodMWallet}
+
+	for range 2 {
+		result, err := svc.InitiatePayment(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, PaymentStatusSuccess, result.Status)
+		requireCreditedOnce(t, pool, svc, userID, ref)
+	}
 }
 
 func TestConcurrentSuccessAndFailureCreditOnce(t *testing.T) {

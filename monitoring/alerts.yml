@@ -114,6 +114,92 @@ groups:
           description: At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors
 
+      - alert: BookingSystemFailures
+        expr: |
+          sum(increase(giki_booking_operations_total{result=~"gave_up|dependency_error|pool_timeout|db_error|internal"}[5m])) >= 5
+          and
+          sum(increase(giki_booking_operations_total{result=~"gave_up|dependency_error|pool_timeout|db_error|internal"}[5m])) / sum(increase(giki_booking_operations_total{result!="canceled"}[5m])) > 0.2
+        for: 1m
+        labels:
+          severity: critical
+          component: booking
+        annotations:
+          summary: Students cannot book because of a system fault
+          description: More than 20% of booking requests failed for technical reasons, at least five in five minutes. Full trips, quotas, low balances and invalid requests are not counted.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsystemfailures
+
+      - alert: BookingRequestsStalled
+        expr: sum(giki_booking_slow_in_progress) >= 5
+        for: 30s
+        labels:
+          severity: critical
+          component: booking
+        annotations:
+          summary: Booking requests are stuck
+          description: At least five booking requests have been waiting for over 15 seconds. This is how the November incident looked to students.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingrequestsstalled
+
+      - alert: BookingCaptchaRejecting
+        expr: |
+          sum(increase(giki_booking_operations_total{result="captcha"}[10m])) >= 10
+          and
+          sum(increase(giki_booking_operations_total{result="captcha"}[10m])) / sum(increase(giki_booking_operations_total{operation=~"hold|confirm",result!="canceled"}[10m])) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+          component: booking
+        annotations:
+          summary: Most booking attempts fail the security check
+          description: Turnstile rejected over half of the hold and confirm requests in ten minutes. Check its site key, secret and hostnames.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingcaptcharejecting
+
+      - alert: BookingsNotCompleting
+        expr: |
+          sum(increase(giki_booking_operations_total{operation="hold",result="success"}[30m])) >= 15
+          and
+          sum(increase(giki_booking_operations_total{operation="confirm",result="success"}[30m])) == 0
+        for: 10m
+        labels:
+          severity: warning
+          component: booking
+        annotations:
+          summary: Seats are being held but no booking is confirmed
+          description: At least 15 holds succeeded in 30 minutes and no confirmation did, whatever the reason.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsnotcompleting
+
+      - alert: ExpiredHoldsNotReleased
+        expr: giki_booking_expired_hold_oldest_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          component: booking
+        annotations:
+          summary: Expired seat holds are not being released
+          description: A hold expired over 10 minutes ago and still blocks a seat. The cleanup runs every 30 seconds, so it is failing or has stopped.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#expiredholdsnotreleased
+
+      - alert: SeatCountMismatch
+        expr: sum(giki_booking_seat_mismatch_trips) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: booking
+        annotations:
+          summary: A trip has the wrong number of free seats
+          description: The free seats of at least one upcoming trip do not match its capacity, tickets and holds. It could be oversold, or show as full too early.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#seatcountmismatch
+
+      - alert: BookingMetricsStale
+        expr: time() - giki_booking_state_refresh_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          component: booking
+        annotations:
+          summary: Booking monitoring has stopped updating
+          description: Seat counts and holds have not been read for over 10 minutes, so problems with them would go unnoticed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingmetricsstale
+
       - alert: PaymentCredentialsRejected
         expr: sum(increase(giki_payment_gateway_requests_total{operation=~"mwallet|inquiry",result="credentials"}[1h])) >= 2
         for: 0m

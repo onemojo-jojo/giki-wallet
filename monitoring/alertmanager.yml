@@ -21,9 +21,9 @@ route:
 
 inhibit_rules:
   - source_matchers: [alertname="BackendDown"]
-    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|BookingServerErrors|Database.*"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*"]
   - source_matchers: [alertname="PostgreSQLDown"]
-    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|BookingServerErrors|Database.*|PostgreSQLConnectionPressure|PaymentMetricsStale"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*|ExpiredHoldsNotReleased|PostgreSQLConnectionPressure|PaymentMetricsStale"]
   - source_matchers: [alertname="DatabasePoolExhausted"]
     target_matchers: [alertname=~"BackendNotReady|DatabaseConnectionPressure|DatabasePoolWaiting"]
   - source_matchers: [alertname="FrontendUnavailable"]
@@ -32,6 +32,10 @@ inhibit_rules:
     target_matchers: [alertname="TLSCertificateExpiring"]
 
   # The cause is known, so its effects do not need their own alerts.
+  - source_matchers: [alertname=~"BookingSystemFailures|BookingRequestsStalled"]
+    target_matchers: [alertname=~"BookingServerErrors|BookingsNotCompleting"]
+  - source_matchers: [alertname="BookingCaptchaRejecting"]
+    target_matchers: [alertname="BookingsNotCompleting"]
   - source_matchers: [alertname="PaymentCredentialsRejected"]
     target_matchers: [alertname=~"PaymentGatewayFailing|PaymentInquiryFailing|PaymentsStuckPending|WalletTopUpsNotSucceeding|CardTopUpsNotSucceeding"]
   - source_matchers: [alertname="PaymentGatewayFailing"]

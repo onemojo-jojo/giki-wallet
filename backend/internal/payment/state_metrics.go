@@ -3,18 +3,11 @@ package payment
 import (
 	"context"
 	"fmt"
-	"log"
-	"time"
 
+	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
-)
-
-const (
-	stateMetricsInterval = time.Minute
-	stateMetricsTimeout  = 15 * time.Second
 )
 
 // Payment state as recorded in the database. FAILED or PENDING here never proves that
@@ -60,49 +53,12 @@ func StateCollectors() []prometheus.Collector {
 		stateUncredited, stateCreditedNotSuccess, stateAbandonedPolls, stateRefreshed}
 }
 
-// RunStateMetrics refreshes the metrics every minute until ctx ends. Each refresh opens
-// one connection of its own, so a slow query cannot take connections from requests. If a
-// refresh fails, the old values stay and the refresh time shows their age.
+// RunStateMetrics refreshes the metrics every minute until ctx ends.
 func RunStateMetrics(ctx context.Context, databaseURL string) {
-	// Not pgx.ParseConfig: it would send pool settings in the URL to the server.
-	poolConfig, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		log.Printf("PAYMENT METRICS: disabled, the database URL is invalid")
-		return
-	}
-	config := poolConfig.ConnConfig
-	config.RuntimeParams["application_name"] = "giki-payment-metrics"
-	ticker := time.NewTicker(stateMetricsInterval)
-	defer ticker.Stop()
-	for {
-		if err := refreshStateMetrics(ctx, config); err != nil {
-			log.Printf("PAYMENT METRICS: refresh failed: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
+	monitoring.RunStateReader(ctx, databaseURL, "payment", refreshStateMetrics)
 }
 
-func refreshStateMetrics(ctx context.Context, config *pgx.ConnConfig) error {
-	ctx, cancel := context.WithTimeout(ctx, stateMetricsTimeout)
-	defer cancel()
-	conn, err := pgx.ConnectConfig(ctx, config)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close(context.Background()) }()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-	// Limits a query on the server too, in case this process stops waiting for it.
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '1s'`); err != nil {
-		return err
-	}
+func refreshStateMetrics(ctx context.Context, tx pgx.Tx) error {
 	state, err := readPaymentState(ctx, tx)
 	if err != nil {
 		return err

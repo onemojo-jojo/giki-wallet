@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
@@ -86,7 +87,7 @@ func TestStateMetricsCannotHoldUpPayments(t *testing.T) {
 	pool := openPaymentTestPool(t)
 	ctx := context.Background()
 	config := pool.Config().ConnConfig
-	require.NoError(t, refreshStateMetrics(ctx, config))
+	require.NoError(t, monitoring.ReadState(ctx, config, refreshStateMetrics))
 
 	lock, err := pool.Begin(ctx)
 	require.NoError(t, err)
@@ -96,7 +97,7 @@ func TestStateMetricsCannotHoldUpPayments(t *testing.T) {
 
 	acquired := pool.Stat().AcquireCount()
 	start := time.Now()
-	require.Error(t, refreshStateMetrics(ctx, config))
+	require.Error(t, monitoring.ReadState(ctx, config, refreshStateMetrics))
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.Equal(t, acquired, pool.Stat().AcquireCount())
 }

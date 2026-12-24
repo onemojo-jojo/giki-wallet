@@ -1164,3 +1164,300 @@ tests:
       - eval_time: 50m
         alertname: PaymentMetricsStale
         exp_alerts: []
+  - name: "System faults during a booking window fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="db_error"}'
+        values: '0x20 0+2x20 40x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="gave_up"}'
+        values: '0x20 0+1x20 20x180'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 7m30s
+        alertname: BookingSystemFailures
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Students cannot book because of a system fault"
+              description: "More than 20% of booking requests failed for technical reasons, at least five in five minutes. Full trips, quotas, low balances and invalid requests are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsystemfailures"
+      - eval_time: 20m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "A few faults in a busy window are below the share"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="db_error"}'
+        values: '0x20 6x200'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "Four faults at a quiet time are below the minimum"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="internal"}'
+        values: '0x20 4x200'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "A Cloudflare outage counts as a system fault"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="dependency_error"}'
+        values: '0x20 0+1x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingSystemFailures
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Students cannot book because of a system fault"
+              description: "More than 20% of booking requests failed for technical reasons, at least five in five minutes. Full trips, quotas, low balances and invalid requests are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsystemfailures"
+      - eval_time: 8m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+  - name: "A sold-out window with many rejections is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+1x40 40x140'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+1x40 40x140'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="seat_unavailable"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="quota"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="validation"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="rejected"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="canceled"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="hold_expired"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="insufficient_funds"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_slow_in_progress{job="giki-backend",instance="backend:8080"}'
+        values: '0x200'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+  - name: "Stalled requests fire before any of them fails"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_slow_in_progress{job="giki-backend",instance="backend:8080"}'
+        values: '0x20 12x20 0x60'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="gave_up"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BookingRequestsStalled
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are stuck"
+              description: "At least five booking requests have been waiting for over 15 seconds. This is how the November incident looked to students."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingrequestsstalled"
+      - eval_time: 6m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+  - name: "Four stalled requests are below the minimum"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_slow_in_progress{job="giki-backend",instance="backend:8080"}'
+        values: '4x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+  - name: "A broken security check fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="captcha"}'
+        values: '0x20 0+1x40 40x160'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x60 0+3x160'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: BookingCaptchaRejecting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Most booking attempts fail the security check"
+              description: "Turnstile rejected over half of the hold and confirm requests in ten minutes. Check its site key, secret and hostnames."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingcaptcharejecting"
+      - eval_time: 30m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+  - name: "Some rejected security checks are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="captcha"}'
+        values: '0x20 0+1x200'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+  - name: "Holds without any confirmation fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+1x240'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x160 1x100'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="hold_expired"}'
+        values: '0x20 0+1x240'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingsNotCompleting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Seats are being held but no booking is confirmed"
+              description: "At least 15 holds succeeded in 30 minutes and no confirmation did, whatever the reason."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsnotcompleting"
+      - eval_time: 41m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+  - name: "A few abandoned holds are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 14x240'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x260'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+  - name: "Expired holds that stay fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_expired_hold_oldest_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+15x80 0x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Expired seat holds are not being released"
+              description: "A hold expired over 10 minutes ago and still blocks a seat. The cleanup runs every 30 seconds, so it is failing or has stopped."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#expiredholdsnotreleased"
+      - eval_time: 25m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts: []
+  - name: "Holds waiting for the next cleanup are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_expired_hold_oldest_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '90x100'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts: []
+  - name: "A wrong seat count fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_seat_mismatch_trips{job="giki-backend",instance="backend:8080",kind="too_many_free"}'
+        values: '0x20 1x40 0x40'
+      - series: 'giki_booking_seat_mismatch_trips{job="giki-backend",instance="backend:8080",kind="too_few_free"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SeatCountMismatch
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SeatCountMismatch
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "A trip has the wrong number of free seats"
+              description: "The free seats of at least one upcoming trip do not match its capacity, tickets and holds. It could be oversold, or show as full too early."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#seatcountmismatch"
+      - eval_time: 18m
+        alertname: SeatCountMismatch
+        exp_alerts: []
+  - name: "Booking metrics that stop updating fire"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_state_refresh_timestamp_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+15x40 600x100'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingMetricsStale
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: BookingMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Booking monitoring has stopped updating"
+              description: "Seat counts and holds have not been read for over 10 minutes, so problems with them would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingmetricsstale"

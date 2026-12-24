@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -260,6 +261,164 @@ func TestPaidButUncreditedStatusCheckIsCreditPending(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, PaymentStatusSuccess, result.Status)
 	require.False(t, result.CreditPending)
+	requireCreditedOnce(t, pool, svc, userID, ref)
+}
+
+// failCreditInSQL aborts the database transaction, as a real failed statement would.
+func failCreditInSQL(ctx context.Context, tx pgx.Tx, _ uuid.UUID, _ int64, _ string) error {
+	_, err := tx.Exec(ctx, `SELECT 1/0`)
+	return err
+}
+
+// countingGateway answers inquiries with a fixed status and counts charges.
+type countingGateway struct {
+	scriptedGateway
+	charges atomic.Int32
+}
+
+func (g *countingGateway) SubmitMWallet(context.Context, gateway.MWalletInitiateRequest) (*gateway.MWalletInitiateResponse, error) {
+	g.charges.Add(1)
+	return &gateway.MWalletInitiateResponse{Status: gateway.StatusPending}, nil
+}
+
+func TestVerifiedPaymentSurvivesCreditRollback(t *testing.T) {
+	for _, initial := range []string{"FAILED", "PENDING"} {
+		t.Run(initial, func(t *testing.T) {
+			pool := openPaymentTestPool(t)
+			userID, ref := seedPayment(t, pool, initial, 10*time.Minute)
+			ctx := auth.WithUser(context.Background(), userID, "STUDENT")
+			gw := &countingGateway{scriptedGateway: scriptedGateway{status: gateway.StatusSuccess, code: "000"}}
+			newService := func(pool *pgxpool.Pool) *Service {
+				svc := newPaymentTestService(t, pool)
+				svc.gatewayClient = gw
+				svc.workerS = nil
+				svc.configS = config_management.NewService(pool)
+				require.NoError(t, svc.configS.Initialize(ctx))
+				return svc
+			}
+			svc := newService(pool)
+			svc.creditWalletHook = failCreditInSQL
+			row, err := svc.q.GetTransactionByTxnRefNo(ctx, ref)
+			require.NoError(t, err)
+			retry := TopUpRequest{IdempotencyKey: row.IdempotencyKey, Amount: testPaymentPaisa / 100, Method: PaymentMethodMWallet}
+
+			requirePaidUncredited := func(result *TopUpResult, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.Equal(t, PaymentStatusPending, result.Status)
+				require.True(t, result.CreditPending)
+				stored, err := svc.q.GetTransactionByTxnRefNo(ctx, ref)
+				require.NoError(t, err)
+				require.True(t, isPaidCreditPending(stored))
+				deposits, err := countJazzCashDepositHeaders(ctx, pool, ref)
+				require.NoError(t, err)
+				require.Zero(t, deposits)
+				require.Contains(t, svc.StalePendingRefNos(ctx), ref)
+			}
+			requirePaidUncredited(svc.InitiatePayment(ctx, retry))
+
+			// Late negative answers reach every writer while credits still fail.
+			for _, late := range []scriptedGateway{
+				{status: gateway.StatusFailed, code: "999"},
+				{status: gateway.StatusPending, code: "157"},
+				{status: gateway.StatusUnknown, code: "888"},
+				{err: errors.New("timeout")},
+			} {
+				gw.scriptedGateway = late
+				if late.err == nil {
+					_, err = svc.finalizeGatewayStatus(ctx, ref, late.status, "", late.code, "", nil)
+					require.ErrorIs(t, err, errCreditPending)
+					updated, err := svc.q.UpdateGatewayTransactionStatus(ctx, paymentdb.UpdateGatewayTransactionStatusParams{
+						Status: paymentdb.CurrentStatus(GatewayStatusToPaymentStatus(late.status)), TxnRefNo: ref,
+					})
+					require.NoError(t, err)
+					require.Zero(t, updated)
+				}
+				requirePaidUncredited(svc.GetTransactionStatus(ctx, ref))
+				requirePaidUncredited(svc.InitiatePayment(ctx, retry))
+			}
+
+			// A new key must not charge the user again, even beside a newer pending top-up.
+			tx, err := pool.Begin(ctx)
+			require.NoError(t, err)
+			insertGatewayTxn(t, ctx, tx, userID, "TXN-"+uuid.NewString(), "PENDING", 10000)
+			require.NoError(t, tx.Commit(ctx))
+			_, err = svc.InitiatePayment(ctx, topUpRequest(PaymentMethodMWallet))
+			require.ErrorContains(t, err, ErrTransactionUpdate.Message)
+
+			// Restart: a new pool and service, with only the database to go on.
+			restartedPool := openPaymentTestPool(t)
+			restarted := newService(restartedPool)
+			gw.scriptedGateway = scriptedGateway{status: gateway.StatusFailed, code: "999"}
+			require.Contains(t, restarted.StalePendingRefNos(ctx), ref)
+			var wg sync.WaitGroup
+			errs := make(chan error, 12)
+			for i := range 12 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var err error
+					switch i % 3 {
+					case 0:
+						err = restarted.ReconcileTransaction(ctx, ref, 1)
+					case 1:
+						_, err = restarted.InitiatePayment(ctx, retry)
+					case 2:
+						_, err = restarted.finalizeGatewayStatus(ctx, ref, gateway.StatusFailed, "", "999", "", nil)
+					}
+					errs <- err
+				}()
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				require.NoError(t, err)
+			}
+
+			result, err := restarted.InitiatePayment(ctx, retry)
+			require.NoError(t, err)
+			require.Equal(t, PaymentStatusSuccess, result.Status)
+			requireCreditedOnce(t, restartedPool, restarted, userID, ref)
+			require.NotContains(t, restarted.StalePendingRefNos(ctx), ref)
+			require.Zero(t, gw.charges.Load())
+		})
+	}
+}
+
+func TestPaidCardSurvivesCreditRollback(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	ctx := context.Background()
+	userID, ref := seedPayment(t, pool, "PENDING", 10*time.Minute)
+	_, err := pool.Exec(ctx, `UPDATE giki_wallet.gateway_transactions SET payment_method = 'CARD' WHERE txn_ref_no = $1`, ref)
+	require.NoError(t, err)
+	svc := newPaymentTestService(t, pool)
+	complete := func(status gateway.Status, code string) *TopUpResult {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(ctx) }()
+		result, err := svc.CompleteCardPayment(ctx, tx, &gateway.CardCallback{TxnRefNo: ref, Status: status, ResponseCode: code}, uuid.New())
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit(ctx))
+		return result
+	}
+
+	svc.creditWalletHook = failCreditInSQL
+	for _, callback := range []struct {
+		status gateway.Status
+		code   string
+	}{{gateway.StatusSuccess, "000"}, {gateway.StatusFailed, "999"}} {
+		result := complete(callback.status, callback.code)
+		require.Equal(t, PaymentStatusPending, result.Status)
+		require.True(t, result.CreditPending)
+		require.Contains(t, svc.StalePendingRefNos(ctx), ref)
+	}
+	_, err = svc.initiateCardPayment(ctx, ref)
+	require.ErrorContains(t, err, "already paid")
+
+	svc.creditWalletHook = nil
+	require.Equal(t, PaymentStatusSuccess, complete(gateway.StatusFailed, "999").Status)
+	require.NoError(t, svc.ReconcileTransaction(ctx, ref, 1))
 	requireCreditedOnce(t, pool, svc, userID, ref)
 }
 

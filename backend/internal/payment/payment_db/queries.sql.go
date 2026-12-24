@@ -454,9 +454,11 @@ const getPendingTransaction = `-- name: GetPendingTransaction :one
 SELECT id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code FROM giki_wallet.gateway_transactions
 WHERE user_id = $1
     AND status IN ('PENDING', 'UNKNOWN')
+ORDER BY (gateway_status_code IS NOT DISTINCT FROM 'PAID_CREDIT_PENDING') DESC, created_at DESC
 LIMIT 1
 `
 
+// A paid but uncredited top-up comes first: it must block a new charge.
 func (q *Queries) GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error) {
 	row := q.db.QueryRow(ctx, getPendingTransaction, userID)
 	var i GikiWalletGatewayTransaction
@@ -706,6 +708,34 @@ func (q *Queries) MarkAuditProcessed(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
+const markGatewayPaidCreditPending = `-- name: MarkGatewayPaidCreditPending :execrows
+UPDATE giki_wallet.gateway_transactions
+SET status = 'PENDING',
+    gateway_message = 'Payment confirmed by the gateway; wallet credit pending',
+    gateway_status_code = 'PAID_CREDIT_PENDING',
+    gateway_rrn = $1,
+    raw_response = $2,
+    updated_at = NOW()
+WHERE txn_ref_no = $3
+  AND status <> 'SUCCESS'
+`
+
+type MarkGatewayPaidCreditPendingParams struct {
+	GatewayRrn  pgtype.Text `json:"gateway_rrn"`
+	RawResponse []byte      `json:"raw_response"`
+	TxnRefNo    string      `json:"txn_ref_no"`
+}
+
+// Records that the gateway confirmed the payment although the wallet credit rolled back.
+// PENDING keeps the row in the stale sweep, including when it was FAILED before.
+func (q *Queries) MarkGatewayPaidCreditPending(ctx context.Context, arg MarkGatewayPaidCreditPendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markGatewayPaidCreditPending, arg.GatewayRrn, arg.RawResponse, arg.TxnRefNo)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateGatewayTransactionStatus = `-- name: UpdateGatewayTransactionStatus :execrows
 UPDATE giki_wallet.gateway_transactions 
 SET status = $1::current_status, 
@@ -715,7 +745,10 @@ SET status = $1::current_status,
     raw_response = $5,
     updated_at = NOW()
 WHERE txn_ref_no = $6
-  AND (status <> 'SUCCESS' OR $1::current_status = 'SUCCESS')
+  AND (
+    $1::current_status = 'SUCCESS'
+    OR (status <> 'SUCCESS' AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING')
+  )
 `
 
 type UpdateGatewayTransactionStatusParams struct {
@@ -727,7 +760,8 @@ type UpdateGatewayTransactionStatusParams struct {
 	TxnRefNo          string        `json:"txn_ref_no"`
 }
 
-// Never downgrades a committed SUCCESS; callers must treat 0 rows as a refused write.
+// Never downgrades a committed SUCCESS or a verified payment that still awaits its credit;
+// callers must treat 0 rows as a refused write.
 func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updateGatewayTransactionStatus,
 		arg.Status,

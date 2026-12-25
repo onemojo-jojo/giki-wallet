@@ -60,9 +60,14 @@ const TopUpPage = () => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Initialize form data on page load, unless a payment still depends on it
+    // Start with an empty form, unless a payment is open or finished while the user was away.
+    // Leaving clears a finished payment, because the user has seen its result by then.
     useEffect(() => {
-        if (!isPaymentInProgress(useWalletModuleStore.getState().status)) resetFormData();
+        if (useWalletModuleStore.getState().status === 'idle') resetFormData();
+        return () => {
+            const { status, resetPaymentState } = useWalletModuleStore.getState();
+            if (!isPaymentInProgress(status)) resetPaymentState();
+        };
     }, [resetFormData]);
 
     // Scroll to top on page load (fixes mobile auto-scroll issue)

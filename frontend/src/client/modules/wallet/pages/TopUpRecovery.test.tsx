@@ -6,6 +6,7 @@ import { AxiosError, type InternalAxiosRequestConfig } from "axios"
 import { apiClient } from "@/lib/axios"
 import { useAuthStore, type AuthUser } from "@/shared/stores/authStore"
 import { useWalletModuleStore } from "../store"
+import { toast } from "@/lib/toast"
 import TopUpPage from "./TopUpPage"
 
 // These run through the real HTTP client. The adapter answers every request, so nothing
@@ -195,6 +196,61 @@ describe("top-up recovery over HTTP", () => {
         expect(sent("/payment/status/T1").length - before).toBe(10)
         await open()
         expectConfirming()
+    })
+
+    it.each([
+        ["success", payment("SUCCESS"), "Payment Successful!"],
+        ["failure", payment("FAILED"), "Payment Failed"],
+    ])("starts afresh after a %s the user has already seen", async (_, reply, title) => {
+        const success = vi.spyOn(toast, "success")
+        topUp = reply
+        await pay()
+        expect(screen.getByText(title)).toBeInTheDocument()
+        success.mockClear()
+
+        cleanup()
+        await open()
+        expect(screen.queryByText(title)).not.toBeInTheDocument()
+        expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(null)
+        expect(success).not.toHaveBeenCalled()
+
+        cleanup()
+        await pay()
+        expect(topUps()).toHaveLength(2)
+        expect(sentKey(1)).not.toBe(sentKey(0))
+    })
+
+    it("shows a success that arrived while the user was away, once", async () => {
+        const success = vi.spyOn(toast, "success")
+        let reply!: (value: unknown) => void
+        topUp = () => new Promise((resolve) => { reply = resolve })
+        await pay()
+        cleanup()
+        reply(await payment("SUCCESS")(topUps()[0]))
+        await advance(0)
+
+        await open()
+        expect(screen.getByText("RS 100 has been added to your wallet.")).toBeInTheDocument()
+        expect(success.mock.calls).toEqual([["G-Bux 100 added to wallet!"]])
+
+        cleanup()
+        await open()
+        expect(screen.getByRole("button", { name: "Pay with JazzCash" })).toBeInTheDocument()
+    })
+
+    it("shows a failure that arrived while the user was away, and can retry it", async () => {
+        let fail!: () => void
+        topUp = (config) => new Promise((_, reject) => { fail = () => refused(400, "INVALID_PHONE")(config).catch(reject) })
+        await pay()
+        cleanup()
+        fail()
+        await advance(0)
+
+        await open()
+        expect(screen.getByText(/valid phone number/)).toBeInTheDocument()
+        fireEvent.click(tryAgain()!)
+        expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(100)
+        expect(useWalletModuleStore.getState().formData.idempotency_key).toBe(sentKey())
     })
 
     it("locks the form, and so the key, while a payment is open", async () => {

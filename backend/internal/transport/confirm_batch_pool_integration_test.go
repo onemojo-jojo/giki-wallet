@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/build"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -64,10 +65,10 @@ func TestConfirmBatchUsesOnePoolConnection(t *testing.T) {
 		assertCtx, assertCancel := context.WithTimeout(context.Background(), confirmBatchTimeout)
 		defer assertCancel()
 		require.Equal(t, 0, countTickets(t, assertCtx, adminPool, fixture.tripID))
-		require.Equal(t, 2, countHolds(t, assertCtx, adminPool, fixture.tripID))
+		require.Equal(t, 2, countTripHolds(t, assertCtx, adminPool, fixture.tripID))
 		require.Equal(t, 0, countBookings(t, assertCtx, adminPool, fixture.userID))
 		require.Equal(t, uuid.Nil, revenueWalletID(t, assertCtx, adminPool), "rolled-back confirmation left a revenue wallet")
-		require.Equal(t, int64(100000), walletBalance(t, assertCtx, adminPool, fixture.personalWalletID), "seed balance changed")
+		require.Equal(t, int64(100000), walletBalanceByID(t, assertCtx, adminPool, fixture.personalWalletID), "seed balance changed")
 	})
 
 	t.Run("student creates missing revenue wallet", func(t *testing.T) {
@@ -193,7 +194,7 @@ func assertBooking(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fixtur
 	require.Equal(t, "CONFIRMED", status)
 	require.Equal(t, 2500, pricePaid)
 	require.Equal(t, fixture.userID, userID)
-	require.Equal(t, 0, countHolds(t, ctx, pool, fixture.tripID))
+	require.Equal(t, 0, countTripHolds(t, ctx, pool, fixture.tripID))
 
 	var ledgerRows int
 	err = pool.QueryRow(ctx, `
@@ -214,7 +215,7 @@ func assertBooking(t *testing.T, ctx context.Context, pool *pgxpool.Pool, fixtur
 	`, ticketID.String()).Scan(&creditWallet)
 	require.NoError(t, err)
 	require.Equal(t, revenueID, creditWallet)
-	require.Equal(t, int64(97500), walletBalance(t, ctx, pool, fixture.personalWalletID))
+	require.Equal(t, int64(97500), walletBalanceByID(t, ctx, pool, fixture.personalWalletID))
 }
 
 func seedConfirmFixture(t *testing.T, pool *pgxpool.Pool, runID, label, userType string, validOnly bool) confirmFixture {
@@ -285,6 +286,19 @@ func seedConfirmFixture(t *testing.T, pool *pgxpool.Pool, runID, label, userType
 		RETURNING id
 	`, fixture.routeID).Scan(&fixture.tripID)
 	require.NoError(t, err)
+	for i, stopID := range []uuid.UUID{fixture.pickupStopID, fixture.dropoffStopID} {
+		_, err = pool.Exec(ctx, `
+			INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, $3)
+		`, fixture.tripID, stopID, i+1)
+		require.NoError(t, err)
+	}
+	// Fixtures share one rule per role. It goes away with the isolated database.
+	_, err = pool.Exec(ctx, `
+		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)
+		VALUES ($1, 'OUTBOUND', 10, false)
+		ON CONFLICT (user_role, direction) DO NOTHING
+	`, userType)
+	require.NoError(t, err)
 
 	err = pool.QueryRow(ctx, `
 		INSERT INTO giki_transport.trip_holds (
@@ -354,7 +368,7 @@ func countTickets(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tripID 
 	return n
 }
 
-func countHolds(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tripID uuid.UUID) int {
+func countTripHolds(t *testing.T, ctx context.Context, pool *pgxpool.Pool, tripID uuid.UUID) int {
 	t.Helper()
 	var n int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*) FROM giki_transport.trip_holds WHERE trip_id = $1`, tripID).Scan(&n))
@@ -388,7 +402,7 @@ func revenueWalletID(t *testing.T, ctx context.Context, pool *pgxpool.Pool) uuid
 	return id
 }
 
-func walletBalance(t *testing.T, ctx context.Context, pool *pgxpool.Pool, walletID uuid.UUID) int64 {
+func walletBalanceByID(t *testing.T, ctx context.Context, pool *pgxpool.Pool, walletID uuid.UUID) int64 {
 	t.Helper()
 	var balance int64
 	err := pool.QueryRow(ctx, `
@@ -407,15 +421,9 @@ func walletBalance(t *testing.T, ctx context.Context, pool *pgxpool.Pool, wallet
 
 const isolatedDatabasePrefix = "giki_confirm_"
 
-var (
-	gooseUpDirective   = regexp.MustCompile(`(?i)^--\s+\+goose\s+up\b`)
-	gooseDownDirective = regexp.MustCompile(`(?i)^--\s+\+goose\s+down\b`)
-	gooseDirective     = regexp.MustCompile(`(?i)^--\s+\+goose\b`)
-)
-
 // provisionIsolatedDatabase creates an empty database on the same server as
-// databaseURL and applies the repo schema there. Cleanup drops only that
-// database. CREATE DATABASE ... TEMPLATE is not used, because PostgreSQL
+// databaseURL and applies the repo migrations there with Goose. Cleanup drops
+// only that database. CREATE DATABASE ... TEMPLATE is not used, because PostgreSQL
 // refuses to copy a database that still has other sessions.
 func provisionIsolatedDatabase(t *testing.T, databaseURL string) string {
 	t.Helper()
@@ -450,18 +458,13 @@ func provisionIsolatedDatabase(t *testing.T, databaseURL string) string {
 		}
 	})
 
-	appCfg := cfg.Copy()
-	appCfg.Database = dbName
-	app, err := pgx.ConnectConfig(ctx, appCfg)
-	require.NoError(t, err)
-	defer app.Close(ctx)
-	applySchema(t, ctx, app)
-
 	parsed, err := url.Parse(databaseURL)
 	require.NoError(t, err)
 	require.Contains(t, []string{"postgres", "postgresql"}, parsed.Scheme)
 	parsed.Path = "/" + dbName
-	return parsed.String()
+	isolatedURL := parsed.String()
+	migrateWithGoose(t, ctx, isolatedURL)
+	return isolatedURL
 }
 
 func connectMaintenance(ctx context.Context, cfg *pgx.ConnConfig) (*pgx.Conn, error) {
@@ -489,59 +492,31 @@ func requireIsolatedDatabase(t *testing.T, pool *pgxpool.Pool) {
 	require.Truef(t, strings.HasPrefix(name, isolatedDatabasePrefix), "ConfirmBatch test is connected to %s", name)
 }
 
-func applySchema(t *testing.T, ctx context.Context, conn *pgx.Conn) {
+// migrateWithGoose runs the same Goose CLI as CI and deployment, so directives
+// such as NO TRANSACTION and StatementBegin behave as they do in production.
+func migrateWithGoose(t *testing.T, ctx context.Context, databaseURL string) {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
 	require.True(t, ok)
 	schemaDir := filepath.Join(filepath.Dir(file), "..", "..", "sql", "schema")
-	entries, err := os.ReadDir(schemaDir)
-	require.NoError(t, err)
 
-	applied := 0
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
-			continue
-		}
-		body, err := os.ReadFile(filepath.Join(schemaDir, entry.Name()))
-		require.NoError(t, err)
-		script := gooseUpSQL(string(body))
-		require.NotEmptyf(t, strings.TrimSpace(script), "%s has no goose Up section", entry.Name())
-		require.NoErrorf(t, execScript(ctx, conn, script), "apply %s", entry.Name())
-		applied++
-	}
-	require.NotZero(t, applied)
+	cmd := exec.CommandContext(ctx, goosePath(t), "-dir", schemaDir, "up")
+	// The URL carries a password, so keep it out of the process arguments.
+	cmd.Env = append(os.Environ(), "GOOSE_DRIVER=postgres", "GOOSE_DBSTRING="+databaseURL)
+	output, err := cmd.CombinedOutput()
+	require.NoErrorf(t, err, "goose up: %s", output)
 }
 
-func gooseUpSQL(file string) string {
-	var b strings.Builder
-	inUp := false
-	for _, line := range strings.Split(file, "\n") {
-		trim := strings.TrimSpace(line)
-		if gooseDownDirective.MatchString(trim) {
-			break
-		}
-		if gooseUpDirective.MatchString(trim) {
-			inUp = true
-			continue
-		}
-		if gooseDirective.MatchString(trim) {
-			continue
-		}
-		if inUp {
-			b.WriteString(line)
-			b.WriteByte('\n')
-		}
+// goosePath also checks GOPATH/bin, where go install puts Goose, because that
+// directory is not always on PATH. A missing binary fails the test instead of
+// skipping it, since TEST_DATABASE_URL asks for this coverage.
+func goosePath(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("goose")
+	if err == nil {
+		return path
 	}
-	return b.String()
-}
-
-func execScript(ctx context.Context, conn *pgx.Conn, script string) error {
-	mrr := conn.PgConn().Exec(ctx, script)
-	for mrr.NextResult() {
-		if _, err := mrr.ResultReader().Close(); err != nil {
-			mrr.Close()
-			return err
-		}
-	}
-	return mrr.Close()
+	path, err = exec.LookPath(filepath.Join(build.Default.GOPATH, "bin", "goose"))
+	require.NoError(t, err, "goose is required: go install github.com/pressly/goose/v3/cmd/goose@v3.26.0")
+	return path
 }

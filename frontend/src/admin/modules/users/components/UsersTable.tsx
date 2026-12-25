@@ -1,4 +1,4 @@
-import { User } from '../schema';
+import { User, isUnverifiedEmployee } from '../schema';
 import { Table, ActionButtons } from '../../../shared';
 import { Button } from '@/shared/components/ui/button';
 import { CheckCircle2, XCircle } from 'lucide-react';
@@ -63,7 +63,11 @@ export const UsersTable = ({
             <span key="email" className="text-sm text-gray-600">{user.email}</span>,
             <span key="phone" className="text-sm text-gray-600">{user.phone_number || 'N/A'}</span>,
             getRoleBadge(user.user_type),
-            user.is_active ? (
+            isUnverifiedEmployee(user) ? (
+                <span key="status-unverified" className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-600/20">
+                    {user.is_active ? 'Awaiting verification' : 'Pending approval'}
+                </span>
+            ) : user.is_active ? (
                 <span key="status-active" className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20">
                     Active
                 </span>
@@ -73,7 +77,7 @@ export const UsersTable = ({
                 </span>
             ),
             <div key="actions" className="flex items-center justify-end gap-2">
-                {user.user_type === 'EMPLOYEE' && !user.is_verified && (
+                {isUnverifiedEmployee(user) && (
                     <div className="flex items-center border-r pr-2 mr-1 gap-1">
                         <Button
                             variant="ghost"
@@ -84,15 +88,17 @@ export const UsersTable = ({
                         >
                             <CheckCircle2 className="w-4 h-4" />
                         </Button>
-                        <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-8 w-8 text-red-600 hover:text-red-700 hover:bg-red-50"
-                            onClick={() => onReject(user.id)}
-                            title="Reject Employee"
-                        >
-                            <XCircle className="w-4 h-4" />
-                        </Button>
+                        {!user.is_active && (
+                            <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-red-600 hover:text-red-700 hover:bg-red-50"
+                                onClick={() => onReject(user.id)}
+                                title="Reject Employee"
+                            >
+                                <XCircle className="w-4 h-4" />
+                            </Button>
+                        )}
                     </div>
                 )}
                 <ActionButtons

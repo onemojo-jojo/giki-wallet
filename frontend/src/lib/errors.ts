@@ -67,6 +67,8 @@ export enum UserErrorCode {
     NOT_AN_EMPLOYEE = 'NOT_AN_EMPLOYEE',
     ALREADY_VERIFIED = 'ALREADY_VERIFIED',
     USER_HAS_DATA = 'USER_HAS_DATA',
+    USER_HAS_RECORDS = 'USER_HAS_RECORDS',
+    ALREADY_APPROVED = 'ALREADY_APPROVED',
 }
 
 export enum PaymentErrorCode {
@@ -204,6 +206,8 @@ export const ERROR_MESSAGES: Record<string, string> = {
     [UserErrorCode.NOT_AN_EMPLOYEE]: 'User is not an employee',
     [UserErrorCode.ALREADY_VERIFIED]: 'User is already verified',
     [UserErrorCode.USER_HAS_DATA]: 'Cannot delete user: User has associated tickets or transactions.',
+    [UserErrorCode.USER_HAS_RECORDS]: 'This account has payments, bookings or other records, so it was not rejected. It needs a separate review.',
+    [UserErrorCode.ALREADY_APPROVED]: 'This employee has already been approved. Deactivate the account first if you still want to reject it.',
 
     // --- Payment Errors ---
     [PaymentErrorCode.INVALID_PAYMENT_METHOD]: 'The selected payment method is not supported',

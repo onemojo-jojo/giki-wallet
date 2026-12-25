@@ -11,6 +11,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	worker "github.com/hash-walker/giki-wallet/internal/worker/worker_db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,6 +48,15 @@ func (w *JobWorker) Enqueue(ctx context.Context, jobType string, payload interfa
 }
 
 func (w *JobWorker) EnqueueIn(ctx context.Context, jobType string, payload interface{}, delay time.Duration) error {
+	return enqueue(ctx, w.q, jobType, payload, delay)
+}
+
+// EnqueueTx adds the job in the caller's transaction, so that it exists only if that commits.
+func (w *JobWorker) EnqueueTx(ctx context.Context, tx pgx.Tx, jobType string, payload interface{}) error {
+	return enqueue(ctx, w.q.WithTx(tx), jobType, payload, 0)
+}
+
+func enqueue(ctx context.Context, q *worker.Queries, jobType string, payload interface{}, delay time.Duration) error {
 	jsonBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal job payload: %w", err)
@@ -54,7 +64,7 @@ func (w *JobWorker) EnqueueIn(ctx context.Context, jobType string, payload inter
 
 	runAt := time.Now().Add(delay)
 
-	_, err = w.q.CreateJob(ctx, worker.CreateJobParams{
+	_, err = q.CreateJob(ctx, worker.CreateJobParams{
 		JobType: jobType,
 		Payload: jsonBytes,
 		RunAt:   runAt,

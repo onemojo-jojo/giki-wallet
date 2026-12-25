@@ -425,6 +425,38 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUse
 	return items, nil
 }
 
+const lockUserByID = `-- name: LockUserByID :one
+SELECT id, name, email, is_active, is_verified, user_type
+FROM giki_wallet.users
+WHERE id = $1
+FOR UPDATE
+`
+
+type LockUserByIDRow struct {
+	ID         uuid.UUID `json:"id"`
+	Name       string    `json:"name"`
+	Email      string    `json:"email"`
+	IsActive   bool      `json:"is_active"`
+	IsVerified bool      `json:"is_verified"`
+	UserType   string    `json:"user_type"`
+}
+
+// Approving and rejecting both lock the account, so only one of them can win. The lock also
+// stops new records from being linked to the user until the transaction ends.
+func (q *Queries) LockUserByID(ctx context.Context, id uuid.UUID) (LockUserByIDRow, error) {
+	row := q.db.QueryRow(ctx, lockUserByID, id)
+	var i LockUserByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Email,
+		&i.IsActive,
+		&i.IsVerified,
+		&i.UserType,
+	)
+	return i, err
+}
+
 const updateUserDetails = `-- name: UpdateUserDetails :one
 UPDATE giki_wallet.users
 SET 
@@ -613,4 +645,23 @@ func (q *Queries) UpdateUserVerification(ctx context.Context, id uuid.UUID) (Upd
 		&i.Gender,
 	)
 	return i, err
+}
+
+const userHasLinkedRecords = `-- name: UserHasLinkedRecords :one
+SELECT (
+    EXISTS (SELECT 1 FROM giki_wallet.gateway_transactions g WHERE g.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_wallet.wallets w WHERE w.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_wallet.feedback f WHERE f.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_transport.tickets t WHERE t.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_transport.trip_holds h WHERE h.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_transport.user_quota_overrides q WHERE q.user_id = $1)
+)::boolean AS has_records
+`
+
+// Checked explicitly because several of these tables are deleted along with the user.
+func (q *Queries) UserHasLinkedRecords(ctx context.Context, userID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, userHasLinkedRecords, userID)
+	var has_records bool
+	err := row.Scan(&has_records)
+	return has_records, err
 }

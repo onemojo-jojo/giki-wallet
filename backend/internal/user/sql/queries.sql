@@ -38,6 +38,25 @@ SELECT id, name, email, phone_number, auth_provider, external_id, is_active, is_
 FROM giki_wallet.users
 WHERE id = $1;
 
+-- name: LockUserByID :one
+-- Approving and rejecting both lock the account, so only one of them can win. The lock also
+-- stops new records from being linked to the user until the transaction ends.
+SELECT id, name, email, is_active, is_verified, user_type
+FROM giki_wallet.users
+WHERE id = $1
+FOR UPDATE;
+
+-- name: UserHasLinkedRecords :one
+-- Checked explicitly because several of these tables are deleted along with the user.
+SELECT (
+    EXISTS (SELECT 1 FROM giki_wallet.gateway_transactions g WHERE g.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_wallet.wallets w WHERE w.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_wallet.feedback f WHERE f.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_transport.tickets t WHERE t.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_transport.trip_holds h WHERE h.user_id = $1)
+    OR EXISTS (SELECT 1 FROM giki_transport.user_quota_overrides q WHERE q.user_id = $1)
+)::boolean AS has_records;
+
 -- name: GetUserAuthByID :one
 SELECT id, name, email, phone_number, auth_provider, external_id, password_hash, password_algo, is_active, is_verified, user_type, created_at, updated_at, gender
 FROM giki_wallet.users

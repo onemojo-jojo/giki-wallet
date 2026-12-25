@@ -52,6 +52,7 @@ interface TopUpFormState {
     setMobileNumber: (mobile: string) => void;
     setCnicLastSix: (cnic: string) => void;
     setMethod: (method: 'MWALLET' | 'CARD') => void;
+    renewIdempotencyKey: () => void;
     resetFormData: () => void;
 }
 
@@ -158,6 +159,10 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
             // Regenerate idempotency key when payment method changes
             idempotency_key: generateIdempotencyKey(),
         }
+    })),
+
+    renewIdempotencyKey: () => set((state) => ({
+        formData: { ...state.formData, idempotency_key: generateIdempotencyKey() }
     })),
 
     resetFormData: () => set({

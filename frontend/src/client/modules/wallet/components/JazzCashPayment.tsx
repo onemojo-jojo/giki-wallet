@@ -29,7 +29,7 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
         txnRefNo,
         errorMessage,
         initiatePayment,
-        reset,
+        retry,
         statusMessage, // New dynamic message
         showTimer      // New boolean to toggle the countdown visibility
     } = useJazzCashPayment(
@@ -107,7 +107,7 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
                 <h2 className="text-2xl font-bold text-gray-900 mb-2">Payment Failed</h2>
                 <p className="text-gray-500 mb-6 font-medium px-4">{errorMessage || 'Something went wrong.'}</p>
                 <button
-                    onClick={reset}
+                    onClick={retry}
                     className="w-full bg-red-500 hover:bg-red-600 text-white font-bold py-4 rounded-2xl transition-all"
                 >
                     Try Again

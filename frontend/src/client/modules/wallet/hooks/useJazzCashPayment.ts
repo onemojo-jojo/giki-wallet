@@ -39,6 +39,7 @@ const applyResult = (result: TopUpResult) => {
         setStatus('success');
         fetchBalance();
     } else if (result.status === 'FAILED') {
+        setTxnRefNo(result.txn_ref_no || null);
         failPayment(result.message || 'Transaction failed');
     } else {
         if (result.txn_ref_no && result.txn_ref_no !== txnRefNo) setTxnRefNo(result.txn_ref_no);
@@ -60,6 +61,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         setTimeLeft,
         setApprovalDeadline,
         setErrorMessage,
+        renewIdempotencyKey,
         resetPaymentState: reset
     } = useWalletModuleStore();
 
@@ -131,6 +133,14 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         }
     }, [formData, reset, setApprovalDeadline, setErrorMessage, setStatus, setTimeLeft]);
 
+    // Only a payment the backend has on record as failed gets a new key, because the old key
+    // would return that same failure. Every other failure has no reference and keeps its key,
+    // so that a request which did arrive cannot be charged twice.
+    const retry = useCallback(() => {
+        if (txnRefNo) renewIdempotencyKey();
+        reset();
+    }, [txnRefNo, renewIdempotencyKey, reset]);
+
     // Countdown. The deadline is absolute, so time spent away from this page counts.
     useEffect(() => {
         if (status !== 'processing') return;
@@ -191,7 +201,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         txnRefNo,
         errorMessage,
         initiatePayment,
-        reset,
+        retry,
         // New helper props for your UI
         statusMessage,
         showTimer

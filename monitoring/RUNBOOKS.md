@@ -227,6 +227,89 @@ The backend reads seat counts and holds once a minute for monitoring, and that h
 
 **Possible false alarm:** None known.
 
+## JobsNotProcessed
+
+**Owner:** Backend
+
+Ten workers inside the backend share one queue for emails and payment rechecks. `is_alive` on the worker status page does not prove that they work: it only shows that another timer is running.
+
+1. `giki_jobs_due` shows how many jobs wait and of which type. `sum(giki_jobs_processing{age="under_15m"})` shows how many are running.
+2. If about ten are running, every worker is busy or blocked. Slow answers from Microsoft can do this, because all emails wait for one sign-in. Check `giki_payment_gateway_request_duration_seconds` for a slow JazzCash.
+3. If none are running, the workers cannot fetch jobs, and they do not log this. Check [DatabasePoolExhausted](#databasepoolexhausted) and look for locks on `giki_wallet.jobs`.
+4. Restarting the backend restarts the workers. Waiting jobs are kept. Jobs that are running at that moment get stuck, see [JobsStuck](#jobsstuck).
+
+**Recovered when:** No job has waited for more than 5 minutes.
+
+**Possible false alarm:** Hundreds of emails queued at once, such as when a full trip is cancelled, while Microsoft is slow.
+
+## EmailsFailing
+
+**Owner:** Backend
+
+Verification, password reset and ticket emails go through Microsoft Graph. An email is tried four times, one minute apart, and then given up.
+
+1. See the reasons, without the personal data in the other columns:
+   ```sql
+   SELECT job_type, status, left(last_error, 120) AS error, count(*)
+   FROM giki_wallet.jobs
+   WHERE job_type LIKE 'SEND%' AND last_error IS NOT NULL AND updated_at > NOW() - INTERVAL '1 hour'
+   GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+   ```
+2. `token fetch failed with status: 401` or `400`: the Microsoft client secret has probably expired. Ask whoever manages the Microsoft 365 tenant for a new one. Do not paste it anywhere.
+3. `graph api returned status: 403`: the app lost its permission to send. `429`: Microsoft is limiting us.
+4. Timeouts or connection errors: check Microsoft's service status and the server's outgoing internet access.
+5. Emails that were given up are not sent again when it recovers. Tell the affected students to request a new password reset, and handle unverified accounts with an admin.
+
+**Recovered when:** More emails were sent than failed in the last 15 minutes.
+
+**Possible false alarm:** Three emails failing at a quiet time for unrelated reasons.
+
+## JobsGivenUp
+
+**Owner:** Backend
+
+1. Run the query in [EmailsFailing](#emailsfailing), without its `job_type` filter if it finds nothing.
+2. An email for one person: contact them if it was a verification, new account or password reset email. A ticket is valid without its email.
+3. `RECONCILE_PAYMENT`: the next sweep checks the payment again. Look at the payment alerts to see whether that works.
+4. `unknown job type` means that the code creates a job that the worker cannot handle.
+
+**Recovered when:** No job has been given up for 15 minutes. The job itself stays failed.
+
+**Possible false alarm:** One bad address.
+
+## JobsStuck
+
+**Owner:** Backend
+
+The job was running when the backend stopped, so its result was never saved.
+
+1. Compare the time with the last deployment:
+   ```sql
+   SELECT id, job_type, created_at, updated_at FROM giki_wallet.jobs
+   WHERE status = 'PROCESSING' AND updated_at < NOW() - INTERVAL '15 minutes' ORDER BY updated_at DESC LIMIT 50;
+   ```
+2. An email may or may not have been sent. Contact the person if it was a verification, new account or password reset email.
+3. `RECONCILE_PAYMENT`: nothing to do, the next sweep creates a new job.
+4. Stuck jobs without a restart mean that a worker hangs. Save the backend logs before you restart.
+5. Do not read or share the `payload` column. It holds names, links and passwords of new accounts.
+
+**Recovered when:** The job is 24 hours old. Older ones stay visible as `giki_jobs_processing{age="over_24h"}`.
+
+**Possible false alarm:** None known.
+
+## JobMetricsStale
+
+**Owner:** Backend
+
+The backend reads the job queue once a minute for monitoring, and that has stopped working. The jobs themselves are not affected.
+
+1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep 'JOB METRICS'` gives the reason.
+2. A statement timeout means that the query became too slow or something locks the job table. Failed jobs are never deleted, so check the size of the table.
+
+**Recovered when:** `giki_jobs_state_refresh_timestamp_seconds` is under two minutes old.
+
+**Possible false alarm:** None known.
+
 ## PaymentCredentialsRejected
 
 **Owner:** Backend, with Finance

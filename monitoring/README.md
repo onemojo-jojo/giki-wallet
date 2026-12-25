@@ -111,13 +111,18 @@ The backend serves these at `/metrics`, which nginx does not publish. Labels com
 | `giki_booking_in_progress`, `giki_booking_slow_in_progress` | Booking requests running now, and those running for over 15 seconds |
 | `giki_booking_expired_holds`, `giki_booking_expired_hold_oldest_seconds` | Expired holds that still block seats |
 | `giki_booking_seat_mismatch_trips` | Upcoming trips whose free seats do not add up |
+| `giki_jobs_due`, `giki_jobs_oldest_due_seconds` | Emails and payment rechecks that no worker has started, by type |
+| `giki_jobs_retrying`, `giki_jobs_finished_last_15m` | Jobs waiting for another try, and jobs that completed or failed for good |
+| `giki_jobs_processing` | Started jobs by time since their last update. Over 15 minutes means stuck |
 | `go_*`, `process_*` | Go runtime, memory, open files and start time |
 
-The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. The seat and hold metrics work the same way.
+The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. The seat, hold and job metrics work the same way.
 
 Payment metrics show our own records: a payment that is not SUCCESS here may still have been charged. Only JazzCash's settlement report can prove otherwise.
 
 Booking results that mean a system fault are `gave_up` (the student left after waiting 15 seconds or more), `dependency_error`, `pool_timeout`, `db_error` and `internal`. All other results are ordinary rejections and do not count as failures. `classifyBooking` in `backend/internal/transport/booking_metrics.go` decides, and counts any error code it does not know as `internal`.
+
+The job metrics cover the queue only. Scheduled tasks, such as opening trips and creating payment rechecks, are not monitored yet.
 
 New metrics must not use labels taken from users, payments, raw paths or gateway messages.
 

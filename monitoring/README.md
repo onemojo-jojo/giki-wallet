@@ -100,7 +100,15 @@ The backend serves these at `/metrics`, which nginx does not publish. Labels com
 | `giki_backend_panics_recovered_total` | Handler crashes that were recovered |
 | `giki_backend_build_info` | Commit (`revision`) and Go version of the running build |
 | `giki_backend_db_pool_*` | Connection pool state, waits and cancellations |
+| `giki_payment_gateway_requests_total` | JazzCash operations (`mwallet`, `inquiry`, `card_callback`) by result, from a fixed list |
+| `giki_payment_gateway_request_duration_seconds` | How long JazzCash took to answer |
+| `giki_payment_topups_last_hour` | Top-ups started in the last hour, by method and status |
+| `giki_payment_last_success_timestamp_seconds`, `giki_payment_users_since_last_success` | When a top-up last worked, and how many students have tried since |
+| `giki_payment_pending`, `giki_payment_polling_locks_abandoned` | Top-ups without a result |
+| `giki_payment_uncredited`, `giki_payment_credited_not_success` | Payments and wallet deposits that disagree |
 | `go_*`, `process_*` | Go runtime, memory, open files and start time |
+
+The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. They show our own records: a payment that is not SUCCESS here may still have been charged. Only JazzCash's settlement report can prove otherwise.
 
 New metrics must not use labels taken from users, payments, raw paths or gateway messages.
 
@@ -115,4 +123,4 @@ python3 monitoring/tests/probe_message_test.py
 
 ## Not covered yet
 
-Payments, worker progress, container restarts, failed deployments, backups and JavaScript errors have no alerts.
+Worker progress, container restarts, failed deployments, backups and JavaScript errors have no alerts.

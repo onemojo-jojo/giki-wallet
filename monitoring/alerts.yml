@@ -114,6 +114,112 @@ groups:
           description: At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors
 
+      - alert: PaymentCredentialsRejected
+        expr: sum(increase(giki_payment_gateway_requests_total{operation=~"mwallet|inquiry",result="credentials"}[1h])) >= 2
+        for: 0m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: JazzCash is rejecting our merchant account
+          description: JazzCash refused at least two requests in an hour because of our credentials or request details. Ask Finance whether JazzCash changed them.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentcredentialsrejected
+
+      - alert: PaymentGatewayFailing
+        expr: |
+          (sum(increase(giki_payment_gateway_requests_total{operation="mwallet",result!~"success|pending|declined|canceled"}[10m])) >= 5
+            and sum(increase(giki_payment_gateway_requests_total{operation="mwallet",result!~"success|pending|declined|canceled"}[10m])) / sum(increase(giki_payment_gateway_requests_total{operation="mwallet",result!="canceled"}[10m])) > 0.5)
+          or
+          (sum(increase(giki_payment_gateway_requests_total{operation="mwallet",result!~"success|pending|declined|canceled"}[1h])) >= 3
+            and sum(increase(giki_payment_gateway_requests_total{operation="mwallet",result!~"success|pending|declined|canceled"}[1h])) / sum(increase(giki_payment_gateway_requests_total{operation="mwallet",result!="canceled"}[1h])) > 0.5)
+        for: 1m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: JazzCash wallet top-ups are failing
+          description: More than half of wallet top-ups got no usable answer from JazzCash. Customers may still have been charged. Ordinary declines are not counted.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentgatewayfailing
+
+      - alert: PaymentInquiryFailing
+        expr: |
+          (sum(increase(giki_payment_gateway_requests_total{operation="inquiry",result!~"success|pending|declined|canceled|unknown"}[15m])) >= 5
+            and sum(increase(giki_payment_gateway_requests_total{operation="inquiry",result!~"success|pending|declined|canceled|unknown"}[15m])) / sum(increase(giki_payment_gateway_requests_total{operation="inquiry",result!="canceled"}[15m])) > 0.5)
+        for: 5m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: Payment status checks are failing
+          description: More than half of status checks with JazzCash fail, so paid top-ups cannot be confirmed or credited.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentinquiryfailing
+
+      - alert: WalletTopUpsNotSucceeding
+        expr: giki_payment_users_since_last_success{method="MWALLET"} >= 5 and giki_payment_last_success_timestamp_seconds{method="MWALLET"} > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: No wallet top-up is succeeding
+          description: At least five students have tried a JazzCash wallet top-up since the last one that worked. Ordinary declines are not counted.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#wallettopupsnotsucceeding
+
+      - alert: CardTopUpsNotSucceeding
+        expr: giki_payment_users_since_last_success{method="CARD"} >= 8 and giki_payment_last_success_timestamp_seconds{method="CARD"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: No card top-up is succeeding
+          description: At least eight students have started a card top-up since the last one that worked. Some may simply have left the JazzCash page.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#cardtopupsnotsucceeding
+
+      - alert: PaymentNotCredited
+        expr: sum(giki_payment_uncredited) > 0
+        for: 10m
+        labels:
+          severity: critical
+          component: payments
+        annotations:
+          summary: A confirmed payment has not reached the wallet
+          description: JazzCash confirmed at least one payment, but the wallet has had no deposit for over 10 minutes despite automatic retries.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentnotcredited
+
+      - alert: PaymentCreditedNotSuccess
+        expr: giki_payment_credited_not_success > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: A credited payment is not marked successful
+          description: At least one top-up has a wallet deposit while its payment record says otherwise. The records disagree.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentcreditednotsuccess
+
+      - alert: PaymentsStuckPending
+        expr: giki_payment_pending{method="MWALLET",age="10m_to_24h"} >= 5
+        for: 15m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: Wallet top-ups are stuck without a result
+          description: At least five wallet top-ups have had no final result for over 10 minutes.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsstuckpending
+
+      - alert: PaymentMetricsStale
+        expr: time() - giki_payment_state_refresh_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: Payment monitoring has stopped updating
+          description: Payment records have not been read for over 10 minutes, so missing credits and stuck payments would go unnoticed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentmetricsstale
+
       - alert: DatabasePoolExhausted
         expr: giki_backend_db_pool_connections{state="acquired"} >= ignoring (state) giki_backend_db_pool_max_connections
         for: 1m

@@ -80,7 +80,7 @@ jobs:
         shell: bash
         run: |
           go test -p 1 -count=1 -timeout 5m -v ./... | tee "$RUNNER_TEMP/wallet-tests.log"
-          for test in TestInquiryRequiresMatchingSignedSuccess TestInquiryRejectsMismatchedTransactionReference TestHoldSeatsDoesNotNeedSecondPoolConnection TestReadinessFollowsPoolAvailability; do
+          for test in TestInquiryRequiresMatchingSignedSuccess TestInquiryRejectsMismatchedTransactionReference TestHoldSeatsDoesNotNeedSecondPoolConnection TestReadinessFollowsPoolAvailability TestPaymentStateFromDatabase; do
             grep -F -- "--- PASS: $test (" "$RUNNER_TEMP/wallet-tests.log"
           done
 

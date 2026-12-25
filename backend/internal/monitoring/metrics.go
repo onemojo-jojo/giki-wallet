@@ -31,6 +31,7 @@ var durationBuckets = []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10
 // Label values come only from fixed sets: never from paths, queries or raw methods.
 type Metrics struct {
 	http.Handler
+	registry *prometheus.Registry
 	requests *prometheus.CounterVec
 	duration *prometheus.HistogramVec
 	inFlight prometheus.Gauge
@@ -63,9 +64,15 @@ func New(pool *pgxpool.Pool) *Metrics {
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(m.requests, m.duration, m.inFlight, PanicsRecovered, build, poolCollector{pool},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	m.registry = registry
 	// One failing collector must not hide the rest: BackendDown fires on a failed scrape.
 	m.Handler = promhttp.HandlerFor(registry, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
 	return m
+}
+
+// Register adds metrics that other packages own.
+func (m *Metrics) Register(collectors ...prometheus.Collector) {
+	m.registry.MustRegister(collectors...)
 }
 
 // InitRoutes starts the server error counters of every route at zero. Prometheus

@@ -1,0 +1,63 @@
+# Both webhook URLs are secrets, so they are read from files that are not in Git.
+route:
+  receiver: discord
+  group_by: [alertname, component]
+  group_wait: 1m
+  group_interval: 5m
+  repeat_interval: 12h
+  routes:
+    # Keeps the external heartbeat monitor quiet. It alerts when these pings stop.
+    - matchers: [alertname="Watchdog"]
+      receiver: heartbeat
+      group_wait: 0s
+      group_interval: 1m
+      # Below group_interval, or every second ping is skipped.
+      repeat_interval: 50s
+    - matchers: [severity="critical"]
+      receiver: discord
+      group_wait: 10s
+      group_interval: 2m
+      repeat_interval: 1h
+
+inhibit_rules:
+  - source_matchers: [alertname="BackendDown"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*"]
+  - source_matchers: [alertname="PostgreSQLDown"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*|ExpiredHoldsNotReleased|PostgreSQLConnectionPressure|PaymentMetricsStale"]
+  - source_matchers: [alertname="DatabasePoolExhausted"]
+    target_matchers: [alertname=~"BackendNotReady|DatabaseConnectionPressure|DatabasePoolWaiting"]
+  - source_matchers: [alertname="FrontendUnavailable"]
+    target_matchers: [alertname="BackendNotReady"]
+  - source_matchers: [alertname="TLSCertificateExpiryCritical"]
+    target_matchers: [alertname="TLSCertificateExpiring"]
+
+  # The cause is known, so its effects do not need their own alerts.
+  - source_matchers: [alertname=~"BookingSystemFailures|BookingRequestsStalled"]
+    target_matchers: [alertname=~"BookingServerErrors|BookingsNotCompleting"]
+  - source_matchers: [alertname="BookingCaptchaRejecting"]
+    target_matchers: [alertname="BookingsNotCompleting"]
+  - source_matchers: [alertname="PaymentCredentialsRejected"]
+    target_matchers: [alertname=~"PaymentGatewayFailing|PaymentInquiryFailing|PaymentsStuckPending|WalletTopUpsNotSucceeding|CardTopUpsNotSucceeding"]
+  - source_matchers: [alertname="PaymentGatewayFailing"]
+    target_matchers: [alertname=~"PaymentsStuckPending|WalletTopUpsNotSucceeding"]
+
+receivers:
+  - name: heartbeat
+    webhook_configs:
+      - url_file: /run/secrets/heartbeat_url
+        send_resolved: false
+
+  - name: discord
+    discord_configs:
+      - webhook_url_file: /run/secrets/discord_webhook_url
+        send_resolved: true
+        username: GIKI Wallet alerts
+        title: '{{ if eq .Status "firing" }}[{{ .CommonLabels.severity | toUpper }}]{{ else }}[RESOLVED]{{ end }} {{ .CommonLabels.alertname }}'
+        # Only fixed labels and annotations are sent, never metric label values.
+        message: |-
+          {{ range .Alerts }}**{{ .Annotations.summary }}**
+          {{ .Annotations.description }}
+          Component: {{ .Labels.component }}
+          Started: {{ .StartsAt.UTC.Format "2006-01-02 15:04 UTC" }}{{ if eq .Status "resolved" }}, lasted {{ (.EndsAt.Sub .StartsAt).Round 1000000000 }}{{ end }}
+          Runbook: {{ .Annotations.runbook_url }}
+          {{ end }}

@@ -8,7 +8,12 @@ import * as transportApi from './api';
 import type { ActiveHold, MyTicket, QuotaResponse } from './validators';
 
 // Real auth store, transport store and page: only the network layer is mocked.
-vi.mock('@/shared/modules/auth/api');
+vi.mock('@/shared/modules/auth/api', async (importOriginal) => ({
+    ...(await importOriginal<typeof authApi>()),
+    signIn: vi.fn(),
+    signOut: vi.fn(),
+    refreshToken: vi.fn(),
+}));
 vi.mock('./api');
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -69,6 +74,7 @@ const signInAs = async (name: 'A' | 'B') => {
         auth: { access_token: `test-token-${name}`, expires_at: 0 },
     });
     await useAuthStore.getState().login({ email: '', password: '', turnstile_token: '' });
+    expect(useAuthStore.getState().user?.id).toBe(`student-${name}`);
 };
 
 const signOut = () => useAuthStore.getState().signOut();
@@ -225,15 +231,11 @@ describe('transport store session isolation', () => {
         vi.mocked(transportApi.getUserTickets).mockReturnValueOnce(inFlight.promise);
         const fetching = transport().fetchUserTickets();
 
-        // The backend currently returns a zero-value user from /auth/refresh (issue #41)
         vi.mocked(authApi.refreshToken).mockResolvedValueOnce({
-            id: '00000000-0000-0000-0000-000000000000',
-            name: '',
-            email: '',
-            user_type: 'STUDENT',
             auth: { access_token: 'test-token-A-refreshed', expires_at: 0 },
         });
         await useAuthStore.getState().refreshSession();
+        expect(useAuthStore.getState().token).toBe('test-token-A-refreshed');
         expect(transport().myTickets).toEqual(ticketsA);
 
         const updated = [ticketsA[0]];

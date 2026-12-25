@@ -9,7 +9,9 @@ const { storeMock } = vi.hoisted(() => ({
         releaseAllHolds: vi.fn(),
         fetchUserTickets: vi.fn(),
         myTickets: [] as MyTicket[],
-        loading: false,
+        ticketsLoading: false,
+        ticketsError: null as string | null,
+        ticketsLoaded: true,
         cancelTicket: vi.fn(),
     },
 }));
@@ -53,7 +55,8 @@ describe('TicketsPage cancelled ticket visibility', () => {
     beforeEach(() => {
         storeMock.activeHolds = [];
         storeMock.myTickets = [];
-        storeMock.loading = false;
+        storeMock.ticketsLoading = false;
+        storeMock.ticketsError = null;
         storeMock.fetchUserTickets.mockReset();
         storeMock.releaseAllHolds.mockReset();
         storeMock.cancelTicket.mockReset();
@@ -185,13 +188,13 @@ describe('TicketsPage cancelled ticket visibility', () => {
         expect(earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     });
 
-    it('keeps cancelled tickets visible while upcoming-ticket skeletons are shown', () => {
-        storeMock.loading = true;
+    it.each([
+        ['is running', { ticketsLoading: true }, 'Updating…'],
+        ['has failed', { ticketsError: 'Could not load your tickets.' }, 'Could not load your tickets.'],
+    ])('keeps cancelled tickets visible while a refresh %s', (_, state, message) => {
+        Object.assign(storeMock, state);
         storeMock.myTickets = [
             makeTicket({
-                ticket_id: '99999999-9999-4999-8999-999999999999',
-                ticket_code: 'GH78',
-                serial_no: 9,
                 route_name: 'Visible Cancelled Route',
                 status: 'CANCELLED_BY_ADMIN',
                 is_cancellable: false,
@@ -200,12 +203,7 @@ describe('TicketsPage cancelled ticket visibility', () => {
 
         render(<TicketsPage />);
 
-        const schedule = sectionByHeading('Your Schedule');
-        expect(screen.getByText('Syncing...')).toBeInTheDocument();
-        expect(schedule.querySelectorAll('.animate-pulse').length).toBeGreaterThan(0);
-        expect(within(schedule).queryByText('Visible Cancelled Route')).not.toBeInTheDocument();
-        expect(screen.queryByText('No upcoming trips.')).not.toBeInTheDocument();
-
+        expect(screen.getByText(message)).toBeInTheDocument();
         const cancelled = sectionByHeading('Cancelled Tickets');
         expect(within(cancelled).getByText('Visible Cancelled Route')).toBeInTheDocument();
         expect(within(cancelled).getByText('Cancelled by the transport office')).toBeInTheDocument();

@@ -20,9 +20,14 @@ type loginCredentialService interface {
 	Login(ctx context.Context, params LoginParams) (*LoginResult, error)
 }
 
+type refreshTokenService interface {
+	RefreshToken(ctx context.Context, refreshToken string) (*TokenPairs, error)
+}
+
 type Handler struct {
 	service                *Service
 	loginSvc               loginCredentialService
+	refreshSvc             refreshTokenService
 	audit                  *audit.Service
 	turnstile              turnstile.Verifier
 	refreshTokenCookiePath string
@@ -37,6 +42,7 @@ func NewHandler(service *Service, audit *audit.Service, refreshTokenCookiePath s
 	return &Handler{
 		service:                service,
 		loginSvc:               service,
+		refreshSvc:             service,
 		audit:                  audit,
 		turnstile:              verifier,
 		refreshTokenCookiePath: refreshTokenCookiePath,
@@ -279,18 +285,20 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokenPair, err := h.service.RefreshToken(r.Context(), cookie.Value)
+	tokenPair, err := h.refreshSvc.RefreshToken(r.Context(), cookie.Value)
 	if err != nil {
-		h.clearRefreshTokenCookie(w)
+		// Keep the cookie on server-side failures: the token may still be valid.
+		var appErr *commonerrors.AppError
+		if std_errors.As(err, &appErr) && appErr.StatusCode == http.StatusUnauthorized {
+			h.clearRefreshTokenCookie(w)
+		}
 		middleware.HandleError(w, err, requestID)
 		return
 	}
 
 	h.setRefreshTokenCookie(w, tokenPair.RefreshToken, refreshTokenMaxAge)
 
-	common.ResponseWithJSON(w, http.StatusOK, ToLoginResponse(LoginResult{
-		Tokens: *tokenPair,
-	}), requestID)
+	common.ResponseWithJSON(w, http.StatusOK, ToRefreshTokenResponse(*tokenPair), requestID)
 }
 
 func (h *Handler) ForgotPassword(w http.ResponseWriter, r *http.Request) {

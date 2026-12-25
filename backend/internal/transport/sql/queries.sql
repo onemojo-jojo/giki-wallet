@@ -51,6 +51,11 @@ RETURNING id;
 INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order)
 VALUES ($1, $2, $3);
 
+-- name: GetTripStopSequence :one
+SELECT sequence_order
+FROM giki_transport.trip_stops
+WHERE trip_id = $1 AND stop_id = $2;
+
 -- name: GetTripsForWeekWithStops :many
 
 SELECT
@@ -108,12 +113,16 @@ SET
     booking_open_offset_minutes = $3,
     booking_close_offset_minutes = $4,
     total_capacity = $5,
-    -- Adjust available seats by the difference in capacity (if any), ensuring it doesn't go below 0
-    available_seats = GREATEST(0, available_seats + ($5 - total_capacity)),
-    base_price = $6,
-    bus_type = $7,
+    available_seats = $6,
+    base_price = $7,
+    bus_type = $8,
     updated_at = NOW()
 WHERE id = $1;
+
+-- name: CountHoldsByTripID :one
+SELECT COUNT(*)::bigint AS hold_count
+FROM giki_transport.trip_holds
+WHERE trip_id = $1;
 
 -- name: DeleteTrip :exec
 DELETE FROM giki_transport.trip

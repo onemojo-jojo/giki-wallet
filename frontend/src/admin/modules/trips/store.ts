@@ -173,10 +173,16 @@ export const useTripCreateStore = create<TripCreateState>((set, get) => ({
 
     batchUpdateTripManualStatus: async (tripIds: string[], manualStatus: string) => {
         try {
-            await TripService.batchUpdateTripManualStatus(tripIds, manualStatus);
-            toast.success(`${tripIds.length} trip(s) updated!`);
+            const updated = await TripService.batchUpdateTripManualStatus(tripIds, manualStatus);
+            if (updated === tripIds.length) {
+                toast.success(`${updated} trip(s) updated!`);
+            } else if (updated > 0) {
+                toast.warning(`${updated} of ${tripIds.length} trips updated. The rest were cancelled or no longer exist.`);
+            } else {
+                toast.error('No trips were updated. They were cancelled or no longer exist.');
+            }
             get().fetchTrips(); // Refresh list
-            return true;
+            return updated > 0;
         } catch (error: unknown) {
             console.error(error);
             toast.error(getErrorMessage(error) || "Failed to update trips");

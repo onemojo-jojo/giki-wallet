@@ -33,6 +33,9 @@ type Service struct {
 	dbPool    *pgxpool.Pool
 	jobs      *worker.JobWorker
 	jwtSecret string
+
+	// testRevokeAllRefreshTokens overrides RevokeAllRefreshTokensForUser in tests (auth package only).
+	testRevokeAllRefreshTokens func(context.Context, *auth.Queries, uuid.UUID) error
 }
 
 func NewService(dbPool *pgxpool.Pool, jwtSecret string, jobs *worker.JobWorker) *Service {
@@ -314,6 +317,7 @@ func MakeRefreshToken() (string, error) {
 func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*TokenPairs, error) {
 	incomingHash := sha256Hex(refreshToken)
 	var result *TokenPairs
+	var reuseDetected bool
 
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		authQ := s.authQ.WithTx(tx)
@@ -327,8 +331,16 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Token
 		}
 
 		if rt.RevokedAt.Valid {
-			_ = authQ.RevokeAllRefreshTokensForUser(ctx, rt.UserID)
-			return ErrInvalidRefreshToken
+			if s.testRevokeAllRefreshTokens != nil {
+				err = s.testRevokeAllRefreshTokens(ctx, authQ, rt.UserID)
+			} else {
+				err = authQ.RevokeAllRefreshTokensForUser(ctx, rt.UserID)
+			}
+			if err != nil {
+				return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+			}
+			reuseDetected = true
+			return nil
 		}
 
 		if time.Now().After(rt.ExpiresAt.Time) {
@@ -366,6 +378,10 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Token
 
 	if err != nil {
 		return nil, err
+	}
+
+	if reuseDetected {
+		return nil, ErrInvalidRefreshToken
 	}
 
 	return result, nil

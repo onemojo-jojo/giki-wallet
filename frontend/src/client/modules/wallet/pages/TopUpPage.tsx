@@ -1,5 +1,5 @@
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { Button } from '@/shared/components/ui/button';
@@ -10,7 +10,9 @@ import { topUp } from '../api';
 import { getErrorMessage } from '@/lib/errors';
 import { TopUpRequest } from '../types';
 import JazzCashPayment from '../components/JazzCashPayment';
-import { useWalletModuleStore } from '../store';
+import { JazzCashDownBanner } from '../components/JazzCashDownBanner';
+import { useJazzCashDown } from '../hooks/useJazzCashDown';
+import { isPaymentInProgress, useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
 
@@ -20,15 +22,6 @@ const TopUpPage = () => {
     const navigate = useNavigate();
     const [isLoading, setIsLoading] = useState(false);
     const [maxLimit, setMaxLimit] = useState<number>(800); // Default fallback
-    const [isJazzCashReady, setIsJazzCashReady] = useState(false);
-
-    useEffect(() => {
-        const { status, resetPaymentState } = useWalletModuleStore.getState();
-        if (status === 'success' || status === 'failed') {
-            resetPaymentState();
-        }
-        setIsJazzCashReady(true);
-    }, []);
 
     useEffect(() => {
         const fetchLimit = async () => {
@@ -46,6 +39,7 @@ const TopUpPage = () => {
         balance,
         fetchBalance,
         formData,
+        status,
         setAmount,
         setMobileNumber,
         setCnicLastSix,
@@ -53,16 +47,22 @@ const TopUpPage = () => {
         resetFormData
     } = useWalletModuleStore();
 
+    const { isJazzCashDown, refetch: refetchJazzCashDown } = useJazzCashDown();
+    // A payment that was already submitted stays on screen until it resolves.
+    const hasStartedPayment = formData.method === 'MWALLET' && status !== 'idle';
+
+    // A stale page can still submit; pick up the outage as soon as the backend refuses.
+    const handlePaymentFailure = useCallback(() => {
+        refetchJazzCashDown();
+    }, [refetchJazzCashDown]);
+
     useEffect(() => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Fresh form on entry unless resuming an in-flight JazzCash payment (amount/mobile/CNIC + idempotency key).
+    // Initialize form data on page load, unless a payment still depends on it
     useEffect(() => {
-        const { status } = useWalletModuleStore.getState();
-        if (status !== 'processing') {
-            resetFormData();
-        }
+        if (!isPaymentInProgress(useWalletModuleStore.getState().status)) resetFormData();
     }, [resetFormData]);
 
     // Scroll to top on page load (fixes mobile auto-scroll issue)
@@ -97,7 +97,7 @@ const TopUpPage = () => {
             const request: TopUpRequest = {
                 idempotency_key: formData.idempotency_key,
                 amount: parseFloat(formData.amount),
-                method: 'CARD'
+                method: 'CARD',
             };
 
             const result = await topUp(request);
@@ -112,6 +112,7 @@ const TopUpPage = () => {
             console.error('Payment error:', error);
             const errorMessage = getErrorMessage(error);
             toast.error(errorMessage);
+            handlePaymentFailure();
         } finally {
             setIsLoading(false);
         }
@@ -126,15 +127,18 @@ const TopUpPage = () => {
                 <h1 className="text-xl font-bold text-gray-900">Top Up</h1>
             </div>
 
-            <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
+            {isJazzCashDown && <JazzCashDownBanner />}
+
+            {(!isJazzCashDown || hasStartedPayment) && <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
+                <fieldset disabled={isPaymentInProgress(status)} className="min-w-0">
                 {/* Payment Method Selection */}
-                <PaymentMethodSelector
+                {!isJazzCashDown && <PaymentMethodSelector
                     paymentMethod={formData.method === 'MWALLET' ? 'jazzcash' : 'card'}
                     onPaymentMethodChange={(method) => setMethod(method === 'jazzcash' ? 'MWALLET' : 'CARD')}
-                />
+                />}
 
                 {/* Simplified Form */}
-                <div className="space-y-3 mb-4">
+                {!isJazzCashDown && <div className="space-y-3 mb-4">
                     <Input
                         label="Amount (RS)"
                         type="number"
@@ -172,19 +176,19 @@ const TopUpPage = () => {
                             />
                         </>
                     )}
-                </div>
+                </div>}
+                </fieldset>
 
                 {/* Payment Content */}
                 {formData.method === 'MWALLET' ? (
-                    isJazzCashReady ? (
-                        <JazzCashPayment
-                            amount={parseFloat(formData.amount) || 0}
-                            phoneNumber={formData.mobile_number}
-                            cnicLast6={formData.cnic_last_six}
-                            maxLimit={maxLimit}
-                            currentBalance={balance}
-                        />
-                    ) : null
+                    <JazzCashPayment
+                        amount={parseFloat(formData.amount) || 0}
+                        phoneNumber={formData.mobile_number}
+                        cnicLast6={formData.cnic_last_six}
+                        maxLimit={maxLimit}
+                        currentBalance={balance}
+                        onFailure={handlePaymentFailure}
+                    />
                 ) : (
                     <Button
                         onClick={handleCardPayment}
@@ -194,7 +198,7 @@ const TopUpPage = () => {
                         {isLoading ? 'Processing...' : 'Proceed to Payment'}
                     </Button>
                 )}
-            </div>
+            </div>}
         </div>
     );
 };

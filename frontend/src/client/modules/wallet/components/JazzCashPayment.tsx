@@ -2,7 +2,6 @@ import React from 'react';
 import { Phone, CheckCircle2, XCircle, Loader2, Smartphone, ShieldCheck, Clock } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { JAZZCASH_PAYMENT_TIMEOUT_SECONDS, useJazzCashPayment } from '../hooks/useJazzCashPayment';
-import type { PaymentFlowStatus } from '../store';
 
 interface JazzCashPaymentProps {
     amount: number;
@@ -21,12 +20,13 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
     onSuccess,
     onFailure,
     maxLimit,
-    currentBalance
+    currentBalance,
 }) => {
     // 1. Destructure the new props here
     const {
         status,
         timeLeft,
+        txnRefNo,
         errorMessage,
         initiatePayment,
         reset,
@@ -38,18 +38,15 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
         cnicLast6
     );
 
-    // Notify only on transitions (avoids duplicate toast after navigating back with stale store state).
-    const prevStatusRef = React.useRef<PaymentFlowStatus | undefined>(undefined);
+    // Sync with parent callbacks
     React.useEffect(() => {
-        const prev = prevStatusRef.current;
-        if (status === 'success' && prev === 'processing') {
+        if (status === 'success') {
             toast.success(`G-Bux ${amount.toLocaleString()} added to wallet!`);
-            onSuccess?.();
+            if (onSuccess) onSuccess();
         }
-        if (status === 'failed' && prev === 'processing') {
-            onFailure?.(errorMessage || 'Unknown error');
+        if (status === 'failed') {
+            if (onFailure) onFailure(errorMessage || 'Unknown error');
         }
-        prevStatusRef.current = status;
     }, [status, onSuccess, onFailure, errorMessage, amount]);
 
     if (status === 'success') {
@@ -66,6 +63,37 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
                 >
                     Back to Home
                 </button>
+            </div>
+        );
+    }
+
+    if (status === 'confirming') {
+        return (
+            <div role="status" className="bg-white p-8 rounded-3xl shadow-2xl border border-yellow-100 max-w-sm mx-auto text-center animate-in fade-in">
+                <div className="w-20 h-20 bg-yellow-50 rounded-full flex items-center justify-center mx-auto mb-6">
+                    <Clock className="w-12 h-12 text-yellow-500 animate-pulse" />
+                </div>
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">Confirming Your Payment</h2>
+                <p className="text-gray-500 font-medium">
+                    We don't have a final result yet. Please do not pay again. If you approved the payment,
+                    your wallet will be credited once it is confirmed.
+                </p>
+                <p className="text-gray-400 text-sm mt-4">
+                    You can leave this page. If your balance has not changed after a while, contact support
+                    {txnRefNo ? ` with reference ${txnRefNo}` : ''}.
+                </p>
+            </div>
+        );
+    }
+
+    if (status === 'crediting') {
+        return (
+            <div role="status" className="bg-white p-8 rounded-3xl shadow-2xl border border-yellow-100 max-w-sm mx-auto text-center animate-in fade-in">
+                <div className="w-20 h-20 bg-yellow-50 rounded-full flex items-center justify-center mx-auto mb-6">
+                    <Clock className="w-12 h-12 text-yellow-500 animate-pulse" />
+                </div>
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">Payment Received</h2>
+                <p className="text-gray-500 font-medium">Your wallet will be credited shortly. Please do not pay again.</p>
             </div>
         );
     }

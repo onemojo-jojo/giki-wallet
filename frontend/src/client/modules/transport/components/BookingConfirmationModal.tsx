@@ -1,6 +1,12 @@
+import { useEffect, useState } from 'react';
 import { Button } from '@/shared/components/ui/button';
 import { Modal } from '@/shared/components/ui/Modal';
 import { Select } from '@/shared/components/ui/Select';
+import { toast } from '@/lib/toast';
+import {
+    LoginTurnstile,
+    TURNSTILE_CONFIRM_BOOKING_ACTION,
+} from '@/shared/modules/auth/components/LoginTurnstile';
 
 export interface TripSummary {
     route: string | null;
@@ -13,15 +19,6 @@ export interface TripSummary {
 
 import { Passenger } from '../validators';
 
-export interface TripSummary {
-    route: string | null;
-    when: string;
-    pickup: string;
-    dropoff: string;
-    seats: number;
-    priceEach: number;
-}
-
 export type HeldSeat = {
     hold_id: string;
     expires_at: string;
@@ -31,7 +28,7 @@ export interface BookingConfirmationModalProps {
     isOpen: boolean;
     onClose: () => void;
     confirming: boolean;
-    onConfirm: () => void;
+    onConfirm: (turnstileToken: string) => void | Promise<void>;
     outboundSummary: TripSummary | null;
     returnSummary: TripSummary | null;
     outboundHolds: HeldSeat[];
@@ -55,6 +52,36 @@ export function BookingConfirmationModal({
     isStudent = false,
 }: BookingConfirmationModalProps) {
     const allHolds = [...outboundHolds, ...returnHolds];
+    const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY ?? '';
+    const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+    const [widgetKey, setWidgetKey] = useState(0);
+
+    const resetTurnstile = () => {
+        setTurnstileToken(null);
+        setWidgetKey((current) => current + 1);
+    };
+
+    useEffect(() => {
+        if (!isOpen) {
+            setTurnstileToken(null);
+            setWidgetKey((current) => current + 1);
+        }
+    }, [isOpen]);
+
+    const isCaptchaReady = Boolean(turnstileSiteKey && turnstileToken);
+
+    const handleConfirm = async () => {
+        if (!turnstileToken) {
+            toast.error('Please complete the security check before confirming.');
+            return;
+        }
+
+        try {
+            await onConfirm(turnstileToken);
+        } finally {
+            resetTurnstile();
+        }
+    };
 
     return (
         <Modal
@@ -73,8 +100,8 @@ export function BookingConfirmationModal({
                     </Button>
                     <Button
                         className="flex-1 h-14 rounded-2xl font-black text-xs uppercase tracking-[0.2em] shadow-xl shadow-primary/20 hover:shadow-primary/30 transition-all duration-300"
-                        disabled={confirming}
-                        onClick={onConfirm}
+                        disabled={confirming || !isCaptchaReady}
+                        onClick={handleConfirm}
                     >
                         {confirming ? 'Confirming…' : 'Confirm'}
                     </Button>
@@ -167,6 +194,21 @@ export function BookingConfirmationModal({
                         })}
                     </div>
                 </div>
+
+                {isOpen && (
+                    <LoginTurnstile
+                        key={widgetKey}
+                        siteKey={turnstileSiteKey}
+                        action={TURNSTILE_CONFIRM_BOOKING_ACTION}
+                        unavailableMessage="Booking security verification is not configured. Contact support."
+                        onToken={(token) => setTurnstileToken(token)}
+                        onExpired={() => setTurnstileToken(null)}
+                        onError={() => {
+                            setTurnstileToken(null);
+                            toast.error('Security verification failed to load. Please try again.');
+                        }}
+                    />
+                )}
             </div>
         </Modal>
     );

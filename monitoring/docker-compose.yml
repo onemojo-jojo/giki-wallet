@@ -1,0 +1,102 @@
+# Separate Compose project: the application stack and deploy.sh never touch it, and
+# stopping it does not affect the application. Setup steps are in README.md.
+name: giki-monitoring
+
+x-defaults: &defaults
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  prometheus:
+    <<: *defaults
+    image: prom/prometheus:v3.15.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=5GB
+    ports: ["127.0.0.1:9090:9090"]
+    networks: [monitoring, app]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 1G }
+
+  alertmanager:
+    <<: *defaults
+    image: prom/alertmanager:v0.35.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+    ports: ["127.0.0.1:9093:9093"]
+    networks: [monitoring]
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    secrets: [discord_webhook_url, heartbeat_url]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
+  postgres-exporter:
+    <<: *defaults
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1
+    environment:
+      DATA_SOURCE_URI: "db:5432/${DB_NAME:?set DB_NAME in monitoring/.env}?sslmode=${DB_SSL_MODE:-disable}&connect_timeout=5"
+      DATA_SOURCE_USER: giki_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/postgres_password
+    networks: [monitoring, app]
+    secrets: [postgres_password]
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
+  # Checks the site through nginx, as a browser would, but from inside the server.
+  blackbox-exporter:
+    <<: *defaults
+    image: prom/blackbox-exporter:v0.30.0
+    command: ["--config.file=/etc/blackbox/blackbox.yml"]
+    networks: [monitoring, app]
+    volumes:
+      - ./blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
+  node-exporter:
+    <<: *defaults
+    image: prom/node-exporter:v1.12.1
+    pid: host
+    command: ["--path.rootfs=/host", "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"]
+    networks: [monitoring]
+    volumes:
+      - /:/host:ro,rslave
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+
+networks:
+  monitoring:
+  # Created by the application stack. Only the services that must reach the
+  # backend, the database or nginx join it.
+  app:
+    external: true
+    name: ${APP_NETWORK:?set APP_NETWORK in monitoring/.env}
+
+# Values never go in Compose, .env or Git. Files are readable only by the
+# containers' user (uid 65534).
+secrets:
+  discord_webhook_url: { file: "${SECRETS_DIR:-./secrets}/discord_webhook_url" }
+  heartbeat_url: { file: "${SECRETS_DIR:-./secrets}/heartbeat_url" }
+  postgres_password: { file: "${SECRETS_DIR:-./secrets}/postgres_password" }
+
+volumes:
+  prometheus_data:
+  alertmanager_data:

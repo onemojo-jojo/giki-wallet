@@ -21,6 +21,7 @@ var (
 
 	// Gateway Errors
 	ErrGatewayUnavailable = errors.New("GATEWAY_UNAVAILABLE", http.StatusBadGateway, "Payment gateway is currently unavailable")
+	ErrTopUpsUnavailable  = errors.New("TOPUPS_UNAVAILABLE", http.StatusServiceUnavailable, "JazzCash is currently down, so top-ups are unavailable. You can still book tickets if you have enough balance in your wallet.")
 
 	// Internal Errors
 	ErrUserIDNotFound      = errors.New("USER_ID_NOT_FOUND", http.StatusUnauthorized, "User ID not found in context")

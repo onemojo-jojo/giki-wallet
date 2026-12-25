@@ -3,8 +3,14 @@ import { getBalance, getHistory, topUp, getTransactionStatus, type ApiTransactio
 import { type TopUpRequest } from '../types';
 import { z } from 'zod';
 import { topUpFormSchema } from '../validators';
+import { useAuthStore } from '@/shared/stores/authStore';
 
-export type PaymentFlowStatus = 'idle' | 'initiating' | 'processing' | 'success' | 'failed';
+export type PaymentFlowStatus = 'idle' | 'initiating' | 'processing' | 'confirming' | 'crediting' | 'success' | 'failed';
+
+// The outcome is still open, so the form and its idempotency key must not change.
+export const isPaymentInProgress = (status: PaymentFlowStatus) =>
+    status === 'processing' || status === 'confirming' || status === 'crediting';
+
 export type TopUpFormData = z.infer<typeof topUpFormSchema>;
 
 interface WalletState {
@@ -24,12 +30,14 @@ interface PaymentState {
     // Payment UI Slice
     status: PaymentFlowStatus;
     timeLeft: number;
+    approvalDeadline: number;
     txnRefNo: string | null;
     errorMessage: string | null;
 
     // Actions
     setStatus: (status: PaymentFlowStatus) => void;
     setTimeLeft: (time: number | ((prev: number) => number)) => void;
+    setApprovalDeadline: (deadline: number) => void;
     setTxnRefNo: (ref: string | null) => void;
     setErrorMessage: (msg: string | null) => void;
     resetPaymentState: () => void;
@@ -44,8 +52,6 @@ interface TopUpFormState {
     setMobileNumber: (mobile: string) => void;
     setCnicLastSix: (cnic: string) => void;
     setMethod: (method: 'MWALLET' | 'CARD') => void;
-    /** New idempotency key for a fresh attempt (e.g. "Try again" after a failure). */
-    renewIdempotencyKey: () => void;
     resetFormData: () => void;
 }
 
@@ -68,6 +74,7 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
     // Initial Payment State
     status: 'idle',
     timeLeft: 120,
+    approvalDeadline: 0,
     txnRefNo: null,
     errorMessage: null,
 
@@ -106,6 +113,7 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
     setTimeLeft: (time) => set((state) => ({
         timeLeft: typeof time === 'function' ? time(state.timeLeft) : time
     })),
+    setApprovalDeadline: (approvalDeadline) => set({ approvalDeadline }),
     setTxnRefNo: (txnRefNo) => set({ txnRefNo }),
     setErrorMessage: (errorMessage) => set({ errorMessage }),
     resetPaymentState: () => set({
@@ -152,10 +160,6 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
         }
     })),
 
-    renewIdempotencyKey: () => set((state) => ({
-        formData: { ...state.formData, idempotency_key: generateIdempotencyKey() },
-    })),
-
     resetFormData: () => set({
         formData: {
             idempotency_key: generateIdempotencyKey(),
@@ -166,3 +170,14 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
         }
     }),
 }));
+
+// A top-up belongs to the account that started it, so drop it when someone else signs in.
+let ownerId = useAuthStore.getState().user?.id;
+useAuthStore.subscribe(({ user }) => {
+    if (!user || user.id === ownerId) return;
+    if (ownerId) {
+        useWalletModuleStore.getState().resetPaymentState();
+        useWalletModuleStore.getState().resetFormData();
+    }
+    ownerId = user.id;
+});

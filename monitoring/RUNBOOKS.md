@@ -592,6 +592,151 @@ Under 10% of memory has been available for five minutes.
 
 **Possible false alarm:** Backups or image pulls.
 
+## ContainerRestarting
+
+**Owner:** Server
+
+Docker keeps restarting a container that exits by itself.
+
+1. Save the reason first, because the next deployment deletes the log: `docker logs --tail 100 <container>`.
+2. For the backend, a missing or wrong setting is the usual cause, and the log names it. Compare the variable names in the deployment `.env` with `docker-compose.yml`. Do not paste values anywhere.
+3. `docker inspect <container> --format "{{.State.ExitCode}} {{.State.OOMKilled}}"`. Exit code 137 often means that it ran out of memory.
+4. If it began with a deployment, fix or revert the change in Git. `deploy.sh` then rolls it out.
+
+**Recovered when:** There were fewer than three restarts in the last 15 minutes.
+
+**Possible false alarm:** None known. Deployments and `docker restart` do not count.
+
+## ContainerNotRunning
+
+**Owner:** Server
+
+A container of the wallet or of monitoring is stopped or does not exist.
+
+1. `docker ps -a` shows its state and exit code, and `docker logs --tail 100 <container>` the reason.
+2. `deploy.sh` starts the backend, frontend and nginx again within two minutes. If it did not, see [DeploymentFailing](#deploymentfailing).
+3. It does not start the database. Check the disk and the database log before you start it.
+
+**Recovered when:** The container is running.
+
+**Possible false alarm:** Somebody stopped or renamed it on purpose. Remove a container that is no longer needed.
+
+## ContainerUnhealthy
+
+**Owner:** Server
+
+The container runs, but Docker's health check fails.
+
+1. `docker inspect <container> --format "{{json .State.Health}}"` shows the last results.
+2. For the backend, `/health` does not answer. Look for [DatabasePoolExhausted](#databasepoolexhausted), [HostCpuHigh](#hostcpuhigh) and crashes in its log.
+3. Save the log. `deploy.sh` replaces an unhealthy application container on its next run, which deletes the log.
+
+**Recovered when:** A health check succeeds.
+
+**Possible false alarm:** None known.
+
+## ContainerLogLarge
+
+**Owner:** Server
+
+The log has no size limit, or the limit is not in use.
+
+1. Look at the end of the log for a message that repeats: `docker logs --tail 50 <container>`.
+2. For wallet containers, add the limit as described under *Log limits* in the [README](README.md#log-limits). It takes effect when the container is recreated, which also deletes the old log.
+3. For containers of other projects, tell their owner. Do not delete the log file: Docker keeps it open, so the space is not freed.
+
+**Recovered when:** The container's log files are under 1 GB together.
+
+**Possible false alarm:** None known.
+
+## DeploymentFailing
+
+**Owner:** Server
+
+`deploy.sh` retries every two minutes, but keeps failing. If the application is down as well, other alerts say so.
+
+1. `grep -a ERROR /opt_2/giki-wallet-deploy/deploy.log | tail -5` shows the reason.
+2. `migrations failed`: the old backend is still running. Read `docker logs giki_wallet_migrations`, and involve the backend owner before you change the database by hand.
+3. `did not become ready`: see [ContainerRestarting](#containerrestarting).
+4. `pull failed`: check the network, the disk and the login to ghcr.io.
+5. `Another deployment is already running` for a long time: find the process with `pgrep -af deploy.sh`. A long migration may be normal, so do not kill it without the backend owner.
+6. Do not delete `.deploy-pending`. It makes sure that an unfinished deployment is repeated.
+
+**Recovered when:** A run ends with `No changes.` or `Deploy complete.`
+
+**Possible false alarm:** A migration that takes over 20 minutes.
+
+## AutoDeployStopped
+
+**Owner:** Server
+
+Cron no longer runs `deploy.sh`, or its log cannot be written.
+
+1. `systemctl status cron`, and look for the `deploy.sh` line with `sudo crontab -l`. It may also be in another user's crontab.
+2. Check the free disk space and who owns `deploy.log`.
+3. Before you turn it on again, check what was merged since: all of it goes live at once.
+
+**Recovered when:** `deploy.sh` writes to its log again.
+
+**Possible false alarm:** Automatic deployment was paused on purpose, or a migration runs for over 15 minutes.
+
+## ProcessKilledOutOfMemory
+
+**Owner:** Server
+
+The kernel killed a process because the server or a container reached its memory limit.
+
+1. `sudo journalctl -k --since "1 hour ago" | grep -i "killed process"` names it.
+2. For the backend, look at `go_memstats_heap_inuse_bytes` over the last days. Steady growth is a leak.
+3. For PostgreSQL, all connections were reset. Check that the backend recovered.
+4. Raise a limit in Compose only if the server has enough free memory.
+
+**Recovered when:** 15 minutes have passed without another kill.
+
+**Possible false alarm:** A process of another project on this server.
+
+## HostInodesLow
+
+**Owner:** Server
+
+Many small files use up the inodes.
+
+1. `df -i` shows the disk, and `sudo du --inodes -xd2 / | sort -n | tail` the folders.
+2. `docker system df` shows unused images and build cache. `docker builder prune` removes the build cache only. Never delete Docker volumes or PostgreSQL files.
+
+**Recovered when:** Over 15% are free.
+
+**Possible false alarm:** None known.
+
+## HostCpuHigh
+
+**Owner:** Server
+
+Nearly all CPU time of the server has been in use for 15 minutes.
+
+1. `docker stats --no-stream` and `top` show what uses it.
+2. For PostgreSQL, look for long queries in `pg_stat_activity`. For the backend, compare with the request rate.
+3. During a booking window, high load can be normal. Look at [BookingRequestsStalled](#bookingrequestsstalled) before you restart anything.
+
+**Recovered when:** Use is under 90%.
+
+**Possible false alarm:** A long backup or image build.
+
+## HostStatusMissing
+
+**Owner:** Server
+
+`giki-host-status` runs from cron once a minute. Until it works again, alerts about containers and deployments cannot be trusted.
+
+1. Run it by hand and read the error: `sudo /usr/local/sbin/giki-host-status`. No output means that it worked.
+2. `ls -l /var/lib/giki-monitoring/` shows the time of the last report. If it is old, check `/etc/cron.d/giki-host-status` and `journalctl -t giki-host-status`.
+3. If it hangs or Docker does not answer, check `systemctl status docker`. Restarting Docker restarts every container.
+4. If `giki_deploy_last_success_timestamp_seconds` is missing from the file, it found no `No changes.` or `Deploy complete.` line in `deploy.log`. Either the log was just emptied, or `deploy.sh` on the server words it differently.
+
+**Recovered when:** A complete report is less than five minutes old.
+
+**Possible false alarm:** The first minutes after an installation or after `deploy.log` was emptied.
+
 ## ScrapeTargetDown
 
 **Owner:** Server

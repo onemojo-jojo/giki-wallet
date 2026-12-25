@@ -74,7 +74,7 @@ services:
     <<: *defaults
     image: prom/node-exporter:v1.12.1
     pid: host
-    command: ["--path.rootfs=/host", "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"]
+    command: ["--path.rootfs=/host", "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)", "--collector.textfile.directory=/host/var/lib/giki-monitoring"]
     networks: [monitoring]
     volumes:
       - /:/host:ro,rslave

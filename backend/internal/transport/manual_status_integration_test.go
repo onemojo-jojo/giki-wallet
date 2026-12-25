@@ -2,12 +2,16 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hash-walker/giki-wallet/internal/audit"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/transport/transport_db"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -141,6 +145,43 @@ func TestTripManualStatusPostgreSQL(t *testing.T) {
 		require.Equal(t, int64(2), updated)
 		require.Equal(t, "OPEN", getTripManualStatus(t, ctx, pool, targetOpen))
 		require.Equal(t, "OPEN", getTripManualStatus(t, ctx, pool, targetClosed))
+		require.Equal(t, "CANCELLED", getTripManualStatus(t, ctx, pool, cancelledTrip))
+	})
+
+	t.Run("batch endpoint reports the real count", func(t *testing.T) {
+		eligible := insertManualStatusTrip(t, ctx, pool, runID+"-http", pgtype.Text{})
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cleanupManualStatusTrip(cleanupCtx, t, pool, eligible)
+		})
+		handler := NewHandler(svc, audit.NewService(pool), nil)
+
+		for _, tt := range []struct {
+			name    string
+			ids     []uuid.UUID
+			updated int64
+		}{
+			{"partial", []uuid.UUID{eligible, cancelledTrip}, 1},
+			{"zero", []uuid.UUID{cancelledTrip}, 0},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				payload, err := json.Marshal(map[string]any{"trip_ids": tt.ids, "manual_status": "CLOSED"})
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				handler.BatchUpdateTripManualStatus(recorder, httptest.NewRequest(http.MethodPatch, "/admin/trips/batch-status", strings.NewReader(string(payload))))
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+				var body struct {
+					Data struct {
+						Updated *int64 `json:"updated"`
+					} `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+				require.NotNil(t, body.Data.Updated)
+				require.Equal(t, tt.updated, *body.Data.Updated)
+			})
+		}
 		require.Equal(t, "CANCELLED", getTripManualStatus(t, ctx, pool, cancelledTrip))
 	})
 

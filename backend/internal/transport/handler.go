@@ -596,7 +596,7 @@ func (h *Handler) BatchUpdateTripManualStatus(w http.ResponseWriter, r *http.Req
 
 	h.logAdminAction(r.Context(), r, audit.ActionAdminUpdateTrip, nil, map[string]interface{}{"batch_update": "status", "count": updated, "status": req.ManualStatus})
 
-	common.ResponseWithJSON(w, http.StatusOK, map[string]string{"message": fmt.Sprintf("%d trips updated", updated)}, requestID)
+	common.ResponseWithJSON(w, http.StatusOK, map[string]any{"message": fmt.Sprintf("%d trips updated", updated), "updated": updated}, requestID)
 }
 
 func (h *Handler) CancelTrip(w http.ResponseWriter, r *http.Request) {

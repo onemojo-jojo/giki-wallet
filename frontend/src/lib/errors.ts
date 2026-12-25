@@ -76,8 +76,10 @@ export enum PaymentErrorCode {
 
     TRANSACTION_NOT_FOUND = 'TRANSACTION_NOT_FOUND',
     DUPLICATE_IDEMPOTENCY = 'DUPLICATE_IDEMPOTENCY',
+    DUPLICATE_IDEMPOTENCY_KEY = 'DUPLICATE_IDEMPOTENCY_KEY',
 
     GATEWAY_UNAVAILABLE = 'GATEWAY_UNAVAILABLE',
+    TOPUPS_UNAVAILABLE = 'TOPUPS_UNAVAILABLE',
 }
 
 export enum WalletErrorCode {
@@ -210,8 +212,10 @@ export const ERROR_MESSAGES: Record<string, string> = {
 
     [PaymentErrorCode.TRANSACTION_NOT_FOUND]: 'Transaction details not found',
     [PaymentErrorCode.DUPLICATE_IDEMPOTENCY]: 'This transaction is currently being processed',
+    [PaymentErrorCode.DUPLICATE_IDEMPOTENCY_KEY]: 'These payment details do not match your earlier request. Please check your balance, then start a new top-up',
 
     [PaymentErrorCode.GATEWAY_UNAVAILABLE]: 'Payment service is busy. Please try again later',
+    [PaymentErrorCode.TOPUPS_UNAVAILABLE]: 'JazzCash is currently down, so top-ups are unavailable. You can still book tickets if you have enough balance in your wallet.',
 
     // --- Wallet Errors ---
     [WalletErrorCode.WALLET_NOT_FOUND]: 'Wallet not found',
@@ -240,6 +244,7 @@ export const ERROR_MESSAGES: Record<string, string> = {
 
     // --- Other Errors ---
     INVALID_RATING: 'Rating must be between 1 and 5',
+    GITHUB_UNAVAILABLE: 'GitHub contributors are unavailable right now. Please try again later.',
     UNEXPECTED_HTML_RESPONSE: 'The server returned an unexpected response. Please try again.',
     SESSION_REFRESH_FAILED: "We couldn't refresh your session. Please try again.",
 };
@@ -257,6 +262,7 @@ const CLIENT_ERROR_CODES = new Set(['NETWORK_ERROR', 'ECONNABORTED', 'ERR_CANCEL
 const PUBLIC_BACKEND_MESSAGES = new Map<string, RegExp[]>([
     [CommonErrorCode.CONFLICT, [
         /^cannot reduce capacity below sold tickets count \(\d+\)$/,
+        /^cannot reduce capacity to \d+: \d+ confirmed ticket\(s\) and \d+ outstanding hold\(s\) require at least \d+ seat\(s\)$/,
         /^Cannot delete trip: dependent records exist \(e\.g\. holds\/stops\)\. Please cancel instead\.$/,
     ]],
     [CommonErrorCode.INVALID_INPUT, [

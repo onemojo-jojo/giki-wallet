@@ -25,7 +25,12 @@ func TestMapResponseCodeToStatus(t *testing.T) {
 		{name: "expired", code: "116", want: StatusFailed},
 		{name: "timeout", code: "134", want: StatusFailed},
 		{name: "cancelled", code: "410", want: StatusFailed},
-		{name: "card error range", code: "415", want: StatusFailed},
+		{name: "card not enrolled", code: "419", want: StatusFailed},
+		{name: "3D Secure failed", code: "415", want: StatusFailed},
+		{name: "temporary gateway issue", code: "407", want: StatusUnknown},
+		{name: "unlisted card code", code: "499", want: StatusUnknown},
+		{name: "malformed code", code: "4XX", want: StatusUnknown},
+		{name: "code with spaces", code: "4  ", want: StatusUnknown},
 		{name: "technical issue", code: "999", want: StatusFailed},
 		{name: "unknown", code: "777", want: StatusUnknown},
 		{name: "empty", code: "", want: StatusUnknown},
@@ -34,6 +39,24 @@ func TestMapResponseCodeToStatus(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, mapResponseCodeToStatus(tt.code))
+		})
+	}
+}
+
+func TestInquiryWithoutPaymentCodeKeepsItsEvidence(t *testing.T) {
+	for ppStatus, want := range map[string]struct {
+		status Status
+		code   string
+	}{
+		"Completed": {StatusSuccess, "121"},
+		"Pending":   {StatusPending, "157"},
+		"Failed":    {StatusFailed, "999"},
+		"Other":     {StatusUnknown, ""},
+	} {
+		t.Run(ppStatus, func(t *testing.T) {
+			resp := (&JazzCashClient{}).mapInquiryResponse(map[string]any{"pp_ResponseCode": "000", "pp_Status": ppStatus})
+			require.Equal(t, want.status, resp.Status)
+			require.Equal(t, want.code, resp.PaymentResponseCode)
 		})
 	}
 }

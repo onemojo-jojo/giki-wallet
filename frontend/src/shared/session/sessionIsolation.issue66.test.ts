@@ -864,6 +864,56 @@ describe('a tab that has not noticed an account switch in another tab', () => {
     });
 });
 
+describe('a top-up when the session ends', () => {
+    async function tabWithTopUp(status: 'confirming' | 'failed') {
+        const tab = await openTab();
+        const { useWalletModuleStore: wallet } = await import('@/client/modules/wallet/store');
+        await tab.signIn('A');
+        wallet.getState().setMobileNumber('03001234567');
+        wallet.setState({ status, txnRefNo: 'txn-of-A', balance: 500 });
+        return { tab, wallet, key: wallet.getState().formData.idempotency_key };
+    }
+
+    it('keeps an open payment and its key for the same user, but not their balance', async () => {
+        const { tab, wallet, key } = await tabWithTopUp('confirming');
+        tab.expireToken();
+        server.revokeRefreshToken(server.cookie);
+        await expect(tab.api.get('/wallet')).rejects.toBeDefined();
+        expect(tab.auth.getState().user).toBeNull();
+        expect(wallet.getState().balance).toBe(0);
+
+        await tab.signIn('A');
+
+        expect(wallet.getState()).toMatchObject({
+            status: 'confirming',
+            txnRefNo: 'txn-of-A',
+            formData: { idempotency_key: key, mobile_number: '03001234567' },
+        });
+    });
+
+    it.each([
+        ['after a sign-out', true],
+        ['directly', false],
+    ])('drops an open payment when another user signs in %s', async (_name, signsOutFirst) => {
+        const { tab, wallet, key } = await tabWithTopUp('confirming');
+        if (signsOutFirst) tab.signOut();
+        await tab.signIn('B');
+
+        expect(wallet.getState()).toMatchObject({ status: 'idle', txnRefNo: null, balance: 0 });
+        expect(wallet.getState().formData.mobile_number).toBe('');
+        expect(wallet.getState().formData.idempotency_key).not.toBe(key);
+    });
+
+    it('clears a finished payment as soon as the session ends', async () => {
+        const { tab, wallet, key } = await tabWithTopUp('failed');
+        tab.signOut();
+
+        expect(wallet.getState()).toMatchObject({ status: 'idle', txnRefNo: null });
+        expect(wallet.getState().formData.mobile_number).toBe('');
+        expect(wallet.getState().formData.idempotency_key).not.toBe(key);
+    });
+});
+
 describe('profile after a refresh', () => {
     const blankProfile = { id: '00000000-0000-0000-0000-000000000000', name: '', email: '', user_type: '' };
 

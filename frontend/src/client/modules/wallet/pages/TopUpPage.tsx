@@ -1,5 +1,5 @@
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import { Button } from '@/shared/components/ui/button';
@@ -11,7 +11,8 @@ import { getErrorMessage } from '@/lib/errors';
 import { TopUpRequest } from '../types';
 import JazzCashPayment from '../components/JazzCashPayment';
 import { JazzCashDownBanner } from '../components/JazzCashDownBanner';
-import { useWalletModuleStore } from '../store';
+import { useJazzCashDown } from '../hooks/useJazzCashDown';
+import { isPaymentInProgress, useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
 
@@ -38,6 +39,7 @@ const TopUpPage = () => {
         balance,
         fetchBalance,
         formData,
+        status,
         setAmount,
         setMobileNumber,
         setCnicLastSix,
@@ -45,13 +47,22 @@ const TopUpPage = () => {
         resetFormData
     } = useWalletModuleStore();
 
+    const { isJazzCashDown, refetch: refetchJazzCashDown } = useJazzCashDown();
+    // A payment that was already submitted stays on screen until it resolves.
+    const hasStartedPayment = formData.method === 'MWALLET' && status !== 'idle';
+
+    // A stale page can still submit; pick up the outage as soon as the backend refuses.
+    const handlePaymentFailure = useCallback(() => {
+        refetchJazzCashDown();
+    }, [refetchJazzCashDown]);
+
     useEffect(() => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Initialize form data on page load
+    // Initialize form data on page load, unless a payment still depends on it
     useEffect(() => {
-        resetFormData();
+        if (!isPaymentInProgress(useWalletModuleStore.getState().status)) resetFormData();
     }, [resetFormData]);
 
     // Scroll to top on page load (fixes mobile auto-scroll issue)
@@ -101,6 +112,7 @@ const TopUpPage = () => {
             console.error('Payment error:', error);
             const errorMessage = getErrorMessage(error);
             toast.error(errorMessage);
+            handlePaymentFailure();
         } finally {
             setIsLoading(false);
         }
@@ -115,17 +127,18 @@ const TopUpPage = () => {
                 <h1 className="text-xl font-bold text-gray-900">Top Up</h1>
             </div>
 
-            <JazzCashDownBanner />
+            {isJazzCashDown && <JazzCashDownBanner />}
 
-            <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
+            {(!isJazzCashDown || hasStartedPayment) && <div className="bg-white rounded-2xl p-4 md:p-6 border border-gray-200">
+                <fieldset disabled={isPaymentInProgress(status)} className="min-w-0">
                 {/* Payment Method Selection */}
-                <PaymentMethodSelector
+                {!isJazzCashDown && <PaymentMethodSelector
                     paymentMethod={formData.method === 'MWALLET' ? 'jazzcash' : 'card'}
                     onPaymentMethodChange={(method) => setMethod(method === 'jazzcash' ? 'MWALLET' : 'CARD')}
-                />
+                />}
 
                 {/* Simplified Form */}
-                <div className="space-y-3 mb-4">
+                {!isJazzCashDown && <div className="space-y-3 mb-4">
                     <Input
                         label="Amount (RS)"
                         type="number"
@@ -163,7 +176,8 @@ const TopUpPage = () => {
                             />
                         </>
                     )}
-                </div>
+                </div>}
+                </fieldset>
 
                 {/* Payment Content */}
                 {formData.method === 'MWALLET' ? (
@@ -173,6 +187,7 @@ const TopUpPage = () => {
                         cnicLast6={formData.cnic_last_six}
                         maxLimit={maxLimit}
                         currentBalance={balance}
+                        onFailure={handlePaymentFailure}
                     />
                 ) : (
                     <Button
@@ -183,7 +198,7 @@ const TopUpPage = () => {
                         {isLoading ? 'Processing...' : 'Proceed to Payment'}
                     </Button>
                 )}
-            </div>
+            </div>}
         </div>
     );
 };

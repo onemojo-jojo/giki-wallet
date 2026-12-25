@@ -17,6 +17,7 @@ type Querier interface {
 	// 4. TICKET CONFIRMATION (Finalizing)
 	// =============================================
 	ConfirmBookingWithDetails(ctx context.Context, arg ConfirmBookingWithDetailsParams) (ConfirmBookingWithDetailsRow, error)
+	CountHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error)
 	CreateBlankHold(ctx context.Context, arg CreateBlankHoldParams) (CreateBlankHoldRow, error)
 	CreateTrip(ctx context.Context, arg CreateTripParams) (uuid.UUID, error)
 	CreateTripStop(ctx context.Context, arg CreateTripStopParams) error

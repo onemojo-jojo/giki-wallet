@@ -14,6 +14,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/config"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment"
@@ -120,11 +121,22 @@ func main() {
 	feedbackService := feedback.NewService(pool)
 	feedbackHandler := feedback.NewHandler(feedbackService)
 
-	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler)
+	githubHandler := github.NewHandler(github.NewContributorCache(nil))
+
+	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler, githubHandler)
 	metrics := monitoring.New(pool)
+	metrics.Register(gateway.Collectors()...)
+	metrics.Register(payment.StateCollectors()...)
+	metrics.Register(transport.BookingCollectors()...)
+	go payment.RunStateMetrics(ctx, cfg.Database.DbURL)
+	go transport.RunBookingStateMetrics(ctx, cfg.Database.DbURL)
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
+	srv.Router.Get("/ready", monitoring.Readiness(pool))
+	if err := metrics.InitRoutes(srv.Router); err != nil {
+		log.Printf("Warning: error counters do not start at zero: %v", err)
+	}
 
 	allowedOrigins := []string{strings.TrimRight(cfg.Server.AppURL, "/")}
 	if os.Getenv("ENV") != "production" {

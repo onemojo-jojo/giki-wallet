@@ -20,12 +20,13 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
     onSuccess,
     onFailure,
     maxLimit,
-    currentBalance
+    currentBalance,
 }) => {
     // 1. Destructure the new props here
     const {
         status,
         timeLeft,
+        txnRefNo,
         errorMessage,
         initiatePayment,
         reset,
@@ -43,7 +44,9 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
             toast.success(`G-Bux ${amount.toLocaleString()} added to wallet!`);
             if (onSuccess) onSuccess();
         }
-        if (status === 'failed' && onFailure) onFailure(errorMessage || 'Unknown error');
+        if (status === 'failed') {
+            if (onFailure) onFailure(errorMessage || 'Unknown error');
+        }
     }, [status, onSuccess, onFailure, errorMessage, amount]);
 
     if (status === 'success') {
@@ -60,6 +63,37 @@ const JazzCashPayment: React.FC<JazzCashPaymentProps> = ({
                 >
                     Back to Home
                 </button>
+            </div>
+        );
+    }
+
+    if (status === 'confirming') {
+        return (
+            <div role="status" className="bg-white p-8 rounded-3xl shadow-2xl border border-yellow-100 max-w-sm mx-auto text-center animate-in fade-in">
+                <div className="w-20 h-20 bg-yellow-50 rounded-full flex items-center justify-center mx-auto mb-6">
+                    <Clock className="w-12 h-12 text-yellow-500 animate-pulse" />
+                </div>
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">Confirming Your Payment</h2>
+                <p className="text-gray-500 font-medium">
+                    We don't have a final result yet. Please do not pay again. If you approved the payment,
+                    your wallet will be credited once it is confirmed.
+                </p>
+                <p className="text-gray-400 text-sm mt-4">
+                    You can leave this page. If your balance has not changed after a while, contact support
+                    {txnRefNo ? ` with reference ${txnRefNo}` : ''}.
+                </p>
+            </div>
+        );
+    }
+
+    if (status === 'crediting') {
+        return (
+            <div role="status" className="bg-white p-8 rounded-3xl shadow-2xl border border-yellow-100 max-w-sm mx-auto text-center animate-in fade-in">
+                <div className="w-20 h-20 bg-yellow-50 rounded-full flex items-center justify-center mx-auto mb-6">
+                    <Clock className="w-12 h-12 text-yellow-500 animate-pulse" />
+                </div>
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">Payment Received</h2>
+                <p className="text-gray-500 font-medium">Your wallet will be credited shortly. Please do not pay again.</p>
             </div>
         );
     }

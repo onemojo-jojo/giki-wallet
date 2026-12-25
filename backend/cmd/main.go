@@ -14,11 +14,13 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/config"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/hash-walker/giki-wallet/internal/transport"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 	"github.com/hash-walker/giki-wallet/internal/user"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/hash-walker/giki-wallet/internal/worker"
@@ -96,16 +98,21 @@ func main() {
 	}
 
 	userService := user.NewService(pool, newWorker)
-	userHandler := user.NewHandler(userService, auditService)
+	turnstileHostnames := turnstile.ParseHostnames(cfg.Turnstile.AllowedHostnames)
+	turnstileVerifier := turnstile.NewCloudflareVerifier(turnstile.Config{
+		Secret:           cfg.Turnstile.Secret,
+		AllowedHostnames: turnstileHostnames,
+	})
+	userHandler := user.NewHandler(userService, auditService, turnstileVerifier)
 	authService := auth.NewService(pool, cfg.Secrets.JWTSecret, newWorker)
-	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath)
+	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath, turnstileVerifier)
 	auditHandler := audit.NewHandler(auditService)
 	walletService := wallet.NewService(pool, cfg.Secrets.LedgerSecret)
 	walletHandler := wallet.NewHandler(walletService)
 	paymentService := payment.NewService(pool, jazzCashClient, walletService, inquiryRateLimiter, configService, cfg.Server.AppURL, newWorker)
 	paymentHandler := payment.NewHandler(paymentService, walletService)
 	transportService := transport.NewService(pool, walletService, newWorker, loc)
-	transportHandler := transport.NewHandler(transportService, auditService)
+	transportHandler := transport.NewHandler(transportService, auditService, turnstileVerifier)
 
 	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)
@@ -114,11 +121,22 @@ func main() {
 	feedbackService := feedback.NewService(pool)
 	feedbackHandler := feedback.NewHandler(feedbackService)
 
-	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler)
+	githubHandler := github.NewHandler(github.NewContributorCache(nil))
+
+	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler, githubHandler)
 	metrics := monitoring.New(pool)
+	metrics.Register(gateway.Collectors()...)
+	metrics.Register(payment.StateCollectors()...)
+	metrics.Register(transport.BookingCollectors()...)
+	go payment.RunStateMetrics(ctx, cfg.Database.DbURL)
+	go transport.RunBookingStateMetrics(ctx, cfg.Database.DbURL)
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
+	srv.Router.Get("/ready", monitoring.Readiness(pool))
+	if err := metrics.InitRoutes(srv.Router); err != nil {
+		log.Printf("Warning: error counters do not start at zero: %v", err)
+	}
 
 	allowedOrigins := []string{strings.TrimRight(cfg.Server.AppURL, "/")}
 	if os.Getenv("ENV") != "production" {

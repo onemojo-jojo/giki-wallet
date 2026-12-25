@@ -1,5 +1,11 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { toast } from '@/lib/toast';
+import {
+    LoginTurnstile,
+    TURNSTILE_CONFIRM_BOOKING_ACTION,
+} from '@/shared/modules/auth/components/LoginTurnstile';
+import { useTurnstile } from '@/shared/modules/auth/hooks/useTurnstile';
 import { useTransportStore } from '../store';
 
 export default function BookingConfirmationPage() {
@@ -12,9 +18,15 @@ export default function BookingConfirmationPage() {
         loading
     } = useTransportStore();
 
+    const turnstile = useTurnstile();
     const [submitting, setSubmitting] = useState(false);
 
     const handleConfirm = async () => {
+        if (!turnstile.token) {
+            toast.error('Please complete the security check before confirming.');
+            return;
+        }
+
         setSubmitting(true);
         try {
             const confirmations = activeHolds.map(h => ({
@@ -23,9 +35,10 @@ export default function BookingConfirmationPage() {
                 passengerRelation: passengers[h.id]?.relation || 'SELF'
             }));
 
-            await confirmBooking(confirmations);
-            navigate('/transport/tickets');
-        } catch (e) {
+            await confirmBooking(confirmations, turnstile.token);
+            navigate('/tickets');
+        } catch {
+            turnstile.reset();
             setSubmitting(false);
         }
     };
@@ -80,9 +93,24 @@ export default function BookingConfirmationPage() {
                 ))}
             </div>
 
+            <div className="mt-6">
+                <LoginTurnstile
+                    key={turnstile.widgetKey}
+                    siteKey={turnstile.siteKey}
+                    action={TURNSTILE_CONFIRM_BOOKING_ACTION}
+                    unavailableMessage="Booking security verification is not configured. Contact support."
+                    onToken={turnstile.setToken}
+                    onExpired={() => turnstile.setToken(null)}
+                    onError={() => {
+                        turnstile.setToken(null);
+                        toast.error('Security verification failed to load. Please try again.');
+                    }}
+                />
+            </div>
+
             <button
                 onClick={handleConfirm}
-                disabled={submitting || loading}
+                disabled={submitting || loading || !turnstile.ready}
                 className="mt-6 w-full bg-blue-600 text-white py-3 rounded-lg hover:bg-blue-700 disabled:opacity-50"
             >
                 {submitting ? 'Confirming...' : 'Confirm Booking'}

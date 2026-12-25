@@ -1,0 +1,40 @@
+name: Outside site check
+
+# A backup for the hosted uptime monitor, not a replacement: GitHub can delay or skip
+# scheduled runs and disables them after 60 days without repository activity.
+# It does nothing until the repository variable PROBE_URL is set (monitoring/README.md).
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # to read the previous result
+
+concurrency:
+  group: site-probe
+
+jobs:
+  probe:
+    if: vars.PROBE_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # probe.py reads these two step names from the previous run, so rename them together.
+      - name: Check the site
+        id: check
+        env:
+          PROBE_URL: ${{ vars.PROBE_URL }}
+          RESULT_FILE: ${{ runner.temp }}/probe.json
+        run: python3 monitoring/probe/probe.py
+      - name: Tell Discord
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          RESULT_FILE: ${{ runner.temp }}/probe.json
+        run: python3 monitoring/probe/probe.py notify

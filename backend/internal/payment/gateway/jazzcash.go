@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -103,6 +104,17 @@ func NewJazzCashClient(
 // =============================================================================
 
 func (c *JazzCashClient) SubmitMWallet(ctx context.Context, req MWalletInitiateRequest) (*MWalletInitiateResponse, error) {
+	start := time.Now()
+	resp, err := c.submitMWallet(ctx, req)
+	if err != nil {
+		recordRequest(operationMWallet, start, errorResult(err))
+		return nil, err
+	}
+	recordRequest(operationMWallet, start, codeResult(resp.ResponseCode, resp.Status))
+	return resp, nil
+}
+
+func (c *JazzCashClient) submitMWallet(ctx context.Context, req MWalletInitiateRequest) (*MWalletInitiateResponse, error) {
 	fields := c.buildMWalletFields(req)
 
 	// find the secure hash
@@ -122,7 +134,9 @@ func (c *JazzCashClient) SubmitMWallet(ctx context.Context, req MWalletInitiateR
 
 	// create a https post request
 	fullURL := strings.TrimSuffix(c.baseURL, "/") + "/" + strings.TrimPrefix(c.walletPaymentURL, "/")
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", fullURL, bytes.NewBuffer(jsonBody))
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, "POST", fullURL, bytes.NewBuffer(jsonBody))
 
 	if err != nil {
 		return nil, commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("failed to create http request: %w", err))
@@ -135,27 +149,35 @@ func (c *JazzCashClient) SubmitMWallet(ctx context.Context, req MWalletInitiateR
 	resp, err := c.httpClient.Do(httpReq)
 
 	if err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, err)
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{err, resultNetwork})
 	}
 	defer resp.Body.Close()
+	diagnostics := newResponseDiagnostics("MWallet", resp, cancel)
 
 	// check http status
 	if resp.StatusCode != http.StatusOK {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry API returned status %d", resp.StatusCode))
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("inquiry API returned status %d", resp.StatusCode), resultHTTPError})
 	}
 
 	// parse json resp
 
 	var responseMap map[string]any
 
-	if err := json.NewDecoder(resp.Body).Decode(&responseMap); err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("failed to decode response: %w", err))
+	if err := json.NewDecoder(diagnostics.body()).Decode(&responseMap); err != nil {
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrInternal, failure{fmt.Errorf("failed to decode response: %w", err), resultBadResponse})
 	}
 
 	// verify response hash
 
+	if _, hasHash := responseMap[FieldSecureHash]; !hasHash {
+		// Accepted for compatibility by verifyResponseHash, but worth recording.
+		diagnostics.logAccepted()
+	}
 	if err := c.verifyResponseHash(responseMap); err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("MWallet response hash verification failed: %w", err))
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("MWallet response hash verification failed: %w", err), resultInvalidHash})
 	}
 
 	return c.mapMWalletResponse(responseMap), nil
@@ -188,17 +210,36 @@ func (c *JazzCashClient) ParseAndVerifyCardCallback(ctx context.Context, rForm m
 
 	// verify response hash
 
-	if _, hasHash := responseMap[FieldSecureHash]; hasHash {
+	callback := c.mapCardResponse(responseMap)
+	// The callback URL is public, so anyone can send these results.
+	result := codeResult(callback.ResponseCode, callback.Status)
+	if _, hasHash := responseMap[FieldSecureHash]; !hasHash {
+		result = resultMissingHash
+	} else {
 		if err := c.verifyResponseHash(responseMap); err != nil {
+			result = resultInvalidHash
 			log.Printf("[jazzcash] card callback hash mismatch; confirming transaction with status inquiry: %v", err)
 		}
 	}
 
-	return c.mapCardResponse(responseMap), nil
+	requestsTotal.WithLabelValues(operationCallback, result).Inc()
+
+	return callback, nil
 
 }
 
 func (c *JazzCashClient) Inquiry(ctx context.Context, req InquiryRequest) (*InquiryResponse, error) {
+	start := time.Now()
+	resp, err := c.inquiry(ctx, req)
+	if err != nil {
+		recordRequest(operationInquiry, start, errorResult(err))
+		return nil, err
+	}
+	recordRequest(operationInquiry, start, inquiryResult(resp))
+	return resp, nil
+}
+
+func (c *JazzCashClient) inquiry(ctx context.Context, req InquiryRequest) (*InquiryResponse, error) {
 	fields := c.buildInquiryFields(req.TxnRefNo)
 
 	secureHash, err := c.JazzcashSecureHash(fields)
@@ -217,7 +258,9 @@ func (c *JazzCashClient) Inquiry(ctx context.Context, req InquiryRequest) (*Inqu
 
 	// create a https post request
 	fullURL := strings.TrimSuffix(c.baseURL, "/") + "/" + strings.TrimPrefix(c.statusInquiryURL, "/")
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", fullURL, bytes.NewBuffer(jsonBody))
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, "POST", fullURL, bytes.NewBuffer(jsonBody))
 
 	if err != nil {
 		return nil, commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("failed to create inquiry http request: %w", err))
@@ -230,38 +273,43 @@ func (c *JazzCashClient) Inquiry(ctx context.Context, req InquiryRequest) (*Inqu
 	resp, err := c.httpClient.Do(httpReq)
 
 	if err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, err)
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{err, resultNetwork})
 	}
 	defer resp.Body.Close()
+	diagnostics := newResponseDiagnostics("Inquiry", resp, cancel)
 
 	// check http status
 	if resp.StatusCode != http.StatusOK {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry API returned status %d", resp.StatusCode))
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("inquiry API returned status %d", resp.StatusCode), resultHTTPError})
 	}
 
 	// parse json resp
 
 	var responseMap map[string]any
 
-	if err := json.NewDecoder(resp.Body).Decode(&responseMap); err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrInternal, fmt.Errorf("failed to decode response: %w", err))
+	if err := json.NewDecoder(diagnostics.body()).Decode(&responseMap); err != nil {
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrInternal, failure{fmt.Errorf("failed to decode response: %w", err), resultBadResponse})
 	}
 
 	if hash, ok := responseMap[FieldSecureHash].(string); !ok || strings.TrimSpace(hash) == "" {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response is missing secure hash"))
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("inquiry response is missing secure hash"), resultMissingHash})
 	}
 
 	// verify response hash
 
 	if err := c.verifyResponseHash(responseMap); err != nil {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response hash verification failed: %w", err))
+		diagnostics.logFailure()
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("inquiry response hash verification failed: %w", err), resultInvalidHash})
 	}
 
 	if txnRefNo, ok := responseMap[FieldTxnRefNo].(string); ok && txnRefNo != req.TxnRefNo {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response transaction reference mismatch"))
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("inquiry response transaction reference mismatch"), resultMismatch})
 	}
 	if merchantID, ok := responseMap[FieldMerchantID].(string); ok && merchantID != c.merchantID {
-		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, fmt.Errorf("inquiry response merchant mismatch"))
+		return nil, commonerrors.Wrap(commonerrors.ErrExternalService, failure{fmt.Errorf("inquiry response merchant mismatch"), resultMismatch})
 	}
 
 	// 11. Map response to InquiryResponse struct
@@ -438,6 +486,21 @@ func (c *JazzCashClient) buildInquiryFields(txnRefNo string) JazzCashFields {
 // HELPERS - Response mappers
 // =============================================================================
 
+// IsDefinitiveFailureResponseCode reports whether JazzCash confirmed that the payment failed.
+// Codes are listed one by one: an unlisted or malformed code is not evidence of a failure,
+// so the payment stays recoverable.
+func IsDefinitiveFailureResponseCode(responseCode string) bool {
+	return slices.Contains(definitiveFailureCodes, responseCode)
+}
+
+var definitiveFailureCodes = []string{
+	"001", "002", "003", "004", "024",
+	"101", "102", "105", "110", "111", "112", "115", "116", "118",
+	"127", "134", "199", "999",
+	// Card failures. 407 is left out: it reports a temporary gateway problem.
+	"404", "405", "410", "412", "415", "416", "419", "424",
+}
+
 // mapResponseCodeToStatus maps JazzCash response code to Status enum
 
 func mapResponseCodeToStatus(responseCode string) Status {
@@ -447,11 +510,7 @@ func mapResponseCodeToStatus(responseCode string) Status {
 		return StatusSuccess
 	}
 
-	// Common failure codes (map the ones that are explicitly "Failed" in docs)
-	switch responseCode {
-	case "001", "002", "003", "004", "024",
-		"101", "102", "105", "110", "111", "112", "115", "116", "118",
-		"127", "134", "199", "410", "412", "999":
+	if IsDefinitiveFailureResponseCode(responseCode) {
 		return StatusFailed
 	}
 
@@ -461,14 +520,9 @@ func mapResponseCodeToStatus(responseCode string) Status {
 		return StatusPending
 	}
 
-	// 4xx range - typically failed transactions
-	if len(responseCode) == 3 && responseCode[0] == '4' {
-		return StatusFailed
-	}
-
-	// Default: unknown (log for debugging)
+	// Default: unknown (log the event, never the remote-provided value)
 	if responseCode != "" {
-		log.Printf("[jazzcash] unmapped response code %q", responseCode)
+		log.Printf("[jazzcash] received an unmapped response code")
 	}
 	return StatusUnknown
 }
@@ -498,9 +552,9 @@ func (c *JazzCashClient) mapInquiryResponse(responseMap map[string]any) InquiryR
 			}
 		}
 
-		if statusCode == "" {
-			statusCode = ""
-		}
+		// Keep the code the status was derived from. pp_ResponseCode only describes the
+		// inquiry call, so it is no evidence about the payment.
+		resp.PaymentResponseCode = statusCode
 	}
 
 	// Map to status

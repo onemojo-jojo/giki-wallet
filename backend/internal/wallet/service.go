@@ -195,6 +195,30 @@ func (s *Service) RefundTicket(ctx context.Context, tx pgx.Tx, userID uuid.UUID,
 	return s.ExecuteTransaction(ctx, tx, transportWalletID, userWallet.ID, amount, "REFUND", referenceID, description)
 }
 
+// HasJazzCashDeposit reports whether a JAZZCASH_DEPOSIT transaction header exists for a payment ref.
+func (s *Service) HasJazzCashDeposit(ctx context.Context, paymentTxnRefNo string) (bool, error) {
+	return hasJazzCashDeposit(ctx, s.q, paymentTxnRefNo)
+}
+
+// HasJazzCashDepositInTx is HasJazzCashDeposit on the caller's transaction.
+func (s *Service) HasJazzCashDepositInTx(ctx context.Context, tx pgx.Tx, paymentTxnRefNo string) (bool, error) {
+	return hasJazzCashDeposit(ctx, s.q.WithTx(tx), paymentTxnRefNo)
+}
+
+func hasJazzCashDeposit(ctx context.Context, q *wallet.Queries, paymentTxnRefNo string) (bool, error) {
+	_, err := q.GetTransactionHeaderByTypeAndRef(ctx, wallet.GetTransactionHeaderByTypeAndRefParams{
+		Type:        "JAZZCASH_DEPOSIT",
+		ReferenceID: paymentTxnRefNo,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, commonerrors.Wrap(ErrDatabase, err)
+	}
+	return true, nil
+}
+
 // VerifyBookingDebitExists checks that a TRANSPORT_BOOKING transaction exists for the given ticket ID.
 // This is a safety check before issuing refunds to prevent crediting money that was never debited.
 func (s *Service) VerifyBookingDebitExists(ctx context.Context, ticketID string) (bool, error) {
@@ -210,6 +234,7 @@ func (s *Service) VerifyBookingDebitExists(ctx context.Context, ticketID string)
 	}
 	return true, nil
 }
+
 // VerifyRefundExists checks that a REFUND transaction already exists for the given ticket ID.
 // Used during reconciliation to prevent issuing duplicate refunds.
 func (s *Service) VerifyRefundExists(ctx context.Context, ticketID string) (bool, error) {

@@ -15,6 +15,7 @@ vi.mock("../api", () => ({
     getHistory: vi.fn(),
     topUp: vi.fn(),
     getTransactionStatus: vi.fn(),
+    getTransactionStatusByKey: vi.fn(),
 }))
 
 const mockBanner = (banner: () => Promise<unknown>) => {
@@ -166,13 +167,21 @@ describe("TopUpPage JazzCash banner", () => {
             expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
         })
 
-        it("still times out a top-up that was never paid", async () => {
+        it("keeps confirming, without asking for another payment, when the approval window ends", async () => {
             vi.mocked(topUp).mockResolvedValue(pending)
             vi.mocked(getTransactionStatus).mockResolvedValue(pending)
             await submit()
 
-            await advance(181_000)
-            expect(screen.getByText("Payment timed out. Please try again.")).toBeInTheDocument()
+            await advance(1_000)
+            expect(screen.getByText("Waiting for Approval...")).toBeInTheDocument()
+            vi.setSystemTime(Date.now() + 180_000)
+            await advance(1_000)
+            expect(screen.getByText("Confirming Your Payment")).toBeInTheDocument()
+            expect(screen.queryByRole("button", { name: "Try Again" })).not.toBeInTheDocument()
+
+            vi.mocked(getTransactionStatus).mockResolvedValue({ ...pending, status: "FAILED", message: "Declined" })
+            await advance(10_000)
+            expect(screen.getByText("Declined")).toBeInTheDocument()
             expect(screen.getByRole("button", { name: "Try Again" })).toBeInTheDocument()
         })
     })

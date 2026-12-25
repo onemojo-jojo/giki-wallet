@@ -501,6 +501,25 @@ func (s *Service) initiateCardPayment(
 	return html, nil
 }
 
+// GetTransactionStatusByKey checks the caller's own top-up by its idempotency key. It never
+// submits a payment, so it is safe to call when it is unclear whether the top-up arrived.
+func (s *Service) GetTransactionStatusByKey(ctx context.Context, key uuid.UUID) (*TopUpResult, error) {
+	userID, ok := auth.GetUserIDFromContext(ctx)
+	if !ok {
+		return nil, ErrUserIDNotFound
+	}
+
+	txn, err := s.q.GetByIdempotencyKey(ctx, key)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && txn.UserID != userID) {
+		return nil, ErrTransactionNotFound
+	}
+	if err != nil {
+		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+	}
+
+	return s.checkTransactionStatus(ctx, txn)
+}
+
 func (s *Service) GetTransactionStatus(ctx context.Context, txnRefNo string) (*TopUpResult, error) {
 	txn, err := s.q.GetTransactionByTxnRefNo(ctx, txnRefNo)
 	if err != nil {

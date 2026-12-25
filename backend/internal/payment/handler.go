@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/auth"
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
@@ -134,6 +135,25 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 	} else {
 		http.Redirect(w, r, h.pService.AppURL+"/payment/pending?txn="+result.TxnRefNo, http.StatusSeeOther)
 	}
+}
+
+// CheckStatusByKey looks up a top-up whose first response never reached the client.
+func (h *Handler) CheckStatusByKey(w http.ResponseWriter, r *http.Request) {
+	requestID := middleware.GetRequestID(r.Context())
+
+	key, err := uuid.Parse(chi.URLParam(r, "idempotencyKey"))
+	if err != nil {
+		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidInput, err), requestID)
+		return
+	}
+
+	result, err := h.pService.GetTransactionStatusByKey(r.Context(), key)
+	if err != nil {
+		middleware.HandleError(w, err, requestID)
+		return
+	}
+
+	common.ResponseWithJSON(w, http.StatusOK, result, requestID)
 }
 
 func (h *Handler) CheckStatus(w http.ResponseWriter, r *http.Request) {

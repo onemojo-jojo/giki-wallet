@@ -119,6 +119,114 @@ Hold, confirm or cancel requests return 5xx. Full trips and validation errors ar
 
 **Possible false alarm:** Three unrelated errors in five minutes.
 
+## BookingSystemFailures
+
+**Owner:** Backend
+
+Students are trying to book and the system is failing them. In Prometheus, `sum by (operation, result) (increase(giki_booking_operations_total[15m]))` shows which fault it is.
+
+1. `pool_timeout` or `gave_up`: requests cannot get a database connection. Follow [DatabasePoolExhausted](#databasepoolexhausted). Do not just raise the pool size.
+2. `db_error`: check the PostgreSQL alerts, then the backend logs.
+3. `dependency_error`: the backend cannot reach Cloudflare Turnstile, or Cloudflare refuses our secret. Check Cloudflare's status page and outgoing internet access.
+4. `internal`: read the backend logs. A new error code that nobody has classified also counts here, and so does a missing quota rule.
+5. Before telling students to try again, check a few of them in the admin panel: a confirmation can succeed although its answer was lost.
+
+**Recovered when:** Under 20% of requests fail for five minutes.
+
+**Possible false alarm:** Five failures at a quiet time, when 20% is only a few requests.
+
+## BookingRequestsStalled
+
+**Owner:** Backend
+
+Requests are waiting and have not failed yet. Browsers give up after 60 seconds, so this comes before the error alerts.
+
+1. Compare `giki_backend_db_pool_connections{state="acquired"}` with `giki_backend_db_pool_max_connections`. If they are equal, follow [DatabasePoolExhausted](#databasepoolexhausted).
+2. If the pool has room, look for a lock: `SELECT pid, wait_event_type, now() - xact_start AS age, left(query, 80) FROM pg_stat_activity WHERE state <> 'idle' ORDER BY age DESC LIMIT 20;`
+3. Save that output before restarting the backend. A restart clears the wait and the evidence.
+
+**Recovered when:** Fewer than five requests have waited for over 15 seconds.
+
+**Possible false alarm:** One user whose many requests wait for the same lock.
+
+## BookingCaptchaRejecting
+
+**Owner:** Backend
+
+Turnstile answers, but rejects the students. `BookingSystemFailures` covers Turnstile being unreachable.
+
+1. Did a deployment or a Cloudflare change come just before? Compare the site key, the secret and `TURNSTILE_HOSTNAMES`. Do not paste the secret anywhere.
+2. Try a booking in a browser. If the check does not appear, the frontend was probably built without its site key.
+3. In the audit log, see whether the failures come from many users or from one, which could be a bot.
+
+**Recovered when:** Under half of the attempts are rejected.
+
+**Possible false alarm:** One user or bot that keeps sending requests without a valid check.
+
+## BookingsNotCompleting
+
+**Owner:** Backend
+
+Students get seats but nobody finishes, so something between the hold and the confirmation is broken.
+
+1. `sum by (result) (increase(giki_booking_operations_total{operation="confirm"}[30m]))` shows why confirmations fail.
+2. If there are almost no confirm requests, the fault is in the frontend. Try a booking and read the browser console.
+3. `hold_expired` for everyone suggests a slow page or a wrong server clock.
+4. `insufficient_funds` for everyone suggests that top-ups are failing. Check the payment alerts.
+
+**Recovered when:** One booking is confirmed.
+
+**Possible false alarm:** Fifteen holds at a quiet time that students really abandoned.
+
+## ExpiredHoldsNotReleased
+
+**Owner:** Backend
+
+Seats stay blocked and trips look full although nobody is booking them.
+
+1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep cleanup-hold` shows the failures.
+2. If there are none, the cleanup may be stuck on a database lock or may have stopped. Check for long transactions as in [BookingRequestsStalled](#bookingrequestsstalled).
+3. Do not delete holds by hand: the seat count would then be wrong.
+
+**Recovered when:** No hold has been expired for more than 10 minutes.
+
+**Possible false alarm:** A very large number of holds expiring together. The cleanup releases 50 every 30 seconds.
+
+## SeatCountMismatch
+
+**Owner:** Backend and Transport
+
+`giki_booking_seat_mismatch_trips` shows the kind. `too_many_free` could sell more seats than the bus has. `too_few_free` hides seats that could be sold.
+
+1. Find the trips (read-only):
+   ```sql
+   SELECT t.id, t.departure_time, t.total_capacity, t.available_seats,
+          (SELECT count(*) FROM giki_transport.tickets k WHERE k.trip_id = t.id AND k.status = 'CONFIRMED') AS tickets,
+          (SELECT count(*) FROM giki_transport.trip_holds h WHERE h.trip_id = t.id) AS holds
+   FROM giki_transport.trip t
+   WHERE t.departure_time > NOW() AND t.manual_status IS DISTINCT FROM 'CANCELLED';
+   ```
+2. For `too_many_free`, tell Transport before the bus fills up.
+3. A trip that was cancelled and then opened again shows up here, because cancelling does not return its seats.
+4. Find the cause before correcting a trip. Saving the trip with the same capacity in the admin panel recalculates its free seats.
+
+**Recovered when:** Every upcoming trip adds up.
+
+**Possible false alarm:** None known. Old mismatches show up when this is first installed.
+
+## BookingMetricsStale
+
+**Owner:** Backend
+
+The backend reads seat counts and holds once a minute for monitoring, and that has stopped working. Bookings are not affected.
+
+1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep 'BOOKING METRICS'` gives the reason.
+2. A statement timeout means that the query became too slow or something locks the trip tables.
+
+**Recovered when:** `giki_booking_state_refresh_timestamp_seconds` is under two minutes old.
+
+**Possible false alarm:** None known.
+
 ## PaymentCredentialsRejected
 
 **Owner:** Backend, with Finance

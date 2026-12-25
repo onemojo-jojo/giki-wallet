@@ -106,9 +106,18 @@ The backend serves these at `/metrics`, which nginx does not publish. Labels com
 | `giki_payment_last_success_timestamp_seconds`, `giki_payment_users_since_last_success` | When a top-up last worked, and how many students have tried since |
 | `giki_payment_pending`, `giki_payment_polling_locks_abandoned` | Top-ups without a result |
 | `giki_payment_uncredited`, `giki_payment_credited_not_success` | Payments and wallet deposits that disagree |
+| `giki_booking_operations_total` | Hold, confirm, cancel and release requests by result, from a fixed list |
+| `giki_booking_operation_duration_seconds` | How long booking requests took |
+| `giki_booking_in_progress`, `giki_booking_slow_in_progress` | Booking requests running now, and those running for over 15 seconds |
+| `giki_booking_expired_holds`, `giki_booking_expired_hold_oldest_seconds` | Expired holds that still block seats |
+| `giki_booking_seat_mismatch_trips` | Upcoming trips whose free seats do not add up |
 | `go_*`, `process_*` | Go runtime, memory, open files and start time |
 
-The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. They show our own records: a payment that is not SUCCESS here may still have been charged. Only JazzCash's settlement report can prove otherwise.
+The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. The seat and hold metrics work the same way.
+
+Payment metrics show our own records: a payment that is not SUCCESS here may still have been charged. Only JazzCash's settlement report can prove otherwise.
+
+Booking results that mean a system fault are `gave_up` (the student left after waiting 15 seconds or more), `dependency_error`, `pool_timeout`, `db_error` and `internal`. All other results are ordinary rejections and do not count as failures. `classifyBooking` in `backend/internal/transport/booking_metrics.go` decides, and counts any error code it does not know as `internal`.
 
 New metrics must not use labels taken from users, payments, raw paths or gateway messages.
 

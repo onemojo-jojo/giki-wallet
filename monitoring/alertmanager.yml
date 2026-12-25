@@ -23,7 +23,7 @@ inhibit_rules:
   - source_matchers: [alertname="BackendDown"]
     target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*"]
   - source_matchers: [alertname="PostgreSQLDown"]
-    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*|ExpiredHoldsNotReleased|JobsNotProcessed|JobMetricsStale|PostgreSQLConnectionPressure|PaymentMetricsStale"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*|ExpiredHoldsNotReleased|JobsNotProcessed|JobMetricsStale|PostgreSQLConnectionPressure|PaymentMetricsStale|PaymentSweepStopped|TripStatusNotUpdating|CleanupOverdue"]
   - source_matchers: [alertname="DatabasePoolExhausted"]
     target_matchers: [alertname=~"BackendNotReady|DatabaseConnectionPressure|DatabasePoolWaiting"]
   - source_matchers: [alertname="FrontendUnavailable"]

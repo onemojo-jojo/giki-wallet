@@ -1621,5 +1621,109 @@ tests:
           - exp_labels: {severity: "warning", component: "worker", job: "giki-backend", instance: "backend:8080"}
             exp_annotations:
               summary: "Job monitoring has stopped updating"
-              description: "The job queue has not been read for over 10 minutes, so stopped workers and failing emails would go unnoticed."
+              description: "The job queue has not been read for over 10 minutes, so stopped workers, failing emails and stopped scheduled tasks would go unnoticed."
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobmetricsstale"
+  - name: "A stopped payment sweep fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="payment_sweep"}'
+        values: '0+15x100 0x40'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="open_trips"}'
+        values: '0x140'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: PaymentSweepStopped
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: PaymentSweepStopped
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "worker"}
+            exp_annotations:
+              summary: "Unfinished payments are not being rechecked"
+              description: "A top-up without a result has waited over 15 minutes for its next check, which is normally created within 3 minutes. Customers may have paid without getting their balance."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsweepstopped"
+      - eval_time: 21m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: PaymentSweepStopped
+        exp_alerts: []
+  - name: "Trips that stay unopened fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="open_trips"}'
+        values: '0+15x70 0x40'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="close_trips"}'
+        values: '0x110'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: TripStatusNotUpdating
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "Trips are not being opened or closed on time"
+              description: "A trip should have been marked open or closed over 10 minutes ago. The same timer runs the payment rechecks and the clean-up, so check those too."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tripstatusnotupdating"
+      - eval_time: 20m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+  - name: "A stopped clean-up fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_access_tokens"}'
+        values: '21000+15x80 0x40'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_jobs"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: CleanupOverdue
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: CleanupOverdue
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "Old data is not being deleted"
+              description: "Expired tokens or finished jobs should have been deleted over 6 hours ago. The clean-up normally runs every hour."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#cleanupoverdue"
+      - eval_time: 22m
+        alertname: CleanupOverdue
+        exp_alerts: []
+  - name: "Scheduled tasks between their normal runs are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="payment_sweep"}'
+        values: '180x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="open_trips"}'
+        values: '60x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="close_trips"}'
+        values: '60x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_access_tokens"}'
+        values: '3600x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_jobs"}'
+        values: '3600x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentSweepStopped
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CleanupOverdue
+        exp_alerts: []
+  - name: "A trip edited into the past is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="close_trips"}'
+        values: '0x20 7200x6 0x60'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []

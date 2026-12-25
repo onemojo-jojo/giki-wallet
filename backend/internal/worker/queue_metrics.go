@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
@@ -38,9 +39,9 @@ var (
 	})
 )
 
-// QueueCollectors returns the job queue metrics for registration.
+// QueueCollectors returns the job queue and scheduled task metrics for registration.
 func QueueCollectors() []prometheus.Collector {
-	return []prometheus.Collector{queueDue, queueOldestDue, queueRetrying, queueProcessing, queueFinished, queueRefreshed}
+	return []prometheus.Collector{queueDue, queueOldestDue, queueRetrying, queueProcessing, queueFinished, taskOverdue, queueRefreshed}
 }
 
 // RunQueueMetrics refreshes the metrics every minute until ctx ends.
@@ -139,6 +140,9 @@ func refreshQueueState(ctx context.Context, tx pgx.Tx) error {
 		queueProcessing.WithLabelValues(jobType, "over_24h").Set(s.stuckOverDay)
 		queueFinished.WithLabelValues(jobType, "completed").Set(s.completedLast15Minutes)
 		queueFinished.WithLabelValues(jobType, "failed").Set(s.failedLast15Minutes)
+	}
+	if err := refreshOverdueTasks(ctx, tx); err != nil {
+		return fmt.Errorf("overdue tasks: %w", err)
 	}
 	queueRefreshed.SetToCurrentTime()
 	return nil

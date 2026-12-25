@@ -297,6 +297,49 @@ The job was running when the backend stopped, so its result was never saved.
 
 **Possible false alarm:** None known.
 
+## PaymentSweepStopped
+
+**Owner:** Backend
+
+Every 3 minutes a sweep queues a recheck for each top-up without a result. This is how a payment that JazzCash confirms late still reaches the wallet.
+
+1. `giki_scheduled_task_overdue_seconds` shows every scheduled task. If trips are overdue too, the shared timer has stopped. Save the backend logs, then restart the backend.
+2. If only the sweep is overdue, it keeps failing: `docker logs --since 1h giki_wallet_backend 2>&1 | grep -i reconciliation`.
+3. If [JobsNotProcessed](#jobsnotprocessed) or a payment alert is firing, start there.
+4. Do not mark payments as failed or successful by hand. Our records cannot prove that a customer was not charged.
+
+**Recovered when:** Every unfinished payment has a recheck queued or was checked recently.
+
+**Possible false alarm:** The first minutes after the backend was down for a while.
+
+## TripStatusNotUpdating
+
+**Owner:** Backend
+
+A timer opens and closes trips once a minute. Booking itself compares the times directly, so students can usually still book, but the stored status is wrong.
+
+1. In `giki_scheduled_task_overdue_seconds`, check `payment_sweep` as well. If it is also growing, follow [PaymentSweepStopped](#paymentsweepstopped): that is more urgent.
+2. `docker logs --since 1h giki_wallet_backend 2>&1 | grep -iE 'opening trips|closing trips'` shows failures.
+3. If there are none, the timer has stopped or waits for a lock on the trip table. Save the logs, then restart the backend.
+
+**Recovered when:** Every trip has the status that its times call for.
+
+**Possible false alarm:** None known.
+
+## CleanupOverdue
+
+**Owner:** Backend
+
+Not urgent, but expired tokens and old job contents should not stay in the database.
+
+1. `giki_scheduled_task_overdue_seconds{task=~"prune_.*"}` shows which clean-up is late.
+2. `docker logs --since 6h giki_wallet_backend 2>&1 | grep -i pruning` shows failures.
+3. The clean-up first runs an hour after a start. Frequent restarts or a [restart loop](#backenddown) keep postponing it.
+
+**Recovered when:** The next hourly clean-up succeeds.
+
+**Possible false alarm:** Many deployments in a row, less than an hour apart.
+
 ## JobMetricsStale
 
 **Owner:** Backend

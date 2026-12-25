@@ -1,0 +1,123 @@
+name: Wallet regression checks
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+  schedule:
+    - cron: '0 21 * * *' # 02:00 Asia/Karachi on the default branch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wallet-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: wallet_test
+          POSTGRES_PASSWORD: disposable
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d wallet_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      TEST_DATABASE_URL: postgres://postgres:disposable@127.0.0.1:5432/wallet_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Migrate disposable PostgreSQL
+        run: |
+          go install -tags 'no_clickhouse no_mssql no_mysql no_sqlite3 no_libsql no_vertica no_ydb' github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir sql/schema postgres "$TEST_DATABASE_URL" up
+      - name: Check duplicate deposits and ledger retention
+        run: |
+          psql "$TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          SET LOCAL search_path TO giki_wallet, public;
+          DO $$
+          DECLARE
+            ref text := gen_random_uuid()::text;
+            tx uuid;
+            wallet uuid;
+          BEGIN
+            INSERT INTO transactions(type, reference_id) VALUES ('DEPOSIT', ref) RETURNING id INTO tx;
+            BEGIN
+              INSERT INTO transactions(type, reference_id) VALUES ('DEPOSIT', ref);
+              RAISE EXCEPTION 'A duplicate deposit reference was accepted';
+            EXCEPTION WHEN unique_violation THEN NULL;
+            END;
+            INSERT INTO wallets(name) VALUES ('CI fixture') RETURNING id INTO wallet;
+            INSERT INTO ledger(wallet_id, amount, balance_after, transaction_id, row_hash)
+              VALUES (wallet, 100, 100, tx, 'fixture');
+            BEGIN
+              DELETE FROM transactions WHERE id = tx;
+              RAISE EXCEPTION 'A transaction with ledger entries was deleted';
+            EXCEPTION WHEN foreign_key_violation THEN NULL;
+            END;
+          END $$;
+          ROLLBACK;
+          SQL
+      - run: go build ./...
+      - run: go vet ./...
+      - name: Run tests and verify critical cases ran
+        shell: bash
+        run: |
+          go test -p 1 -count=1 -timeout 5m -v ./... | tee "$RUNNER_TEMP/wallet-tests.log"
+          for test in TestInquiryRequiresMatchingSignedSuccess TestInquiryRejectsMismatchedTransactionReference TestHoldSeatsDoesNotNeedSecondPoolConnection TestReadinessFollowsPoolAvailability TestPaymentStateFromDatabase TestBookingStateFromDatabase TestJobQueueStateFromDatabase; do
+            grep -F -- "--- PASS: $test (" "$RUNNER_TEMP/wallet-tests.log"
+          done
+
+  frontend:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - name: Verify registration parsing and run shared tests when available
+        run: |
+          node --experimental-strip-types --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import { extractStudentRegIdFromEmail as parse } from './src/shared/modules/auth/utils.ts'
+          assert.equal(parse(' U00123@GIKI.EDU.PK '), '00123')
+          assert.equal(parse('u00123@giki.edu.pk.example.org'), null)
+          JS
+          if node -e "process.exit(require('./package.json').scripts.test ? 0 : 1)"; then
+            npm test
+          else
+            echo "::notice::No shared frontend test script yet. Only the smoke test ran."
+          fi
+      - name: Reject a Turnstile deploy that can publish the backend alone
+        run: node scripts/assert-turnstile-deploy-gate.mjs
+      - name: Lint (diagnostic until the baseline is clean)
+        continue-on-error: true
+        run: npm run lint
+      - name: Build (diagnostic until the baseline is clean)
+        if: always()
+        continue-on-error: true
+        run: npm run build

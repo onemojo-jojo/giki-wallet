@@ -5,10 +5,7 @@ RETURNING id;
 
 -- name: FetchNextJob :one
 UPDATE giki_wallet.jobs
-SET status = 'PROCESSING',
-    updated_at = NOW(),
-    locked_by = $1,
-    locked_until = NOW() + INTERVAL '2 minutes'
+SET status = 'PROCESSING', updated_at = NOW()
 WHERE id = (
     SELECT id
     FROM giki_wallet.jobs
@@ -19,63 +16,22 @@ WHERE id = (
 )
 RETURNING *;
 
--- name: RenewJobLease :execrows
+-- name: CompleteJob :exec
 UPDATE giki_wallet.jobs
-SET locked_until = NOW() + INTERVAL '2 minutes',
-    updated_at = NOW()
-WHERE id = $1
-  AND locked_by = $2
-  AND status = 'PROCESSING'
-  AND (locked_until IS NULL OR locked_until >= NOW());
+SET status = 'COMPLETED', updated_at = NOW()
+WHERE id = $1;
 
--- name: ReclaimStaleProcessingJobs :many
-UPDATE giki_wallet.jobs
-SET status = 'PENDING',
-    locked_by = NULL,
-    locked_until = NULL,
-    updated_at = NOW()
-WHERE status = 'PROCESSING'
-  AND (
-    (locked_until IS NOT NULL AND locked_until < NOW())
-    OR (locked_until IS NULL AND updated_at < NOW() - INTERVAL '10 minutes')
-  )
-RETURNING id;
-
--- name: ReleaseOwnedJob :execrows
-UPDATE giki_wallet.jobs
-SET status = 'PENDING',
-    locked_by = NULL,
-    locked_until = NULL,
-    updated_at = NOW()
-WHERE id = $1
-  AND status = 'PROCESSING'
-  AND locked_by = $2;
-
--- name: CompleteJob :execrows
-UPDATE giki_wallet.jobs
-SET status = 'COMPLETED',
-    updated_at = NOW(),
-    locked_by = NULL,
-    locked_until = NULL
-WHERE id = $1
-  AND status = 'PROCESSING'
-  AND locked_by = $2;
-
--- name: FailJob :execrows
+-- name: FailJob :exec
 UPDATE giki_wallet.jobs
 SET status = CASE WHEN retry_count < max_retries THEN 'PENDING'::text ELSE 'FAILED'::text END,
-    last_error = $3,
+    last_error = $2,
     retry_count = retry_count + 1,
     run_at = CASE
         WHEN retry_count < max_retries THEN NOW() + INTERVAL '1 minute'
         ELSE run_at
     END,
-    updated_at = NOW(),
-    locked_by = NULL,
-    locked_until = NULL
-WHERE id = $1
-  AND status = 'PROCESSING'
-  AND locked_by = $2;
+    updated_at = NOW()
+WHERE id = $1;
 
 -- name: AutoOpenTrips :exec
 -- Moves SCHEDULED -> OPEN
@@ -107,10 +63,10 @@ FROM giki_wallet.jobs;
 DELETE FROM giki_wallet.jobs
 WHERE status = 'COMPLETED' AND updated_at < NOW() - INTERVAL '7 days';
 
--- name: PruneFailedJobs :exec
-DELETE FROM giki_wallet.jobs
-WHERE status = 'FAILED' AND updated_at < NOW() - INTERVAL '7 days';
-
 -- name: PruneExpiredTokens :exec
 DELETE FROM giki_wallet.access_tokens
+WHERE expires_at < NOW() - INTERVAL '24 hours';
+
+-- name: PruneExpiredRefreshTokens :exec
+DELETE FROM giki_wallet.refresh_tokens
 WHERE expires_at < NOW() - INTERVAL '24 hours';

@@ -12,7 +12,7 @@ type Tile = {
     disabled?: boolean;
 };
 
-export const ServiceTiles = ({ onTransportClick }: { onTransportClick?: () => void }) => {
+export const ServiceTiles = ({ onTransportClick, topUpsUnavailable = false }: { onTransportClick?: () => void; topUpsUnavailable?: boolean }) => {
     const { onTopUpClick, onMyTicketsClick, onMyAccountClick } = useWallet();
 
     const tiles = useMemo<Tile[]>(
@@ -21,9 +21,10 @@ export const ServiceTiles = ({ onTransportClick }: { onTransportClick?: () => vo
                 {
                     key: 'topup',
                     title: 'Top up',
-                    description: 'Add funds',
+                    description: topUpsUnavailable ? 'Unavailable' : 'Add funds',
                     icon: ArrowUpCircle,
                     onClick: onTopUpClick,
+                    disabled: topUpsUnavailable,
                 },
 
                 {
@@ -53,7 +54,7 @@ export const ServiceTiles = ({ onTransportClick }: { onTransportClick?: () => vo
 
             return allTiles;
         },
-        [onMyAccountClick, onMyTicketsClick, onTopUpClick, onTransportClick]
+        [onMyAccountClick, onMyTicketsClick, onTopUpClick, onTransportClick, topUpsUnavailable]
     );
 
     return (

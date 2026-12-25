@@ -44,28 +44,15 @@ func (q *Queries) AutoOpenTrips(ctx context.Context) error {
 	return err
 }
 
-const completeJob = `-- name: CompleteJob :execrows
+const completeJob = `-- name: CompleteJob :exec
 UPDATE giki_wallet.jobs
-SET status = 'COMPLETED',
-    updated_at = NOW(),
-    locked_by = NULL,
-    locked_until = NULL
+SET status = 'COMPLETED', updated_at = NOW()
 WHERE id = $1
-  AND status = 'PROCESSING'
-  AND locked_by = $2
 `
 
-type CompleteJobParams struct {
-	ID       uuid.UUID   `json:"id"`
-	LockedBy pgtype.Text `json:"locked_by"`
-}
-
-func (q *Queries) CompleteJob(ctx context.Context, arg CompleteJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, completeJob, arg.ID, arg.LockedBy)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) CompleteJob(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, completeJob, id)
+	return err
 }
 
 const createJob = `-- name: CreateJob :one
@@ -87,43 +74,32 @@ func (q *Queries) CreateJob(ctx context.Context, arg CreateJobParams) (uuid.UUID
 	return id, err
 }
 
-const failJob = `-- name: FailJob :execrows
+const failJob = `-- name: FailJob :exec
 UPDATE giki_wallet.jobs
 SET status = CASE WHEN retry_count < max_retries THEN 'PENDING'::text ELSE 'FAILED'::text END,
-    last_error = $3,
+    last_error = $2,
     retry_count = retry_count + 1,
     run_at = CASE
         WHEN retry_count < max_retries THEN NOW() + INTERVAL '1 minute'
         ELSE run_at
     END,
-    updated_at = NOW(),
-    locked_by = NULL,
-    locked_until = NULL
+    updated_at = NOW()
 WHERE id = $1
-  AND status = 'PROCESSING'
-  AND locked_by = $2
 `
 
 type FailJobParams struct {
 	ID        uuid.UUID   `json:"id"`
-	LockedBy  pgtype.Text `json:"locked_by"`
 	LastError pgtype.Text `json:"last_error"`
 }
 
-func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, failJob, arg.ID, arg.LockedBy, arg.LastError)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) error {
+	_, err := q.db.Exec(ctx, failJob, arg.ID, arg.LastError)
+	return err
 }
 
 const fetchNextJob = `-- name: FetchNextJob :one
 UPDATE giki_wallet.jobs
-SET status = 'PROCESSING',
-    updated_at = NOW(),
-    locked_by = $1,
-    locked_until = NOW() + INTERVAL '2 minutes'
+SET status = 'PROCESSING', updated_at = NOW()
 WHERE id = (
     SELECT id
     FROM giki_wallet.jobs
@@ -132,11 +108,11 @@ WHERE id = (
     LIMIT 1
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, job_type, payload, status, run_at, retry_count, max_retries, last_error, created_at, updated_at, locked_by, locked_until
+RETURNING id, job_type, payload, status, run_at, retry_count, max_retries, last_error, created_at, updated_at
 `
 
-func (q *Queries) FetchNextJob(ctx context.Context, lockedBy pgtype.Text) (GikiWalletJob, error) {
-	row := q.db.QueryRow(ctx, fetchNextJob, lockedBy)
+func (q *Queries) FetchNextJob(ctx context.Context) (GikiWalletJob, error) {
+	row := q.db.QueryRow(ctx, fetchNextJob)
 	var i GikiWalletJob
 	err := row.Scan(
 		&i.ID,
@@ -149,8 +125,6 @@ func (q *Queries) FetchNextJob(ctx context.Context, lockedBy pgtype.Text) (GikiW
 		&i.LastError,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.LockedBy,
-		&i.LockedUntil,
 	)
 	return i, err
 }
@@ -193,6 +167,16 @@ func (q *Queries) PruneCompletedJobs(ctx context.Context) error {
 	return err
 }
 
+const pruneExpiredRefreshTokens = `-- name: PruneExpiredRefreshTokens :exec
+DELETE FROM giki_wallet.refresh_tokens
+WHERE expires_at < NOW() - INTERVAL '24 hours'
+`
+
+func (q *Queries) PruneExpiredRefreshTokens(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, pruneExpiredRefreshTokens)
+	return err
+}
+
 const pruneExpiredTokens = `-- name: PruneExpiredTokens :exec
 DELETE FROM giki_wallet.access_tokens
 WHERE expires_at < NOW() - INTERVAL '24 hours'
@@ -201,95 +185,4 @@ WHERE expires_at < NOW() - INTERVAL '24 hours'
 func (q *Queries) PruneExpiredTokens(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, pruneExpiredTokens)
 	return err
-}
-
-const pruneFailedJobs = `-- name: PruneFailedJobs :exec
-DELETE FROM giki_wallet.jobs
-WHERE status = 'FAILED' AND updated_at < NOW() - INTERVAL '7 days'
-`
-
-func (q *Queries) PruneFailedJobs(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, pruneFailedJobs)
-	return err
-}
-
-const reclaimStaleProcessingJobs = `-- name: ReclaimStaleProcessingJobs :many
-UPDATE giki_wallet.jobs
-SET status = 'PENDING',
-    locked_by = NULL,
-    locked_until = NULL,
-    updated_at = NOW()
-WHERE status = 'PROCESSING'
-  AND (
-    (locked_until IS NOT NULL AND locked_until < NOW())
-    OR (locked_until IS NULL AND updated_at < NOW() - INTERVAL '10 minutes')
-  )
-RETURNING id
-`
-
-func (q *Queries) ReclaimStaleProcessingJobs(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, reclaimStaleProcessingJobs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []uuid.UUID
-	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		items = append(items, id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const releaseOwnedJob = `-- name: ReleaseOwnedJob :execrows
-UPDATE giki_wallet.jobs
-SET status = 'PENDING',
-    locked_by = NULL,
-    locked_until = NULL,
-    updated_at = NOW()
-WHERE id = $1
-  AND status = 'PROCESSING'
-  AND locked_by = $2
-`
-
-type ReleaseOwnedJobParams struct {
-	ID       uuid.UUID   `json:"id"`
-	LockedBy pgtype.Text `json:"locked_by"`
-}
-
-func (q *Queries) ReleaseOwnedJob(ctx context.Context, arg ReleaseOwnedJobParams) (int64, error) {
-	result, err := q.db.Exec(ctx, releaseOwnedJob, arg.ID, arg.LockedBy)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const renewJobLease = `-- name: RenewJobLease :execrows
-UPDATE giki_wallet.jobs
-SET locked_until = NOW() + INTERVAL '2 minutes',
-    updated_at = NOW()
-WHERE id = $1
-  AND locked_by = $2
-  AND status = 'PROCESSING'
-  AND (locked_until IS NULL OR locked_until >= NOW())
-`
-
-type RenewJobLeaseParams struct {
-	ID       uuid.UUID   `json:"id"`
-	LockedBy pgtype.Text `json:"locked_by"`
-}
-
-func (q *Queries) RenewJobLease(ctx context.Context, arg RenewJobLeaseParams) (int64, error) {
-	result, err := q.db.Exec(ctx, renewJobLease, arg.ID, arg.LockedBy)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }

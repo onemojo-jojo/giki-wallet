@@ -2,13 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/hash-walker/giki-wallet/internal/api"
@@ -17,11 +14,13 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/config"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/hash-walker/giki-wallet/internal/transport"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 	"github.com/hash-walker/giki-wallet/internal/user"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/hash-walker/giki-wallet/internal/worker"
@@ -31,16 +30,8 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Shutdown budgets (sequential) should fit within a typical 30s supervisor SIGTERM grace.
-const (
-	httpShutdownBudget   = 10 * time.Second
-	workerDrainBudget    = 15 * time.Second
-	cleanupShutdownBudget = 5 * time.Second
-)
-
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx := context.Background()
 
 	_ = godotenv.Load()
 
@@ -77,52 +68,77 @@ func main() {
 	dbConfig.HealthCheckPeriod = 1 * time.Minute
 
 	pool, err := pgxpool.NewWithConfig(ctx, dbConfig)
+
 	if err != nil {
 		log.Fatalf("Unable to connect to database: %v", err)
 	}
+	defer pool.Close()
 
 	inquiryRateLimiter := payment.NewRateLimiter(50)
 
+	// Initialize Worker first
 	newWorker := worker.NewWorker(pool, newMailer)
 	go newWorker.StartJobTicker(ctx, 10)
 	go newWorker.StartStatusTicker(ctx)
 
+	// Initialize Services with dependencies
 	auditService := audit.NewService(pool)
 
+	// Config Service (Initialize early for dependencies)
 	configService := config_management.NewService(pool)
 	if err := configService.Initialize(ctx); err != nil {
 		log.Printf("Warning: Failed to initialize system configs: %v", err)
 	}
 	configHandler := config_management.NewHandler(configService)
 
+	// Load App Timezone
 	loc, err := time.LoadLocation(cfg.Server.AppTimezone)
 	if err != nil {
 		log.Fatalf("Critical: Failed to load application timezone %s: %v", cfg.Server.AppTimezone, err)
 	}
 
 	userService := user.NewService(pool, newWorker)
-	userHandler := user.NewHandler(userService, auditService)
+	turnstileHostnames := turnstile.ParseHostnames(cfg.Turnstile.AllowedHostnames)
+	turnstileVerifier := turnstile.NewCloudflareVerifier(turnstile.Config{
+		Secret:           cfg.Turnstile.Secret,
+		AllowedHostnames: turnstileHostnames,
+	})
+	userHandler := user.NewHandler(userService, auditService, turnstileVerifier)
 	authService := auth.NewService(pool, cfg.Secrets.JWTSecret, newWorker)
-	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath)
+	authHandler := auth.NewHandler(authService, auditService, cfg.Server.RefreshTokenCookiePath, turnstileVerifier)
 	auditHandler := audit.NewHandler(auditService)
 	walletService := wallet.NewService(pool, cfg.Secrets.LedgerSecret)
 	walletHandler := wallet.NewHandler(walletService)
 	paymentService := payment.NewService(pool, jazzCashClient, walletService, inquiryRateLimiter, configService, cfg.Server.AppURL, newWorker)
 	paymentHandler := payment.NewHandler(paymentService, walletService)
 	transportService := transport.NewService(pool, walletService, newWorker, loc)
-	transportHandler := transport.NewHandler(transportService, auditService)
+	transportHandler := transport.NewHandler(transportService, auditService, turnstileVerifier)
 
+	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)
 	newWorker.SetStaleFetcher(paymentService.StalePendingRefNos)
 
 	feedbackService := feedback.NewService(pool)
 	feedbackHandler := feedback.NewHandler(feedbackService)
 
-	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler)
+	githubHandler := github.NewHandler(github.NewContributorCache(nil))
+
+	srv := api.NewServer(userHandler, authHandler, paymentHandler, transportHandler, walletHandler, newWorker, auditService, auditHandler, configHandler, feedbackHandler, githubHandler)
 	metrics := monitoring.New(pool)
+	metrics.Register(gateway.Collectors()...)
+	metrics.Register(payment.StateCollectors()...)
+	metrics.Register(transport.BookingCollectors()...)
+	metrics.Register(worker.QueueCollectors()...)
+	go payment.RunStateMetrics(ctx, cfg.Database.DbURL)
+	go transport.RunBookingStateMetrics(ctx, cfg.Database.DbURL)
+	go worker.RunQueueMetrics(ctx, cfg.Database.DbURL)
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
+	srv.Router.Get("/ready", monitoring.Readiness(pool))
+	if err := metrics.InitRoutes(srv.Router); err != nil {
+		log.Printf("Warning: error counters do not start at zero: %v", err)
+	}
 
 	allowedOrigins := []string{strings.TrimRight(cfg.Server.AppURL, "/")}
 	if os.Getenv("ENV") != "production" {
@@ -141,58 +157,17 @@ func main() {
 
 	port := os.Getenv("PORT")
 	if port == "" {
-		port = "8080"
+		port = "8080" // Default port
 	}
 
 	server := &http.Server{
 		Addr:    ":" + port,
 		Handler: handler,
 	}
-
-	cleanupDone := transport.StartCleanupWorker(ctx, pool, 30*time.Second)
+	// start the worker
+	transport.StartCleanupWorker(pool, 30*time.Second)
 
 	log.Printf("Server starting on port %s\n", port)
+	log.Fatal(server.ListenAndServe())
 
-	serverErrCh := make(chan error, 1)
-	go func() {
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErrCh <- err
-		}
-		close(serverErrCh)
-	}()
-
-	select {
-	case <-ctx.Done():
-		log.Printf("Shutdown signal received")
-	case err := <-serverErrCh:
-		if err != nil {
-			log.Printf("HTTP server error: %v", err)
-		}
-		stop()
-	}
-
-	newWorker.StartDraining()
-
-	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), httpShutdownBudget)
-	defer httpShutdownCancel()
-	if err := server.Shutdown(httpShutdownCtx); err != nil {
-		log.Printf("HTTP server shutdown error: %v", err)
-	}
-
-	workerShutdownCtx, workerShutdownCancel := context.WithTimeout(context.Background(), workerDrainBudget)
-	defer workerShutdownCancel()
-	if err := newWorker.Shutdown(workerShutdownCtx); err != nil {
-		log.Printf("Worker shutdown could not drain safely: %v", err)
-		log.Printf("Exiting without closing the database pool; in-flight leases remain until expiry and stale-job recovery runs after process termination")
-		os.Exit(1)
-	}
-
-	if err := waitCleanupWorkerExit(cleanupDone, cleanupShutdownBudget); err != nil {
-		log.Printf("Cleanup worker did not exit before shutdown deadline: %v", err)
-		log.Printf("Exiting without closing the database pool; cleanup may still be running")
-		os.Exit(1)
-	}
-
-	pool.Close()
-	log.Printf("Graceful shutdown complete")
 }

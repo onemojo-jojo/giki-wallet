@@ -3,7 +3,6 @@ package transport
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,16 +13,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// testCleanupHold is set by transport tests to block inside an active cleanup cycle.
-var testCleanupHold func(context.Context)
-
 // CleanupExpiredHolds runs periodically to reclaim seats from expired holds
 // It processes each hold in a separate transaction to ensure resilience - one failure won't block others
-func CleanupExpiredHolds(ctx context.Context, dbPool *pgxpool.Pool, q *transport_db.Queries) {
-	if testCleanupHold != nil {
-		testCleanupHold(ctx)
-	}
+func CleanupExpiredHolds(dbPool *pgxpool.Pool, q *transport_db.Queries) {
+	ctx := context.Background()
 
+	// Get list of expired holds (no transaction yet - just a query)
 	expiredHolds, err := q.GetExpiredHolds(ctx)
 	if err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, err), "cleanup-holds-get-expired")
@@ -31,15 +26,14 @@ func CleanupExpiredHolds(ctx context.Context, dbPool *pgxpool.Pool, q *transport
 	}
 
 	if len(expiredHolds) == 0 {
-		return
+		return // Nothing to do
 	}
 
+	// Process each hold in its own transaction
 	successCount := 0
 	for _, holdRef := range expiredHolds {
-		if err := ctx.Err(); err != nil {
-			return
-		}
 		if err := cleanupSingleHold(ctx, dbPool, q, holdRef.ID, holdRef.TripID); err != nil {
+			// Log error but continue processing other holds
 			middleware.LogAppError(err, fmt.Sprintf("cleanup-hold-failed-id-%s", holdRef.ID.String()))
 			continue
 		}
@@ -61,55 +55,44 @@ func cleanupSingleHold(ctx context.Context, dbPool *pgxpool.Pool, q *transport_d
 
 	qtx := q.WithTx(tx)
 
+	// Lock the hold first (consistent lock order: hold -> trip, same as ConfirmBatch)
 	_, err = qtx.GetHoldForUpdate(ctx, holdID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
+			// Hold already deleted (race with ConfirmBatch), this is fine
 			return nil
 		}
 		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 
+	// Then lock the trip
 	_, err = qtx.GetTripForUpdate(ctx, tripID)
 	if err != nil {
 		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 
+	// Give seat back
 	if err := qtx.IncrementTripSeat(ctx, tripID); err != nil {
 		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 
+	// Delete hold record
 	if err := qtx.DeleteHold(ctx, holdID); err != nil {
 		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 
+	// Commit this individual transaction
 	return tx.Commit(ctx)
 }
 
-// StartCleanupWorker starts a background goroutine that runs cleanup periodically.
-// The returned channel is closed after the worker goroutine exits due to ctx cancellation.
-func StartCleanupWorker(ctx context.Context, dbPool *pgxpool.Pool, interval time.Duration) <-chan struct{} {
+// StartCleanupWorker starts a background goroutine that runs cleanup periodically
+func StartCleanupWorker(dbPool *pgxpool.Pool, interval time.Duration) {
 	q := transport_db.New(dbPool)
-	done := make(chan struct{})
 
 	ticker := time.NewTicker(interval)
 	go func() {
-		defer close(done)
-		defer ticker.Stop()
-
-		var active sync.WaitGroup
-
-		for {
-			select {
-			case <-ctx.Done():
-				active.Wait()
-				return
-			case <-ticker.C:
-				active.Add(1)
-				CleanupExpiredHolds(ctx, dbPool, q)
-				active.Done()
-			}
+		for range ticker.C {
+			CleanupExpiredHolds(dbPool, q)
 		}
 	}()
-
-	return done
 }

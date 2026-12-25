@@ -1,0 +1,1625 @@
+# promtool test rules alerts_test.yml. exp_alerts: [] means the alert must be quiet.
+rule_files: [../alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: "Backend down fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1 0x19 1x40'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BackendDown
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Backend is not responding"
+              description: "Prometheus has not been able to read backend metrics for two minutes. Students probably cannot use the app."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backenddown"
+      - eval_time: 4m
+        alertname: ScrapeTargetDown
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BackendDown
+        exp_alerts: []
+  - name: "A short backend restart is quiet"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x4 0x4 1x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: BackendDown
+        exp_alerts: []
+  - name: "Pool exhausted fires despite the extra state label, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_connections{job="giki-backend",instance="backend:8080",state="acquired"}'
+        values: '10x4 60x20 10x40'
+      - series: 'giki_backend_db_pool_max_connections{job="giki-backend",instance="backend:8080"}'
+        values: '60x70'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: DatabasePoolExhausted
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: DatabasePoolExhausted
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "database-pool", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Backend has no free database connections"
+              description: "Every pool connection has been in use for a minute, so requests are queueing or timing out."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databasepoolexhausted"
+      - eval_time: 5m
+        alertname: DatabaseConnectionPressure
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "database-pool", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Backend database pool is over 80% in use"
+              description: "Look for slow queries, long transactions and payment polling before considering a larger pool."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databaseconnectionpressure"
+      - eval_time: 9m
+        alertname: DatabasePoolExhausted
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: DatabaseConnectionPressure
+        exp_alerts: []
+  - name: "Pool at exactly 80% is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_connections{job="giki-backend",instance="backend:8080",state="acquired"}'
+        values: '48x60'
+      - series: 'giki_backend_db_pool_max_connections{job="giki-backend",instance="backend:8080"}'
+        values: '60x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DatabaseConnectionPressure
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: DatabasePoolExhausted
+        exp_alerts: []
+  - name: "Slow acquisitions fire (1.1 s mean, as in November), then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_acquire_duration_seconds_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+110x40 4400x60'
+      - series: 'giki_backend_db_pool_acquire_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+100x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DatabasePoolWaiting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "database-pool", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Requests wait too long for a database connection"
+              description: "Getting a connection took over 250 ms on average in the last five minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databasepoolwaiting"
+      - eval_time: 20m
+        alertname: DatabasePoolWaiting
+        exp_alerts: []
+  - name: "Fast acquisitions are quiet however many there are"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_acquire_duration_seconds_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+100x60'
+      - series: 'giki_backend_db_pool_acquire_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+10000x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DatabasePoolWaiting
+        exp_alerts: []
+  - name: "A few slow acquisitions are below the minimum sample"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_acquire_duration_seconds_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+2x60'
+      - series: 'giki_backend_db_pool_acquire_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+0.5x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DatabasePoolWaiting
+        exp_alerts: []
+  - name: "No acquisitions at all is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_acquire_duration_seconds_total{job="giki-backend",instance="backend:8080"}'
+        values: '5x60'
+      - series: 'giki_backend_db_pool_acquire_total{job="giki-backend",instance="backend:8080"}'
+        values: '5x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DatabasePoolWaiting
+        exp_alerts: []
+  - name: "Canceled acquisitions fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_canceled_acquire_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+2x20 40x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DatabaseAcquireCanceled
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "database-pool", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Requests gave up waiting for a database connection"
+              description: "At least 10 requests timed out or were abandoned in five minutes while waiting for a connection."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#databaseacquirecanceled"
+      - eval_time: 12m
+        alertname: DatabaseAcquireCanceled
+        exp_alerts: []
+  - name: "Occasional canceled acquisitions are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_db_pool_canceled_acquire_total{job="giki-backend",instance="backend:8080"}'
+        values: '0 0 1 1 2 2 3 3x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DatabaseAcquireCanceled
+        exp_alerts: []
+  - name: "Booking errors fire on a series that never existed before"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="200"}'
+        values: '0+20x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="500"}'
+        values: '_x24 3x55'
+    alert_rule_test:
+      - eval_time: 5m45s
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BookingServerErrors
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are failing with server errors"
+              description: "At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors"
+      - eval_time: 16m
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "Booking errors fire on a series that starts at zero"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="500"}'
+        values: '0x24 3x55'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 5m45s
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BookingServerErrors
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are failing with server errors"
+              description: "At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors"
+      - eval_time: 16m
+        alertname: BookingServerErrors
+        exp_alerts: []
+  - name: "One recovered panic fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_panics_recovered_total{job="giki-backend",instance="backend:8080"}'
+        values: '0x20 1x100'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BackendPanics
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BackendPanics
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backend", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "The backend hit a programming error"
+              description: "A request crashed its handler in the last 15 minutes. The backend kept running, but the request may have stopped partway."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendpanics"
+      - eval_time: 21m
+        alertname: BackendPanics
+        exp_alerts: []
+  - name: "A restart after an old panic is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_backend_panics_recovered_total{job="giki-backend",instance="backend:8080"}'
+        values: '4x80 0x40'
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: BackendPanics
+        exp_alerts: []
+  - name: "Two booking errors are below the minimum sample"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/confirm",status="500"}'
+        values: '_x24 2x55'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingServerErrors
+        exp_alerts: []
+  - name: "Growing errors on an existing series fire"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/confirm",status="500"}'
+        values: '1x40 2 3 4 5x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 11m45s
+        alertname: BookingServerErrors
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are failing with server errors"
+              description: "At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors"
+  - name: "Full trips, validation errors and other routes do not count as booking errors"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="409"}'
+        values: '0+50x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/confirm",status="400"}'
+        values: '0+50x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/transport/routes",status="500"}'
+        values: '0+5x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BookingServerErrors
+        exp_alerts: []
+  - name: "Old error totals are not counted again after a monitoring outage"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x10 _x40 1x40'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="500"}'
+        values: '50x10 _x40 50x40'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="200"}'
+        values: '900x10 _x40 900x40'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "A backend restart resets counters and new errors still count"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="500"}'
+        values: '50x30 0 2 4 4x40'
+    alert_rule_test:
+      - eval_time: 9m30s
+        alertname: BookingServerErrors
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are failing with server errors"
+              description: "At least three hold, confirm or cancel requests returned a server error in five minutes. Full trips and validation errors are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingservererrors"
+  - name: "High error rate fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x120'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/transport/routes",status="200"}'
+        values: '0+10x120'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/transport/routes",status="500"}'
+        values: '_x24 0+5x20 100x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+      - eval_time: 20m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "A few errors among many requests are quiet"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/transport/routes",status="200"}'
+        values: '0+100x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/transport/routes",status="500"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "A planned top-up pause is quiet, from its first 503 onwards"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '_x24 0+20x55'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="200"}'
+        values: '0+5x80'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "A backend restart during a planned pause is quiet"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+20x40 stale'
+    alert_rule_test:
+      - eval_time: 12m45s
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "Real top-up errors still fire during a planned pause"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+20x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="500"}'
+        values: '0+20x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+  - name: "A 503 from any other route still fires"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="503"}'
+        values: '0+20x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+  - name: "A high ratio on very few requests is quiet"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/transport/routes",status="500"}'
+        values: '0x30 1 2 3x50'
+    alert_rule_test:
+      - eval_time: 9m30s
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "Frontend down fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x4 0x20 1x40'
+      - series: 'probe_success{job="site",instance="https://nginx/api/ready",check="readiness"}'
+        values: '1x64'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: FrontendUnavailable
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "site", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "The website is not loading"
+              description: "Nginx has not served the app page over a valid TLS connection for three minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendunavailable"
+      - eval_time: 5m
+        alertname: BackendNotReady
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+  - name: "An nginx restart during a deployment is quiet"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x4 0x6 1x40'
+      - series: 'probe_success{job="site",instance="https://nginx/api/ready",check="readiness"}'
+        values: '1x4 0x6 1x40'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: FrontendUnavailable
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: BackendNotReady
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+  - name: "Backend not ready fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/api/ready",check="readiness"}'
+        values: '1x4 0x20 1x40'
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x64'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BackendNotReady
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BackendNotReady
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend", job: "site", instance: "https://nginx/api/ready", check: "readiness"}
+            exp_annotations:
+              summary: "The backend cannot serve requests"
+              description: "The readiness check has failed for two minutes. The backend is stopped or cannot get a database connection."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendnotready"
+      - eval_time: 4m
+        alertname: FrontendUnavailable
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BackendNotReady
+        exp_alerts: []
+  - name: "Certificate expiry warns, becomes critical, then resolves on renewal"
+    interval: 5m
+    input_series:
+      - series: 'probe_ssl_earliest_cert_expiry{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1818000x35 604800x12 10368000x12'
+    alert_rule_test:
+      - eval_time: 1h30m
+        alertname: TLSCertificateExpiring
+        exp_alerts: []
+      - eval_time: 2h30m
+        alertname: TLSCertificateExpiring
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "The TLS certificate expires in under 21 days"
+              description: "Renew it before browsers start refusing the site."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpiring"
+      - eval_time: 2h30m
+        alertname: TLSCertificateExpiryCritical
+        exp_alerts: []
+      - eval_time: 3h30m
+        alertname: TLSCertificateExpiryCritical
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "site", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "The TLS certificate expires in under 7 days"
+              description: "Renew it now. Every student is locked out once it expires."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpirycritical"
+      - eval_time: 4h30m
+        alertname: TLSCertificateExpiring
+        exp_alerts: []
+      - eval_time: 4h30m
+        alertname: TLSCertificateExpiryCritical
+        exp_alerts: []
+  - name: "A working probe without a certificate date fires MetricsMissing"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "site", instance: "https://nginx/", check: "frontend"}
+            exp_annotations:
+              summary: "A metric that alerts depend on has disappeared"
+              description: "The target responds but a required metric is missing, so some alerts cannot fire."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#metricsmissing"
+  - name: "A working probe with a certificate date is quiet"
+    interval: 15s
+    input_series:
+      - series: 'probe_success{job="site",instance="https://nginx/",check="frontend"}'
+        values: '1x80'
+      - series: 'probe_ssl_earliest_cert_expiry{job="site",instance="https://nginx/",check="frontend"}'
+        values: '9000000x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts: []
+  - name: "Failed readiness checks do not count as failing API requests"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="GET",route="/ready",status="503"}'
+        values: '0+2x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "PostgreSQL down fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'pg_up{job="postgres",instance="postgres-exporter:9187"}'
+        values: '1 0x20 1x40'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PostgreSQLDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PostgreSQLDown
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "postgresql", job: "postgres", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "PostgreSQL is not accepting monitoring connections"
+              description: "The database is down, is out of connections, or is rejecting the monitoring login."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqldown"
+      - eval_time: 8m
+        alertname: PostgreSQLDown
+        exp_alerts: []
+  - name: "PostgreSQL connections fire when idle ones fill the limit, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="idle"}'
+        values: '75x30 20x30'
+      - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="active"}'
+        values: '10x60'
+      - series: 'pg_settings_max_connections{job="postgres",instance="postgres-exporter:9187"}'
+        values: '100x60'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PostgreSQLConnectionPressure
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "PostgreSQL is using over 80% of its connections"
+              description: "Idle connections count towards the limit too. Find out what holds them before raising max_connections."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqlconnectionpressure"
+      - eval_time: 10m
+        alertname: PostgreSQLConnectionPressure
+        exp_alerts: []
+  - name: "PostgreSQL connections at exactly 80% are quiet"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="idle"}'
+        values: '70x60'
+      - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="active"}'
+        values: '10x60'
+      - series: 'pg_settings_max_connections{job="postgres",instance="postgres-exporter:9187"}'
+        values: '100x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgreSQLConnectionPressure
+        exp_alerts: []
+  - name: "Low disk space fires, then critical, then both resolve"
+    interval: 15s
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="host",instance="node-exporter:9100",device="d",fstype="ext4",mountpoint="/"}'
+        values: '50x10 10x60 4x40 50x60'
+      - series: 'node_filesystem_size_bytes{job="host",instance="node-exporter:9100",device="d",fstype="ext4",mountpoint="/"}'
+        values: '100x200'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HostDiskSpaceLow
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: HostDiskSpaceLow
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "host", instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "A server disk has less than 15% free space"
+              description: "Free space before PostgreSQL runs out. Do not delete database files."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostdiskspacelow"
+      - eval_time: 15m
+        alertname: HostDiskSpaceCritical
+        exp_alerts: []
+      - eval_time: 24m
+        alertname: HostDiskSpaceCritical
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "host", instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "A server disk has less than 5% free space"
+              description: "PostgreSQL stops accepting writes when its disk is full. Act now."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostdiskspacecritical"
+      - eval_time: 32m
+        alertname: HostDiskSpaceLow
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: HostDiskSpaceCritical
+        exp_alerts: []
+  - name: "Full temporary and read-only image filesystems are quiet"
+    interval: 15s
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="host",instance="node-exporter:9100",device="d",fstype="tmpfs",mountpoint="/run"}'
+        values: '0x80'
+      - series: 'node_filesystem_size_bytes{job="host",instance="node-exporter:9100",device="d",fstype="tmpfs",mountpoint="/run"}'
+        values: '100x80'
+      - series: 'node_filesystem_avail_bytes{job="host",instance="node-exporter:9100",device="d",fstype="squashfs",mountpoint="/snap"}'
+        values: '0x80'
+      - series: 'node_filesystem_size_bytes{job="host",instance="node-exporter:9100",device="d",fstype="squashfs",mountpoint="/snap"}'
+        values: '100x80'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: HostDiskSpaceLow
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: HostDiskSpaceCritical
+        exp_alerts: []
+  - name: "Low memory fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'node_memory_MemAvailable_bytes{job="host",instance="node-exporter:9100"}'
+        values: '5x40 50x40'
+      - series: 'node_memory_MemTotal_bytes{job="host",instance="node-exporter:9100"}'
+        values: '100x80'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HostMemoryLow
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "host", job: "host", instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "The server has less than 10% memory available"
+              description: "The kernel may kill the backend or PostgreSQL if memory runs out."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostmemorylow"
+      - eval_time: 15m
+        alertname: HostMemoryLow
+        exp_alerts: []
+  - name: "A dead exporter fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'up{job="postgres",instance="postgres-exporter:9187"}'
+        values: '1 0x40 1x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ScrapeTargetDown
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ScrapeTargetDown
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "postgres", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "Part of monitoring is not reporting"
+              description: "An exporter or Alertmanager cannot be read, so its alerts cannot fire."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#scrapetargetdown"
+      - eval_time: 14m
+        alertname: ScrapeTargetDown
+        exp_alerts: []
+  - name: "A healthy target with no metrics fires MetricsMissing, not silence"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "A metric that alerts depend on has disappeared"
+              description: "The target responds but a required metric is missing, so some alerts cannot fire."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#metricsmissing"
+  - name: "PostgreSQL and host metrics missing"
+    interval: 15s
+    input_series:
+      - series: 'pg_up{job="postgres",instance="postgres-exporter:9187"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "postgres", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "A metric that alerts depend on has disappeared"
+              description: "The target responds but a required metric is missing, so some alerts cannot fire."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#metricsmissing"
+  - name: "Host metrics missing"
+    interval: 15s
+    input_series:
+      - series: 'up{job="host",instance="node-exporter:9100"}'
+        values: '1x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "host", instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "A metric that alerts depend on has disappeared"
+              description: "The target responds but a required metric is missing, so some alerts cannot fire."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#metricsmissing"
+  - name: "All metrics present is quiet, and a down target is left to its own alert"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_db_pool_connections{job="giki-backend",instance="backend:8080",state="acquired"}'
+        values: '1x80'
+      - series: 'giki_backend_db_pool_max_connections{job="giki-backend",instance="backend:8080"}'
+        values: '60x80'
+      - series: 'up{job="host",instance="node-exporter:9100"}'
+        values: '0x80'
+      - series: 'pg_up{job="postgres",instance="postgres-exporter:9187"}'
+        values: '1x80'
+      - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="idle"}'
+        values: '1x80'
+      - series: 'pg_settings_max_connections{job="postgres",instance="postgres-exporter:9187"}'
+        values: '100x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: MetricsMissing
+        exp_alerts: []
+  - name: "Rule evaluation failures fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'prometheus_rule_evaluation_failures_total{job="prometheus",instance="localhost:9090",rule_group="g"}'
+        values: '0+1x60 60x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RuleEvaluationFailing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", job: "prometheus", instance: "localhost:9090", rule_group: "g"}
+            exp_annotations:
+              summary: "Prometheus cannot evaluate some alert rules"
+              description: "The affected alerts cannot fire until this is fixed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#ruleevaluationfailing"
+      - eval_time: 25m
+        alertname: RuleEvaluationFailing
+        exp_alerts: []
+  - name: "Failed Discord delivery alerts and pauses the heartbeat, then recovers"
+    interval: 15s
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager",instance="alertmanager:9093",integration="discord",reason="serverError"}'
+        values: '0x20 1x100'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: "none", component: "monitoring"}
+            exp_annotations:
+              summary: "Alerting is working"
+              description: "This alert is always firing and is only sent to the external heartbeat monitor."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#watchdog"
+      - eval_time: 4m
+        alertname: DiscordDeliveryFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: Watchdog
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: DiscordDeliveryFailing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring"}
+            exp_annotations:
+              summary: "Discord notifications are failing"
+              description: "Some alerts did not reach Discord. The heartbeat is also paused so that the external monitor reports this."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#discorddeliveryfailing"
+      - eval_time: 25m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: "none", component: "monitoring"}
+            exp_annotations:
+              summary: "Alerting is working"
+              description: "This alert is always firing and is only sent to the external heartbeat monitor."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#watchdog"
+      - eval_time: 25m
+        alertname: DiscordDeliveryFailing
+        exp_alerts: []
+  - name: "A failed heartbeat webhook does not pause the heartbeat"
+    interval: 15s
+    input_series:
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager",instance="alertmanager:9093",integration="webhook",reason="serverError"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: "none", component: "monitoring"}
+            exp_annotations:
+              summary: "Alerting is working"
+              description: "This alert is always firing and is only sent to the external heartbeat monitor."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#watchdog"
+  - name: "The heartbeat runs with no metrics at all, and nothing else fires"
+    interval: 15s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: BookingServerErrors
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DatabasePoolExhausted
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DatabaseConnectionPressure
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DatabasePoolWaiting
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DatabaseAcquireCanceled
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PostgreSQLDown
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PostgreSQLConnectionPressure
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HostDiskSpaceLow
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HostDiskSpaceCritical
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HostMemoryLow
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ScrapeTargetDown
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: MetricsMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: RuleEvaluationFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DiscordDeliveryFailing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels: {severity: "none", component: "monitoring"}
+            exp_annotations:
+              summary: "Alerting is working"
+              description: "This alert is always firing and is only sent to the external heartbeat monitor."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#watchdog"
+  - name: "December at its real traffic: 4 unusable answers an hour, no success"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="unknown"}'
+        values: '0x60 1x14 2x14 3x14 4x14 5x100'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="success"}'
+        values: '0+0.1x60 6x160'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="declined"}'
+        values: '0x220'
+    alert_rule_test:
+      - eval_time: 1h29m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+      - eval_time: 2h
+        alertname: PaymentGatewayFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "JazzCash wallet top-ups are failing"
+              description: "More than half of wallet top-ups got no usable answer from JazzCash. Customers may still have been charged. Ordinary declines are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentgatewayfailing"
+      - eval_time: 2h
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+  - name: "A sudden gateway outage at a busy time fires within minutes, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="success"}'
+        values: '0+2x60 120x20 120+2x100'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="timeout"}'
+        values: '0x60 0+2x20 40x100'
+    alert_rule_test:
+      - eval_time: 1h2m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+      - eval_time: 1h10m
+        alertname: PaymentGatewayFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "JazzCash wallet top-ups are failing"
+              description: "More than half of wallet top-ups got no usable answer from JazzCash. Customers may still have been charged. Ordinary declines are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentgatewayfailing"
+      - eval_time: 1h50m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+  - name: "Declines and canceled requests are not gateway failures"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="declined"}'
+        values: '0+3x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="canceled"}'
+        values: '0+1x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="success"}'
+        values: '0x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="timeout"}'
+        values: '0x30 2x90'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+      - eval_time: 2h
+        alertname: PaymentGatewayFailing
+        exp_alerts: []
+  - name: "Rejected credentials fire on the second refusal and then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="mwallet",result="credentials"}'
+        values: '0x10 1x10 2x120'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="credentials"}'
+        values: '0x140'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: PaymentCredentialsRejected
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "JazzCash is rejecting our merchant account"
+              description: "JazzCash refused at least two requests in an hour because of our credentials or request details. Ask Finance whether JazzCash changed them."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentcredentialsrejected"
+      - eval_time: 1h30m
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+  - name: "Forged card callbacks cannot raise a credentials alert"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="card_callback",result="credentials"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PaymentCredentialsRejected
+        exp_alerts: []
+  - name: "Unsigned status checks fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="missing_hash"}'
+        values: '0x10 0+2x20 40x60'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="success"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PaymentInquiryFailing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PaymentInquiryFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "Payment status checks are failing"
+              description: "More than half of status checks with JazzCash fail, so paid top-ups cannot be confirmed or credited."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentinquiryfailing"
+      - eval_time: 1h
+        alertname: PaymentInquiryFailing
+        exp_alerts: []
+  - name: "Status checks of abandoned payments are not failures"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="unknown"}'
+        values: '0+5x60'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="pending"}'
+        values: '0+1x60'
+      - series: 'giki_payment_gateway_requests_total{job="giki-backend",instance="backend:8080",operation="inquiry",result="timeout"}'
+        values: '0x20 2x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: PaymentInquiryFailing
+        exp_alerts: []
+  - name: "Top-ups that stop succeeding fire per method, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_users_since_last_success{job="giki-backend",instance="backend:8080",method="MWALLET"}'
+        values: '0x10 4x10 5x20 0x20'
+      - series: 'giki_payment_users_since_last_success{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '7x20 8x20 0x20'
+      - series: 'giki_payment_last_success_timestamp_seconds{job="giki-backend",instance="backend:8080",method="MWALLET"}'
+        values: '100x60'
+      - series: 'giki_payment_last_success_timestamp_seconds{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '100x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: WalletTopUpsNotSucceeding
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: WalletTopUpsNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments", job: "giki-backend", instance: "backend:8080", method: "MWALLET"}
+            exp_annotations:
+              summary: "No wallet top-up is succeeding"
+              description: "At least five students have tried a JazzCash wallet top-up since the last one that worked. Ordinary declines are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#wallettopupsnotsucceeding"
+      - eval_time: 55m
+        alertname: WalletTopUpsNotSucceeding
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080", method: "CARD"}
+            exp_annotations:
+              summary: "No card top-up is succeeding"
+              description: "At least eight students have started a card top-up since the last one that worked. Some may simply have left the JazzCash page."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#cardtopupsnotsucceeding"
+      - eval_time: 55m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts: []
+  - name: "A method that has never worked is not reported as an outage"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_users_since_last_success{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '50x30'
+      - series: 'giki_payment_last_success_timestamp_seconds{job="giki-backend",instance="backend:8080",method="CARD"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: CardTopUpsNotSucceeding
+        exp_alerts: []
+  - name: "Money that does not match its record fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_uncredited{job="giki-backend",instance="backend:8080",kind="credit_pending"}'
+        values: '0x10 1x20 0x20'
+      - series: 'giki_payment_uncredited{job="giki-backend",instance="backend:8080",kind="success_without_deposit"}'
+        values: '0x50'
+      - series: 'giki_payment_credited_not_success{job="giki-backend",instance="backend:8080"}'
+        values: '0x10 1x20 0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentNotCredited
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PaymentNotCredited
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "payments"}
+            exp_annotations:
+              summary: "A confirmed payment has not reached the wallet"
+              description: "JazzCash confirmed at least one payment, but the wallet has had no deposit for over 10 minutes despite automatic retries."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentnotcredited"
+      - eval_time: 40m
+        alertname: PaymentNotCredited
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: PaymentCreditedNotSuccess
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: PaymentCreditedNotSuccess
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "A credited payment is not marked successful"
+              description: "At least one top-up has a wallet deposit while its payment record says otherwise. The records disagree."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentcreditednotsuccess"
+      - eval_time: 40m
+        alertname: PaymentCreditedNotSuccess
+        exp_alerts: []
+  - name: "Waiting wallet top-ups fire, unfinished card top-ups do not"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_pending{job="giki-backend",instance="backend:8080",method="MWALLET",age="10m_to_24h"}'
+        values: '4x10 5x30 0x20'
+      - series: 'giki_payment_pending{job="giki-backend",instance="backend:8080",method="CARD",age="10m_to_24h"}'
+        values: '50x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PaymentsStuckPending
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PaymentsStuckPending
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080", method: "MWALLET", age: "10m_to_24h"}
+            exp_annotations:
+              summary: "Wallet top-ups are stuck without a result"
+              description: "At least five wallet top-ups have had no final result for over 10 minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsstuckpending"
+      - eval_time: 55m
+        alertname: PaymentsStuckPending
+        exp_alerts: []
+  - name: "Payment metrics that stop updating fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_payment_state_refresh_timestamp_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+60x10 600x30 2460+60x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentMetricsStale
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PaymentMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "payments", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Payment monitoring has stopped updating"
+              description: "Payment records have not been read for over 10 minutes, so missing credits and stuck payments would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentmetricsstale"
+      - eval_time: 50m
+        alertname: PaymentMetricsStale
+        exp_alerts: []
+  - name: "System faults during a booking window fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="db_error"}'
+        values: '0x20 0+2x20 40x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="gave_up"}'
+        values: '0x20 0+1x20 20x180'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 7m30s
+        alertname: BookingSystemFailures
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Students cannot book because of a system fault"
+              description: "More than 20% of booking requests failed for technical reasons, at least five in five minutes. Full trips, quotas, low balances and invalid requests are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsystemfailures"
+      - eval_time: 20m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "A few faults in a busy window are below the share"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="db_error"}'
+        values: '0x20 6x200'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "Four faults at a quiet time are below the minimum"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="internal"}'
+        values: '0x20 4x200'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "A Cloudflare outage counts as a system fault"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="dependency_error"}'
+        values: '0x20 0+1x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: BookingSystemFailures
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Students cannot book because of a system fault"
+              description: "More than 20% of booking requests failed for technical reasons, at least five in five minutes. Full trips, quotas, low balances and invalid requests are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsystemfailures"
+      - eval_time: 8m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+  - name: "A sold-out window with many rejections is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+1x40 40x140'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+1x40 40x140'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="seat_unavailable"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="quota"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="validation"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="rejected"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="canceled"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="hold_expired"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="insufficient_funds"}'
+        values: '0x20 0+10x180'
+      - series: 'giki_booking_slow_in_progress{job="giki-backend",instance="backend:8080"}'
+        values: '0x200'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+  - name: "Stalled requests fire before any of them fails"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_slow_in_progress{job="giki-backend",instance="backend:8080"}'
+        values: '0x20 12x20 0x60'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="gave_up"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BookingRequestsStalled
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Booking requests are stuck"
+              description: "At least five booking requests have been waiting for over 15 seconds. This is how the November incident looked to students."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingrequestsstalled"
+      - eval_time: 6m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+  - name: "Four stalled requests are below the minimum"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_slow_in_progress{job="giki-backend",instance="backend:8080"}'
+        values: '4x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingRequestsStalled
+        exp_alerts: []
+  - name: "A broken security check fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="captcha"}'
+        values: '0x20 0+1x40 40x160'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x60 0+3x160'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: BookingCaptchaRejecting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Most booking attempts fail the security check"
+              description: "Turnstile rejected over half of the hold and confirm requests in ten minutes. Check its site key, secret and hostnames."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingcaptcharejecting"
+      - eval_time: 30m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+  - name: "Some rejected security checks are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="captcha"}'
+        values: '0x20 0+1x200'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BookingCaptchaRejecting
+        exp_alerts: []
+  - name: "Holds without any confirmation fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+1x240'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x160 1x100'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="hold_expired"}'
+        values: '0x20 0+1x240'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: BookingsNotCompleting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "Seats are being held but no booking is confirmed"
+              description: "At least 15 holds succeeded in 30 minutes and no confirmation did, whatever the reason."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsnotcompleting"
+      - eval_time: 41m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+  - name: "A few abandoned holds are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 14x240'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x260'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: BookingsNotCompleting
+        exp_alerts: []
+  - name: "Expired holds that stay fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_expired_hold_oldest_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+15x80 0x60'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Expired seat holds are not being released"
+              description: "A hold expired over 10 minutes ago and still blocks a seat. The cleanup runs every 30 seconds, so it is failing or has stopped."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#expiredholdsnotreleased"
+      - eval_time: 25m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts: []
+  - name: "Holds waiting for the next cleanup are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_expired_hold_oldest_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '90x100'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ExpiredHoldsNotReleased
+        exp_alerts: []
+  - name: "A wrong seat count fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_seat_mismatch_trips{job="giki-backend",instance="backend:8080",kind="too_many_free"}'
+        values: '0x20 1x40 0x40'
+      - series: 'giki_booking_seat_mismatch_trips{job="giki-backend",instance="backend:8080",kind="too_few_free"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SeatCountMismatch
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SeatCountMismatch
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking"}
+            exp_annotations:
+              summary: "A trip has the wrong number of free seats"
+              description: "The free seats of at least one upcoming trip do not match its capacity, tickets and holds. It could be oversold, or show as full too early."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#seatcountmismatch"
+      - eval_time: 18m
+        alertname: SeatCountMismatch
+        exp_alerts: []
+  - name: "Booking metrics that stop updating fire"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_state_refresh_timestamp_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+15x40 600x100'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BookingMetricsStale
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: BookingMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "booking", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Booking monitoring has stopped updating"
+              description: "Seat counts and holds have not been read for over 10 minutes, so problems with them would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingmetricsstale"
+  - name: "Stopped workers fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_oldest_due_seconds{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '0x20 0+15x40 0x60'
+      - series: 'giki_jobs_oldest_due_seconds{job="giki-backend",instance="backend:8080",job_type="RECONCILE_PAYMENT"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: JobsNotProcessed
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: JobsNotProcessed
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "worker"}
+            exp_annotations:
+              summary: "Background jobs are not being processed"
+              description: "A job has been waiting for over 5 minutes, although workers normally start it within a second. Emails and payment rechecks are delayed or have stopped."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsnotprocessed"
+      - eval_time: 20m
+        alertname: JobsNotProcessed
+        exp_alerts: []
+  - name: "A short queue is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_oldest_due_seconds{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION"}'
+        values: '120x80'
+      - series: 'giki_jobs_due{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION"}'
+        values: '200x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: JobsNotProcessed
+        exp_alerts: []
+  - name: "Failing emails fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '0x20 5x40 0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x36 5x40 0x64'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION",result="completed"}'
+        values: '8x20 2x40 8x80'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EmailsFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: EmailsFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "worker"}
+            exp_annotations:
+              summary: "Emails are not being sent"
+              description: "At least three emails are failing, more than were sent in the last 15 minutes. Students cannot verify an account or reset a password without them."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#emailsfailing"
+      - eval_time: 8m
+        alertname: JobsGivenUp
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: JobsGivenUp
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "A background job failed for good"
+              description: "A job failed four times and will not be tried again. If it was an email, somebody did not get it."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsgivenup"
+      - eval_time: 25m
+        alertname: EmailsFailing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: JobsGivenUp
+        exp_alerts: []
+  - name: "A few failing emails among many are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '4x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION",result="completed"}'
+        values: '40x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EmailsFailing
+        exp_alerts: []
+  - name: "Two failing emails at a quiet time are below the minimum"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '2x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION",result="completed"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EmailsFailing
+        exp_alerts: []
+  - name: "Failing payment rechecks are not reported as emails"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="RECONCILE_PAYMENT"}'
+        values: '9x80'
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="completed"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EmailsFailing
+        exp_alerts: []
+  - name: "A job cut off by a restart fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="15m_to_24h"}'
+        values: '0x20 1x40 0x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: JobsStuck
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: JobsStuck
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "A background job stopped partway"
+              description: "A job was started over 15 minutes ago and never finished, usually because the backend restarted. Nothing picks it up again."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsstuck"
+      - eval_time: 18m
+        alertname: JobsStuck
+        exp_alerts: []
+  - name: "Running jobs and old stuck jobs are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="under_15m"}'
+        values: '10x80'
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="15m_to_24h"}'
+        values: '0x80'
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="over_24h"}'
+        values: '7x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: JobsStuck
+        exp_alerts: []
+  - name: "Job metrics that stop updating fire"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_state_refresh_timestamp_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+15x40 600x100'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: JobMetricsStale
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: JobMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Job monitoring has stopped updating"
+              description: "The job queue has not been read for over 10 minutes, so stopped workers and failing emails would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobmetricsstale"

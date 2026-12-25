@@ -2,7 +2,6 @@ package mailer
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,7 +54,7 @@ func newTestSender(expiresIn int) (*GraphSender, *tokenTransport) {
 func TestGetAccessTokenURLEncodesForm(t *testing.T) {
 	sender, transport := newTestSender(3600)
 
-	token, err := sender.getAccessToken(context.Background())
+	token, err := sender.getAccessToken()
 	require.NoError(t, err)
 	require.Equal(t, "tok-1", token)
 
@@ -70,9 +69,9 @@ func TestGetAccessTokenURLEncodesForm(t *testing.T) {
 func TestGetAccessTokenCachesToken(t *testing.T) {
 	sender, transport := newTestSender(3600)
 
-	first, err := sender.getAccessToken(context.Background())
+	first, err := sender.getAccessToken()
 	require.NoError(t, err)
-	second, err := sender.getAccessToken(context.Background())
+	second, err := sender.getAccessToken()
 	require.NoError(t, err)
 
 	require.Equal(t, "tok-1", first)
@@ -80,22 +79,12 @@ func TestGetAccessTokenCachesToken(t *testing.T) {
 	require.Equal(t, 1, transport.requests, "token endpoint should be hit once")
 }
 
-func TestSendTemplateRespectsCancelledContext(t *testing.T) {
-	sender := NewGraphSender("id", "tenant", "secret", "sender@example.com")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	err := sender.SendTemplate(ctx, "user@example.com", "subject", "verify.html", map[string]string{"email": "user@example.com"})
-	require.Error(t, err)
-	require.ErrorIs(t, err, context.Canceled)
-}
-
 func TestGetAccessTokenRefetchesShortLivedToken(t *testing.T) {
 	sender, transport := newTestSender(1)
 
-	_, err := sender.getAccessToken(context.Background())
+	_, err := sender.getAccessToken()
 	require.NoError(t, err)
-	_, err = sender.getAccessToken(context.Background())
+	_, err = sender.getAccessToken()
 	require.NoError(t, err)
 
 	require.Equal(t, 2, transport.requests, "a token that expires within the cache margin must be refetched")

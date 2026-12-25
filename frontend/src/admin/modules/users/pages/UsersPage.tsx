@@ -63,6 +63,12 @@ export const UsersPage = () => {
         }
     };
 
+    const handleRejectUser = async (id: string) => {
+        if (window.confirm('Reject this application? The account is deleted and the applicant is told by email.')) {
+            await rejectUser(id);
+        }
+    };
+
     const handleSubmitUser = async (userData: Partial<User>) => {
         if (editingUser) {
             await useUserStore.getState().updateUser(editingUser.id, userData);
@@ -145,7 +151,7 @@ export const UsersPage = () => {
                         onDelete={handleDeleteUser}
                         onToggleActive={handleToggleActive}
                         onApprove={approveUser}
-                        onReject={rejectUser}
+                        onReject={handleRejectUser}
                     />
                 </div>
             </TableWrapper>

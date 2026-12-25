@@ -19,6 +19,10 @@ export const updateUserStatusSchema = z.object({
 });
 
 export type User = z.infer<typeof userSchema>;
+// Deactivating an approved but unverified employee makes them pending again.
+export const isUnverifiedEmployee = (user: User) =>
+    user.user_type.toUpperCase() === 'EMPLOYEE' && !user.is_verified;
+
 export type UserRole = z.infer<typeof userRoleSchema>;
 export type UpdateUserStatus = z.infer<typeof updateUserStatusSchema>;
 

@@ -16,12 +16,12 @@ import (
 )
 
 type JobWorker struct {
-	q              *worker.Queries
-	dbPool         *pgxpool.Pool
-	mailer         *mailer.GraphSender
-	lastHeartbeat  time.Time
-	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
-	staleFetcher   func(ctx context.Context) []string
+	q             *worker.Queries
+	dbPool        *pgxpool.Pool
+	mailer        *mailer.GraphSender
+	lastHeartbeat time.Time
+	reconcileFunc func(ctx context.Context, txnRefNo string, attempt int) error
+	staleFetcher  func(ctx context.Context) []string
 }
 
 func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
@@ -158,7 +158,6 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 		}
 	}
 }
-
 
 func (w *JobWorker) processNextJob(ctx context.Context) {
 	job, err := w.q.FetchNextJob(ctx)

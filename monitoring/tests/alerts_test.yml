@@ -1461,3 +1461,165 @@ tests:
               summary: "Booking monitoring has stopped updating"
               description: "Seat counts and holds have not been read for over 10 minutes, so problems with them would go unnoticed."
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingmetricsstale"
+  - name: "Stopped workers fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_oldest_due_seconds{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '0x20 0+15x40 0x60'
+      - series: 'giki_jobs_oldest_due_seconds{job="giki-backend",instance="backend:8080",job_type="RECONCILE_PAYMENT"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: JobsNotProcessed
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: JobsNotProcessed
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "worker"}
+            exp_annotations:
+              summary: "Background jobs are not being processed"
+              description: "A job has been waiting for over 5 minutes, although workers normally start it within a second. Emails and payment rechecks are delayed or have stopped."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsnotprocessed"
+      - eval_time: 20m
+        alertname: JobsNotProcessed
+        exp_alerts: []
+  - name: "A short queue is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_oldest_due_seconds{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION"}'
+        values: '120x80'
+      - series: 'giki_jobs_due{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION"}'
+        values: '200x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: JobsNotProcessed
+        exp_alerts: []
+  - name: "Failing emails fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '0x20 5x40 0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x36 5x40 0x64'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION",result="completed"}'
+        values: '8x20 2x40 8x80'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EmailsFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: EmailsFailing
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "worker"}
+            exp_annotations:
+              summary: "Emails are not being sent"
+              description: "At least three emails are failing, more than were sent in the last 15 minutes. Students cannot verify an account or reset a password without them."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#emailsfailing"
+      - eval_time: 8m
+        alertname: JobsGivenUp
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: JobsGivenUp
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "A background job failed for good"
+              description: "A job failed four times and will not be tried again. If it was an email, somebody did not get it."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsgivenup"
+      - eval_time: 25m
+        alertname: EmailsFailing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: JobsGivenUp
+        exp_alerts: []
+  - name: "A few failing emails among many are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '4x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION",result="completed"}'
+        values: '40x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EmailsFailing
+        exp_alerts: []
+  - name: "Two failing emails at a quiet time are below the minimum"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '2x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_TICKET_CONFIRMATION",result="completed"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EmailsFailing
+        exp_alerts: []
+  - name: "Failing payment rechecks are not reported as emails"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="RECONCILE_PAYMENT"}'
+        values: '9x80'
+      - series: 'giki_jobs_retrying{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="failed"}'
+        values: '0x80'
+      - series: 'giki_jobs_finished_last_15m{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",result="completed"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EmailsFailing
+        exp_alerts: []
+  - name: "A job cut off by a restart fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="15m_to_24h"}'
+        values: '0x20 1x40 0x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: JobsStuck
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: JobsStuck
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "A background job stopped partway"
+              description: "A job was started over 15 minutes ago and never finished, usually because the backend restarted. Nothing picks it up again."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsstuck"
+      - eval_time: 18m
+        alertname: JobsStuck
+        exp_alerts: []
+  - name: "Running jobs and old stuck jobs are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="under_15m"}'
+        values: '10x80'
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="15m_to_24h"}'
+        values: '0x80'
+      - series: 'giki_jobs_processing{job="giki-backend",instance="backend:8080",job_type="SEND_STUDENT_VERIFY_EMAIL",age="over_24h"}'
+        values: '7x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: JobsStuck
+        exp_alerts: []
+  - name: "Job metrics that stop updating fire"
+    interval: 15s
+    input_series:
+      - series: 'giki_jobs_state_refresh_timestamp_seconds{job="giki-backend",instance="backend:8080"}'
+        values: '0+15x40 600x100'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: JobMetricsStale
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: JobMetricsStale
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker", job: "giki-backend", instance: "backend:8080"}
+            exp_annotations:
+              summary: "Job monitoring has stopped updating"
+              description: "The job queue has not been read for over 10 minutes, so stopped workers and failing emails would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobmetricsstale"

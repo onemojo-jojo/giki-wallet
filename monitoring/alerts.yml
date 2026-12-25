@@ -200,6 +200,64 @@ groups:
           description: Seat counts and holds have not been read for over 10 minutes, so problems with them would go unnoticed.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingmetricsstale
 
+      - alert: JobsNotProcessed
+        expr: max(giki_jobs_oldest_due_seconds) > 300
+        for: 1m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: Background jobs are not being processed
+          description: A job has been waiting for over 5 minutes, although workers normally start it within a second. Emails and payment rechecks are delayed or have stopped.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsnotprocessed
+
+      - alert: EmailsFailing
+        expr: |
+          (sum(giki_jobs_retrying{job_type=~"SEND_.*"}) + sum(giki_jobs_finished_last_15m{job_type=~"SEND_.*",result="failed"})) >= 3
+          and
+          (sum(giki_jobs_retrying{job_type=~"SEND_.*"}) + sum(giki_jobs_finished_last_15m{job_type=~"SEND_.*",result="failed"})) > sum(giki_jobs_finished_last_15m{job_type=~"SEND_.*",result="completed"})
+        for: 1m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: Emails are not being sent
+          description: At least three emails are failing, more than were sent in the last 15 minutes. Students cannot verify an account or reset a password without them.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#emailsfailing
+
+      - alert: JobsGivenUp
+        expr: sum(giki_jobs_finished_last_15m{result="failed"}) > 0
+        for: 0m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: A background job failed for good
+          description: A job failed four times and will not be tried again. If it was an email, somebody did not get it.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsgivenup
+
+      - alert: JobsStuck
+        expr: sum(giki_jobs_processing{age="15m_to_24h"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: A background job stopped partway
+          description: A job was started over 15 minutes ago and never finished, usually because the backend restarted. Nothing picks it up again.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsstuck
+
+      - alert: JobMetricsStale
+        expr: time() - giki_jobs_state_refresh_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: Job monitoring has stopped updating
+          description: The job queue has not been read for over 10 minutes, so stopped workers and failing emails would go unnoticed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobmetricsstale
+
       - alert: PaymentCredentialsRejected
         expr: sum(increase(giki_payment_gateway_requests_total{operation=~"mwallet|inquiry",result="credentials"}[1h])) >= 2
         for: 0m

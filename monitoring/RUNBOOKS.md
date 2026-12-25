@@ -234,9 +234,9 @@ The backend reads seat counts and holds once a minute for monitoring, and that h
 Ten workers inside the backend share one queue for emails and payment rechecks. `is_alive` on the worker status page does not prove that they work: it only shows that another timer is running.
 
 1. `giki_jobs_due` shows how many jobs wait and of which type. `sum(giki_jobs_processing{age="under_15m"})` shows how many are running.
-2. If about ten are running, every worker is busy or blocked. Slow answers from Microsoft can do this, because all emails wait for one sign-in. Check `giki_payment_gateway_request_duration_seconds` for a slow JazzCash.
-3. If none are running, the workers cannot fetch jobs, and they do not log this. Check [DatabasePoolExhausted](#databasepoolexhausted) and look for locks on `giki_wallet.jobs`.
-4. Restarting the backend restarts the workers. Waiting jobs are kept. Jobs that are running at that moment get stuck, see [JobsStuck](#jobsstuck).
+2. If about ten are running, every worker is busy or blocked. Slow answers from Microsoft can do this, because every email needs a sign-in first when the saved one has expired. Check `giki_payment_gateway_request_duration_seconds` for a slow JazzCash.
+3. If none are running, the workers cannot fetch jobs. The backend log shows `Error fetching next job`. Check [DatabasePoolExhausted](#databasepoolexhausted) and look for locks on `giki_wallet.jobs`.
+4. Restarting the backend restarts the workers. Waiting jobs are kept. Jobs that are running at that moment get a few seconds to finish and are otherwise tried again within about 6 minutes.
 
 **Recovered when:** No job has waited for more than 5 minutes.
 
@@ -281,19 +281,19 @@ Verification, password reset and ticket emails go through Microsoft Graph. An em
 
 **Owner:** Backend
 
-The job was running when the backend stopped, so its result was never saved.
+A job that was running when the backend stopped is requeued after 5 minutes, up to its retry limit. This alert means that did not happen. How it works: [ROLLOUT.md](../backend/internal/worker/ROLLOUT.md).
 
-1. Compare the time with the last deployment:
+1. Look for `Error recovering stale jobs` in the backend log. The recovery runs once a minute in the same timer that opens and closes trips. If `last_heartbeat` on the worker status page is old, that timer hangs.
+2. List the jobs:
    ```sql
    SELECT id, job_type, created_at, updated_at FROM giki_wallet.jobs
    WHERE status = 'PROCESSING' AND updated_at < NOW() - INTERVAL '15 minutes' ORDER BY updated_at DESC LIMIT 50;
    ```
-2. An email may or may not have been sent. Contact the person if it was a verification, new account or password reset email.
-3. `RECONCILE_PAYMENT`: nothing to do, the next sweep creates a new job.
-4. Stuck jobs without a restart mean that a worker hangs. Save the backend logs before you restart.
+3. Save the backend logs, then restart the backend. The jobs should be requeued about a minute later.
+4. An email may or may not have been sent already, so it can arrive twice. `RECONCILE_PAYMENT` is safe to repeat.
 5. Do not read or share the `payload` column. It holds names, links and passwords of new accounts.
 
-**Recovered when:** The job is 24 hours old. Older ones stay visible as `giki_jobs_processing{age="over_24h"}`.
+**Recovered when:** The job was requeued, or is 24 hours old. Older ones stay visible as `giki_jobs_processing{age="over_24h"}`.
 
 **Possible false alarm:** None known.
 

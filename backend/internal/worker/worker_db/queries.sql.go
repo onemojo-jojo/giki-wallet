@@ -44,15 +44,26 @@ func (q *Queries) AutoOpenTrips(ctx context.Context) error {
 	return err
 }
 
-const completeJob = `-- name: CompleteJob :exec
+const completeJob = `-- name: CompleteJob :execrows
 UPDATE giki_wallet.jobs
 SET status = 'COMPLETED', updated_at = NOW()
 WHERE id = $1
+  AND status = 'PROCESSING'
+  AND updated_at = $2
 `
 
-func (q *Queries) CompleteJob(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, completeJob, id)
-	return err
+type CompleteJobParams struct {
+	ID        uuid.UUID `json:"id"`
+	ClaimedAt time.Time `json:"claimed_at"`
+}
+
+// Zero rows means the claim was lost: the job was recovered and may be running again.
+func (q *Queries) CompleteJob(ctx context.Context, arg CompleteJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeJob, arg.ID, arg.ClaimedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const createJob = `-- name: CreateJob :one
@@ -74,32 +85,39 @@ func (q *Queries) CreateJob(ctx context.Context, arg CreateJobParams) (uuid.UUID
 	return id, err
 }
 
-const failJob = `-- name: FailJob :exec
+const failJob = `-- name: FailJob :execrows
 UPDATE giki_wallet.jobs
 SET status = CASE WHEN retry_count < max_retries THEN 'PENDING'::text ELSE 'FAILED'::text END,
-    last_error = $2,
+    last_error = $1,
     retry_count = retry_count + 1,
     run_at = CASE
         WHEN retry_count < max_retries THEN NOW() + INTERVAL '1 minute'
         ELSE run_at
     END,
-    updated_at = NOW()
-WHERE id = $1
+    updated_at = GREATEST(clock_timestamp(), updated_at)
+WHERE id = $2
+  AND status = 'PROCESSING'
+  AND updated_at = $3
 `
 
 type FailJobParams struct {
-	ID        uuid.UUID   `json:"id"`
 	LastError pgtype.Text `json:"last_error"`
+	ID        uuid.UUID   `json:"id"`
+	ClaimedAt time.Time   `json:"claimed_at"`
 }
 
-func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) error {
-	_, err := q.db.Exec(ctx, failJob, arg.ID, arg.LastError)
-	return err
+func (q *Queries) FailJob(ctx context.Context, arg FailJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, failJob, arg.LastError, arg.ID, arg.ClaimedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const fetchNextJob = `-- name: FetchNextJob :one
 UPDATE giki_wallet.jobs
-SET status = 'PROCESSING', updated_at = NOW()
+SET status = 'PROCESSING',
+    updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')
 WHERE id = (
     SELECT id
     FROM giki_wallet.jobs
@@ -111,6 +129,8 @@ WHERE id = (
 RETURNING id, job_type, payload, status, run_at, retry_count, max_retries, last_error, created_at, updated_at
 `
 
+// updated_at identifies this claim: only its holder may complete, fail or release the job.
+// Every claim must get a new value, so it always moves forward, even if the clock does not.
 func (q *Queries) FetchNextJob(ctx context.Context) (GikiWalletJob, error) {
 	row := q.db.QueryRow(ctx, fetchNextJob)
 	var i GikiWalletJob
@@ -185,4 +205,76 @@ WHERE expires_at < NOW() - INTERVAL '24 hours'
 func (q *Queries) PruneExpiredTokens(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, pruneExpiredTokens)
 	return err
+}
+
+const pruneFailedJobs = `-- name: PruneFailedJobs :exec
+DELETE FROM giki_wallet.jobs
+WHERE status = 'FAILED' AND updated_at < NOW() - INTERVAL '7 days'
+`
+
+func (q *Queries) PruneFailedJobs(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, pruneFailedJobs)
+	return err
+}
+
+const recoverStaleJobs = `-- name: RecoverStaleJobs :many
+UPDATE giki_wallet.jobs
+SET status = CASE WHEN retry_count < max_retries THEN 'PENDING'::text ELSE 'FAILED'::text END,
+    last_error = 'worker stopped before the job finished',
+    retry_count = retry_count + 1,
+    run_at = CASE WHEN retry_count < max_retries THEN NOW() ELSE run_at END,
+    updated_at = GREATEST(clock_timestamp(), updated_at)
+WHERE status = 'PROCESSING'
+  AND updated_at < clock_timestamp() - make_interval(secs => $1::int)
+RETURNING id, job_type, status
+`
+
+type RecoverStaleJobsRow struct {
+	ID      uuid.UUID `json:"id"`
+	JobType string    `json:"job_type"`
+	Status  string    `json:"status"`
+}
+
+// Requeues jobs whose worker died. The attempt counts as a retry, because it may have run.
+// run_at restarts so that old jobs do not jump the queue.
+func (q *Queries) RecoverStaleJobs(ctx context.Context, staleAfterSeconds int32) ([]RecoverStaleJobsRow, error) {
+	rows, err := q.db.Query(ctx, recoverStaleJobs, staleAfterSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RecoverStaleJobsRow
+	for rows.Next() {
+		var i RecoverStaleJobsRow
+		if err := rows.Scan(&i.ID, &i.JobType, &i.Status); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const releaseJob = `-- name: ReleaseJob :execrows
+UPDATE giki_wallet.jobs
+SET status = 'PENDING', updated_at = GREATEST(clock_timestamp(), updated_at)
+WHERE id = $1
+  AND status = 'PROCESSING'
+  AND updated_at = $2
+`
+
+type ReleaseJobParams struct {
+	ID        uuid.UUID `json:"id"`
+	ClaimedAt time.Time `json:"claimed_at"`
+}
+
+// Gives back a claimed job that was never started, so it does not use up a retry.
+func (q *Queries) ReleaseJob(ctx context.Context, arg ReleaseJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseJob, arg.ID, arg.ClaimedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

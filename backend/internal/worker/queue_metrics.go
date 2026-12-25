@@ -66,8 +66,8 @@ type queueState struct {
 	completedLast15Minutes, failedLast15Minutes float64
 }
 
-// A job that a restart cut off stays PROCESSING, so updated_at shows when it stopped. No
-// email or gateway call takes 15 minutes. Payloads and errors are never read here: they
+// A job that a restart cut off stays PROCESSING until it is requeued after staleJobAfter. One
+// that is still there after 15 minutes means that this does not work. Payloads and errors are never read here: they
 // hold names, links and payment references.
 const queueStateSQL = `
 SELECT job_type,

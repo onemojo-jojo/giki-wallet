@@ -1588,7 +1588,7 @@ tests:
           - exp_labels: {severity: "warning", component: "worker"}
             exp_annotations:
               summary: "A background job stopped partway"
-              description: "A job was started over 15 minutes ago and never finished, usually because the backend restarted. Nothing picks it up again."
+              description: "A job was started over 15 minutes ago and never finished. Such jobs are normally requeued after 5 minutes, so the recovery is not working."
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsstuck"
       - eval_time: 18m
         alertname: JobsStuck

@@ -2,6 +2,7 @@ package mailer
 
 import (
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -42,7 +43,7 @@ func NewGraphSender(clientID, tenantID, clientSecret, senderEmail string) *Graph
 	}
 }
 
-func (g *GraphSender) SendTemplate(to, subject, templateName string, data interface{}) error {
+func (g *GraphSender) SendTemplate(ctx context.Context, to, subject, templateName string, data interface{}) error {
 	log.Printf("[MAILER] Parsing templates for %s", templateName)
 
 	tmpl := template.New("mail")
@@ -66,12 +67,12 @@ func (g *GraphSender) SendTemplate(to, subject, templateName string, data interf
 	}
 
 	// Call the low-level Send method
-	return g.Send(to, subject, body.String())
+	return g.Send(ctx, to, subject, body.String())
 }
 
-func (g *GraphSender) Send(to, subject, htmlBody string) error {
+func (g *GraphSender) Send(ctx context.Context, to, subject, htmlBody string) error {
 	// get Access Token
-	token, err := g.getAccessToken()
+	token, err := g.getAccessToken(ctx)
 
 	if err != nil {
 		return fmt.Errorf("failed to get graph token: %w", err)
@@ -105,7 +106,7 @@ func (g *GraphSender) Send(to, subject, htmlBody string) error {
 
 	url := fmt.Sprintf("https://graph.microsoft.com/v1.0/users/%s/sendMail", g.SenderEmail)
 
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBytes))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(jsonBytes))
 	if err != nil {
 		return err
 	}
@@ -129,13 +130,13 @@ func (g *GraphSender) Send(to, subject, htmlBody string) error {
 }
 
 // getAccessToken returns a cached token while one is still valid, and otherwise
-// fetches a fresh one.
-func (g *GraphSender) getAccessToken() (string, error) {
+// fetches a fresh one. The lock is not held while fetching: waiting for it would ignore ctx.
+func (g *GraphSender) getAccessToken(ctx context.Context) (string, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.cachedToken != "" && time.Now().Before(g.tokenExpiry) {
-		return g.cachedToken, nil
+	token, expiry := g.cachedToken, g.tokenExpiry
+	g.mu.Unlock()
+	if token != "" && time.Now().Before(expiry) {
+		return token, nil
 	}
 
 	tokenURL := fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", g.TenantID)
@@ -149,7 +150,7 @@ func (g *GraphSender) getAccessToken() (string, error) {
 		"scope":         {"https://graph.microsoft.com/.default"},
 	}.Encode()
 
-	req, err := http.NewRequest("POST", tokenURL, strings.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(data))
 	if err != nil {
 		return "", err
 	}
@@ -175,6 +176,8 @@ func (g *GraphSender) getAccessToken() (string, error) {
 		return "", err
 	}
 
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.cachedToken = result.AccessToken
 	g.tokenExpiry = time.Now().Add(time.Duration(result.ExpiresIn)*time.Second - tokenExpiryMargin)
 

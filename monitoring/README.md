@@ -114,6 +114,7 @@ The backend serves these at `/metrics`, which nginx does not publish. Labels com
 | `giki_jobs_due`, `giki_jobs_oldest_due_seconds` | Emails and payment rechecks that no worker has started, by type |
 | `giki_jobs_retrying`, `giki_jobs_finished_last_15m` | Jobs waiting for another try, and jobs that completed or failed for good |
 | `giki_jobs_processing` | Started jobs by time since their last update. Over 15 minutes means stuck |
+| `giki_scheduled_task_overdue_seconds` | How long the oldest item that a scheduled task should have handled has waited, by task |
 | `go_*`, `process_*` | Go runtime, memory, open files and start time |
 
 The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. The seat, hold and job metrics work the same way.
@@ -122,7 +123,7 @@ Payment metrics show our own records: a payment that is not SUCCESS here may sti
 
 Booking results that mean a system fault are `gave_up` (the student left after waiting 15 seconds or more), `dependency_error`, `pool_timeout`, `db_error` and `internal`. All other results are ordinary rejections and do not count as failures. `classifyBooking` in `backend/internal/transport/booking_metrics.go` decides, and counts any error code it does not know as `internal`.
 
-The job metrics cover the queue only. Scheduled tasks, such as opening trips and creating payment rechecks, are not monitored yet.
+Scheduled tasks are watched through the work they leave behind, so a stopped task shows only once something is due. `overdueTaskSQL` in `backend/internal/worker/schedule_metrics.go` repeats the conditions of those tasks. Change them together.
 
 New metrics must not use labels taken from users, payments, raw paths or gateway messages.
 

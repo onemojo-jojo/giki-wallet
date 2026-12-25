@@ -247,6 +247,39 @@ groups:
           description: A job was started over 15 minutes ago and never finished, usually because the backend restarted. Nothing picks it up again.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobsstuck
 
+      - alert: PaymentSweepStopped
+        expr: max(giki_scheduled_task_overdue_seconds{task="payment_sweep"}) > 900
+        for: 5m
+        labels:
+          severity: critical
+          component: worker
+        annotations:
+          summary: Unfinished payments are not being rechecked
+          description: A top-up without a result has waited over 15 minutes for its next check, which is normally created within 3 minutes. Customers may have paid without getting their balance.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsweepstopped
+
+      - alert: TripStatusNotUpdating
+        expr: max(giki_scheduled_task_overdue_seconds{task=~"open_trips|close_trips"}) > 600
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: Trips are not being opened or closed on time
+          description: A trip should have been marked open or closed over 10 minutes ago. The same timer runs the payment rechecks and the clean-up, so check those too.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tripstatusnotupdating
+
+      - alert: CleanupOverdue
+        expr: max(giki_scheduled_task_overdue_seconds{task=~"prune_.*"}) > 21600
+        for: 5m
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: Old data is not being deleted
+          description: Expired tokens or finished jobs should have been deleted over 6 hours ago. The clean-up normally runs every hour.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#cleanupoverdue
+
       - alert: JobMetricsStale
         expr: time() - giki_jobs_state_refresh_timestamp_seconds > 600
         for: 5m
@@ -255,7 +288,7 @@ groups:
           component: worker
         annotations:
           summary: Job monitoring has stopped updating
-          description: The job queue has not been read for over 10 minutes, so stopped workers and failing emails would go unnoticed.
+          description: The job queue has not been read for over 10 minutes, so stopped workers, failing emails and stopped scheduled tasks would go unnoticed.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobmetricsstale
 
       - alert: PaymentCredentialsRejected

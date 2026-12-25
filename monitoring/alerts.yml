@@ -499,6 +499,119 @@ groups:
           description: The kernel may kill the backend or PostgreSQL if memory runs out.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostmemorylow
 
+      - alert: ContainerRestarting
+        expr: increase(giki_container_restarts_total{container=~"giki.*"}[15m]) >= 3
+        labels:
+          severity: critical
+          component: container
+        annotations:
+          summary: A container keeps crashing
+          description: "{{ $labels.container }} exited and was restarted at least three times in 15 minutes. A missing or wrong setting is a common cause."
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containerrestarting
+
+      - alert: ContainerNotRunning
+        expr: giki_container_running{container=~"giki.*"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: container
+        annotations:
+          summary: A container is not running
+          description: "{{ $labels.container }} has been stopped or missing for five minutes."
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containernotrunning
+
+      - alert: ContainerUnhealthy
+        expr: giki_container_healthy{container=~"giki.*"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          component: container
+        annotations:
+          summary: A container fails its health check
+          description: Docker has reported {{ $labels.container }} as unhealthy for five minutes.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containerunhealthy
+
+      - alert: ContainerLogLarge
+        expr: giki_container_log_bytes > 1e9
+        for: 10m
+        labels:
+          severity: warning
+          component: container
+        annotations:
+          summary: A container log is over 1 GB
+          description: The log of {{ $labels.container }} has no working size limit and could fill the disk that PostgreSQL uses.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containerloglarge
+
+      - alert: DeploymentFailing
+        expr: |
+          giki_host_status_timestamp_seconds - giki_deploy_last_success_timestamp_seconds > 1200
+          and on (instance) giki_host_status_timestamp_seconds - giki_deploy_last_run_timestamp_seconds <= 900
+        for: 5m
+        labels:
+          severity: warning
+          component: deployment
+        annotations:
+          summary: Deployments are failing
+          description: deploy.sh runs but has not finished without an error for over 20 minutes. The new version may be missing or only partly live.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#deploymentfailing
+
+      - alert: AutoDeployStopped
+        expr: giki_host_status_timestamp_seconds - giki_deploy_last_run_timestamp_seconds > 900
+        for: 5m
+        labels:
+          severity: warning
+          component: deployment
+        annotations:
+          summary: Automatic deployment has stopped
+          description: deploy.sh has not written to its log for over 15 minutes. It normally runs every two. Merged changes do not go live.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#autodeploystopped
+
+      - alert: ProcessKilledOutOfMemory
+        expr: increase(node_vmstat_oom_kill[15m]) > 0
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: The kernel killed a process to free memory
+          description: The server or a container ran out of memory in the last 15 minutes. The backend or PostgreSQL may have restarted.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#processkilledoutofmemory
+
+      - alert: HostInodesLow
+        expr: min by (instance) (node_filesystem_files_free{fstype=~"ext[234]|xfs"} / node_filesystem_files) < 0.15
+        for: 10m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: A server disk is running out of inodes
+          description: Under 15% are left. Without inodes no file can be created, even if there is free space.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostinodeslow
+
+      - alert: HostCpuHigh
+        expr: 1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) > 0.9
+        for: 15m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: The server CPU has been over 90% busy for 15 minutes
+          description: Requests are probably slow. Find out what uses the CPU before restarting anything.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostcpuhigh
+
+      - alert: HostStatusMissing
+        expr: |
+          (time() - giki_host_status_timestamp_seconds > 300)
+          or (up{job="host"} == 1 unless on (instance) giki_host_status_timestamp_seconds)
+          or (up{job="host"} == 1 unless on (instance) giki_deploy_last_success_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+          component: monitoring
+        annotations:
+          summary: Container and deployment checks have stopped
+          description: The status script on the server has not reported or cannot read everything, so crashed containers and failed deployments could go unnoticed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hoststatusmissing
+
       - alert: ScrapeTargetDown
         expr: up{job!="giki-backend"} == 0
         for: 5m

@@ -31,6 +31,10 @@ inhibit_rules:
   - source_matchers: [alertname="TLSCertificateExpiryCritical"]
     target_matchers: [alertname="TLSCertificateExpiring"]
 
+  - source_matchers: [alertname="ContainerRestarting"]
+    target_matchers: [alertname=~"ContainerNotRunning|ContainerUnhealthy"]
+    equal: [container]
+
   # The cause is known, so its effects do not need their own alerts.
   - source_matchers: [alertname=~"BookingSystemFailures|BookingRequestsStalled"]
     target_matchers: [alertname=~"BookingServerErrors|BookingsNotCompleting"]

@@ -4,6 +4,7 @@ A separate Compose project that alerts a private Discord channel. `deploy.sh` do
 
 ```
 backend, postgres-exporter, node-exporter, blackbox-exporter (site, readiness, TLS)
+                                  ^-- giki-host-status, from cron (containers, deployments)
         | scraped every 15 s
     Prometheus --alerts--> Alertmanager --> Discord
                                   |
@@ -27,6 +28,7 @@ The site is checked from three places:
 | `probe/probe.py` | The outside check that GitHub runs |
 | `alertmanager.yml` | Grouping, repeats, inhibition and receivers |
 | `RUNBOOKS.md` | What to do for each alert |
+| `host/giki-host-status.sh` | Reports container and deployment state to node-exporter |
 | `sql/create_monitoring_role.sql` | Read-only database login for the exporter |
 | `tests/` | Rule tests and a delivery test against a mock Discord |
 
@@ -52,7 +54,30 @@ An authorized operator does this on the server. Merging to `main` does **not** i
    The containers run as uid 65534, so the files must belong to it.
 7. **Set `.env`** from `.env.example`.
 8. **Check that the backend has `/ready`:** `curl -s 127.0.0.1:8080/ready` returns `{"status":"ready"}`. Older versions answer 404 and would raise BackendNotReady.
-9. **Start:** `docker compose up -d`
+9. **Install the host status script** as described below.
+10. **Start:** `docker compose up -d`
+
+### Host status script
+
+It reads container states, log sizes and `deploy.log` once a minute, so that no monitoring container needs access to Docker. It changes nothing except its own file in `/var/lib/giki-monitoring`, and `deploy.sh` does not depend on it. It runs as root, so install it as a copy that only root can change:
+
+```bash
+sudo install -d -m 755 /var/lib/giki-monitoring
+sudo install -m 755 -o root -g root host/giki-host-status.sh /usr/local/sbin/giki-host-status
+sudo /usr/local/sbin/giki-host-status && cat /var/lib/giki-monitoring/giki_host.prom
+echo '* * * * * root timeout 50 /usr/local/sbin/giki-host-status 2>&1 | logger -t giki-host-status' | sudo tee /etc/cron.d/giki-host-status
+```
+
+The file must contain `giki_deploy_last_success_timestamp_seconds`. If it does not, `deploy.sh` on the server words its log differently from the one in this repository. If the deployment folder is not `/opt_2/giki-wallet-deploy`, write `timeout 50 env DEPLOY_LOG=<folder>/deploy.log /usr/local/sbin/giki-host-status` in the cron line.
+
+When you add this to an installation that already runs, do it before you update the rules. Then run `docker compose up -d --force-recreate prometheus alertmanager node-exporter`.
+
+### Log limits
+
+The repository's `docker-compose.yml` limits each container log to 250 MB. The server has its own copy, so add the `x-logging` block and the `logging: *logging` lines there by hand, and check the file with `docker compose config --quiet`.
+
+- `backend`, `frontend`, `migrations` and `nginx` pick the limit up at the next deployment. Recreating a container deletes its old log.
+- `db` picks it up only when it is recreated, which stops the application for some seconds. Do that in a quiet period with `docker compose up -d --no-deps db`. The data is in a volume and is kept.
 
 ### Outside checks
 
@@ -82,7 +107,7 @@ An authorized operator does this on the server. Merging to `main` does **not** i
 
 ## Operate
 
-- **Apply changes:** copy the files, then `docker compose up -d --force-recreate prometheus alertmanager blackbox-exporter`.
+- **Apply changes:** copy the files, then `docker compose up -d --force-recreate prometheus alertmanager blackbox-exporter`. If `host/giki-host-status.sh` changed, install it again.
 - **Change a webhook:** write the secret file again as in step 6, then `docker compose up -d --force-recreate alertmanager`. Delete the old webhook in Discord.
 - **Turn off:** `docker compose down`. Pause the heartbeat check first. To stop the GitHub check, delete `PROBE_URL`. Add `-v` only to delete stored metrics and silences.
 - **Readiness:** `/ready` tests only the database. Docker and `deploy.sh` must keep using `/health`, because restarting the backend does not fix a database outage.
@@ -127,6 +152,18 @@ Scheduled tasks are watched through the work they leave behind, so a stopped tas
 
 New metrics must not use labels taken from users, payments, raw paths or gateway messages.
 
+## Host metrics
+
+`giki-host-status` writes these, and node-exporter publishes them. Containers that Docker is not told to restart, such as `migrations`, are left out.
+
+| Metric | Meaning |
+|---|---|
+| `giki_container_running`, `giki_container_healthy` | Container state and health check result, 1 or 0 |
+| `giki_container_restarts_total` | Restarts after the container exited by itself. Starts again at 0 when it is recreated |
+| `giki_container_log_bytes` | Size of the container's log files |
+| `giki_deploy_last_run_timestamp_seconds`, `giki_deploy_last_success_timestamp_seconds` | When `deploy.sh` last wrote to its log, and last finished without an error |
+| `giki_host_status_timestamp_seconds` | When the report was written |
+
 ## Test
 
 ```bash
@@ -134,8 +171,9 @@ docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus
 monitoring/tests/delivery_test.sh
 monitoring/tests/probe_test.sh
 python3 monitoring/tests/probe_message_test.py
+monitoring/tests/host_status_test.sh
 ```
 
 ## Not covered yet
 
-Worker progress, container restarts, failed deployments, backups and JavaScript errors have no alerts.
+Backups and JavaScript errors have no alerts.

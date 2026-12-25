@@ -735,20 +735,11 @@ const (
 	pollingLeaseSeconds = 150
 )
 
-// startPollingForTransaction polls gateway for transaction status updates
+// startPollingForTransaction polls gateway for transaction status updates. Each query borrows
+// a pool connection only while it runs, so waiting on the gateway never holds one.
 func (s *Service) startPollingForTransaction(txRefNo string) {
-	conn, err := s.dbPool.Acquire(context.Background())
-	if err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to acquire db connection for polling: %w", err)), "polling-"+txRefNo)
-		return
-	}
-
-	defer conn.Release()
-
-	paymentQ := payment.New(conn)
-
 	// Acquire polling lock
-	locked, err := paymentQ.UpdatePollingStatus(context.Background(), payment.UpdatePollingStatusParams{
+	locked, err := s.q.UpdatePollingStatus(context.Background(), payment.UpdatePollingStatusParams{
 		TxnRefNo:     txRefNo,
 		LeaseSeconds: pollingLeaseSeconds,
 	})
@@ -758,7 +749,7 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 		return
 	}
 
-	defer s.releasePollingLock(paymentQ, txRefNo, locked.UpdatedAt)
+	defer s.releasePollingLock(txRefNo, locked.UpdatedAt)
 
 	pollCtx, cancel := context.WithTimeout(context.Background(), pollingDuration)
 	defer cancel()
@@ -781,8 +772,8 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 
 // releasePollingLock releases the lock taken at acquiredAt. It does nothing once the lease
 // has ended, because a newer poller may hold the lock by then.
-func (s *Service) releasePollingLock(paymentQ *payment.Queries, txRefNo string, acquiredAt time.Time) {
-	err := paymentQ.ReleasePollingLock(context.Background(), payment.ReleasePollingLockParams{
+func (s *Service) releasePollingLock(txRefNo string, acquiredAt time.Time) {
+	err := s.q.ReleasePollingLock(context.Background(), payment.ReleasePollingLockParams{
 		TxnRefNo:     txRefNo,
 		AcquiredAt:   acquiredAt,
 		LeaseSeconds: pollingLeaseSeconds,

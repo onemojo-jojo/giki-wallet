@@ -5,7 +5,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/hash-walker/giki-wallet/internal/api"
@@ -31,7 +33,9 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
+	// ctx ends when Docker stops the container, which also stops all background work.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	_ = godotenv.Load()
 
@@ -72,14 +76,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("Unable to connect to database: %v", err)
 	}
-	defer pool.Close()
 
 	inquiryRateLimiter := payment.NewRateLimiter(50)
 
 	// Initialize Worker first
 	newWorker := worker.NewWorker(pool, newMailer)
-	go newWorker.StartJobTicker(ctx, 10)
-	go newWorker.StartStatusTicker(ctx)
 
 	// Initialize Services with dependencies
 	auditService := audit.NewService(pool)
@@ -117,6 +118,8 @@ func main() {
 	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)
 	newWorker.SetStaleFetcher(paymentService.StalePendingRefNos)
+	newWorker.StartJobTicker(ctx, 10)
+	newWorker.StartStatusTicker(ctx)
 
 	feedbackService := feedback.NewService(pool)
 	feedbackHandler := feedback.NewHandler(feedbackService)
@@ -165,9 +168,30 @@ func main() {
 		Handler: handler,
 	}
 	// start the worker
-	transport.StartCleanupWorker(pool, 30*time.Second)
+	cleanupDone := transport.StartCleanupWorker(ctx, pool, 30*time.Second)
 
 	log.Printf("Server starting on port %s\n", port)
-	log.Fatal(server.ListenAndServe())
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.ListenAndServe() }()
 
+	failed := false
+	select {
+	case <-ctx.Done():
+		log.Print("Shutting down")
+	case err := <-serverErr:
+		log.Printf("HTTP server stopped: %v", err)
+		failed = true
+		stop()
+	}
+
+	if err := shutdown(server, newWorker, cleanupDone, shutdownDrainTime); err != nil {
+		// Something still uses the pool, and closing it would wait for that.
+		log.Printf("Shutdown was not clean: %v", err)
+		os.Exit(1)
+	}
+	pool.Close()
+	if failed {
+		os.Exit(1)
+	}
+	log.Print("Shutdown complete")
 }

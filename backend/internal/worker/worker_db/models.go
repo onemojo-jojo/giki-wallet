@@ -206,6 +206,17 @@ type GikiTransportTripStop struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+type GikiTransportUserQuotaOverride struct {
+	UserID        uuid.UUID   `json:"user_id"`
+	Direction     string      `json:"direction"`
+	WeekStart     pgtype.Date `json:"week_start"`
+	ExtraBookings int16       `json:"extra_bookings"`
+	ExpiresAt     time.Time   `json:"expires_at"`
+	Reason        string      `json:"reason"`
+	GrantedBy     pgtype.UUID `json:"granted_by"`
+	CreatedAt     time.Time   `json:"created_at"`
+}
+
 type GikiWalletAccessToken struct {
 	TokenHash string    `json:"token_hash"`
 	UserID    uuid.UUID `json:"user_id"`

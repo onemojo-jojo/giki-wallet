@@ -3,32 +3,44 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
-	"github.com/hash-walker/giki-wallet/internal/common"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	worker "github.com/hash-walker/giki-wallet/internal/worker/worker_db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type JobWorker struct {
-	q              *worker.Queries
-	dbPool         *pgxpool.Pool
-	mailer         *mailer.GraphSender
-	lastHeartbeat  time.Time
-	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
-	staleFetcher   func(ctx context.Context) []string
+	q             *worker.Queries
+	dbPool        *pgxpool.Pool
+	mailer        *mailer.GraphSender
+	lastHeartbeat time.Time
+	reconcileFunc func(ctx context.Context, txnRefNo string, attempt int) error
+	staleFetcher  func(ctx context.Context) []string
+
+	timeLimit func(jobType string) time.Duration
+	loops     sync.WaitGroup
+	// Running jobs use jobsCtx, not the context of the loops, so a shutdown can let them finish.
+	jobsCtx    context.Context
+	cancelJobs context.CancelCauseFunc
 }
 
 func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
+	jobsCtx, cancelJobs := context.WithCancelCause(context.Background())
 	return &JobWorker{
 		q:             worker.New(dbPool),
 		dbPool:        dbPool,
 		mailer:        mailer,
 		lastHeartbeat: time.Now(),
+		timeLimit:     jobTimeLimit,
+		jobsCtx:       jobsCtx,
+		cancelJobs:    cancelJobs,
 	}
 }
 
@@ -67,9 +79,12 @@ func (w *JobWorker) EnqueueIn(ctx context.Context, jobType string, payload inter
 	return nil
 }
 
+// StartJobTicker starts the workers and returns. They stop claiming jobs when ctx ends.
 func (w *JobWorker) StartJobTicker(ctx context.Context, workerCount int) {
 	for i := range workerCount {
+		w.loops.Add(1)
 		go func(workerID int) {
+			defer w.loops.Done()
 			time.Sleep(time.Duration(workerID*100) * time.Millisecond)
 			ticker := time.NewTicker(200 * time.Millisecond)
 			defer ticker.Stop()
@@ -85,7 +100,16 @@ func (w *JobWorker) StartJobTicker(ctx context.Context, workerCount int) {
 	}
 }
 
+// StartStatusTicker starts the periodic maintenance and returns. It stops when ctx ends.
 func (w *JobWorker) StartStatusTicker(ctx context.Context) {
+	w.loops.Add(1)
+	go func() {
+		defer w.loops.Done()
+		w.runStatusTicker(ctx)
+	}()
+}
+
+func (w *JobWorker) runStatusTicker(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Minute)
 	pruneTicker := time.NewTicker(1 * time.Hour)
 	reconcileTicker := time.NewTicker(3 * time.Minute)
@@ -106,10 +130,14 @@ func (w *JobWorker) StartStatusTicker(ctx context.Context) {
 			if err := w.q.AutoCloseTrips(ctx); err != nil {
 				middleware.LogAppError(err, "Error closing trips")
 			}
+			w.recoverStaleJobs(ctx)
 		case <-pruneTicker.C:
 			// Cleanup old data to maintain DB scale
 			if err := w.q.PruneCompletedJobs(ctx); err != nil {
 				middleware.LogAppError(err, "Error pruning jobs")
+			}
+			if err := w.q.PruneFailedJobs(ctx); err != nil {
+				middleware.LogAppError(err, "Error pruning failed jobs")
 			}
 			if err := w.q.PruneExpiredTokens(ctx); err != nil {
 				middleware.LogAppError(err, "Error pruning access tokens")
@@ -141,7 +169,7 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 			TxnRefNo: txnRefNo,
 			Attempt:  1,
 		}
-		if err := w.Enqueue(ctx, "RECONCILE_PAYMENT", payload); err != nil {
+		if err := w.Enqueue(ctx, reconcilePaymentJob, payload); err != nil {
 			middleware.LogAppError(err, "[reconciliation] Failed to enqueue job for "+txnRefNo)
 		} else {
 			log.Printf("[reconciliation] Enqueued RECONCILE_PAYMENT for %s", txnRefNo)
@@ -149,46 +177,64 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 	}
 }
 
-
 func (w *JobWorker) processNextJob(ctx context.Context) {
-	job, err := w.q.FetchNextJob(ctx)
-	if err != nil {
+	if ctx.Err() != nil {
 		return
 	}
+	job, err := w.claimJob(ctx)
+	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			middleware.LogAppError(err, "Error fetching next job")
+			// Workers poll every 200ms: do not flood the log while the database is down.
+			select {
+			case <-ctx.Done():
+			case <-time.After(fetchErrorPause):
+			}
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		w.releaseJob(job)
+		return
+	}
+	w.finishJob(job, w.runJob(job))
+}
 
-	var processErr error
+// runJob runs the job's handler within its time limit.
+func (w *JobWorker) runJob(job worker.GikiWalletJob) error {
+	ctx, cancel := context.WithTimeoutCause(w.jobsCtx, w.timeLimit(job.JobType), errJobTimeLimit)
+	defer cancel()
 
+	err := w.handleJob(ctx, job)
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", context.Cause(ctx), err)
+	}
+	return err
+}
+
+func (w *JobWorker) handleJob(ctx context.Context, job worker.GikiWalletJob) error {
 	switch job.JobType {
 	case "SEND_STUDENT_VERIFY_EMAIL":
-		processErr = w.handleStudentVerification(job.Payload)
+		return w.handleStudentVerification(ctx, job.Payload)
 	case "SEND_EMPLOYEE_WAIT_EMAIL":
-		processErr = w.handleEmployeeWait(job.Payload)
+		return w.handleEmployeeWait(ctx, job.Payload)
 	case "SEND_EMPLOYEE_APPROVED_EMAIL":
-		processErr = w.handleEmployeeApproved(job.Payload)
+		return w.handleEmployeeApproved(ctx, job.Payload)
 	case "SEND_EMPLOYEE_REJECTED_EMAIL":
-		processErr = w.handleEmployeeRejected(job.Payload)
+		return w.handleEmployeeRejected(ctx, job.Payload)
 	case "SEND_TICKET_CONFIRMATION":
-		processErr = w.handleTicketConfirmation(job.Payload)
+		return w.handleTicketConfirmation(ctx, job.Payload)
 	case "SEND_TICKET_CANCELLED":
-		processErr = w.handleTicketCancelled(job.Payload)
+		return w.handleTicketCancelled(ctx, job.Payload)
 	case "SEND_ACCOUNT_CREATED_EMAIL":
-		processErr = w.handleAccountCreated(job.Payload)
+		return w.handleAccountCreated(ctx, job.Payload)
 	case "SEND_PASSWORD_RESET_EMAIL":
-		processErr = w.handlePasswordReset(job.Payload)
-	case "RECONCILE_PAYMENT":
-		processErr = w.handlePaymentReconciliation(ctx, job.Payload)
+		return w.handlePasswordReset(ctx, job.Payload)
+	case reconcilePaymentJob:
+		return w.handlePaymentReconciliation(ctx, job.Payload)
 	default:
 		log.Printf("Unknown job type: %s", job.JobType)
-		processErr = fmt.Errorf("unknown job type")
-	}
-
-	if processErr != nil {
-		w.q.FailJob(ctx, worker.FailJobParams{
-			ID:        job.ID,
-			LastError: common.StringToText(processErr.Error()),
-		})
-	} else {
-		w.q.CompleteJob(ctx, job.ID)
+		return fmt.Errorf("unknown job type")
 	}
 }
 
@@ -206,78 +252,78 @@ func (w *JobWorker) handlePaymentReconciliation(ctx context.Context, payload jso
 	return w.reconcileFunc(ctx, data.TxnRefNo, data.Attempt)
 }
 
-func (w *JobWorker) handleStudentVerification(payload json.RawMessage) error {
+func (w *JobWorker) handleStudentVerification(ctx context.Context, payload json.RawMessage) error {
 
 	var data StudentVerifyPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Verify your GIKI Account", "verify.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Verify your GIKI Account", "verify.html", data)
 }
 
-func (w *JobWorker) handleEmployeeWait(payload json.RawMessage) error {
+func (w *JobWorker) handleEmployeeWait(ctx context.Context, payload json.RawMessage) error {
 	var data EmployeeWaitPayload
 
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Application Received", "pending.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Application Received", "pending.html", data)
 }
 
-func (w *JobWorker) handleEmployeeApproved(payload json.RawMessage) error {
+func (w *JobWorker) handleEmployeeApproved(ctx context.Context, payload json.RawMessage) error {
 	var data EmployeeApprovedPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Account Approved!", "employee_approved.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Account Approved!", "employee_approved.html", data)
 }
 
-func (w *JobWorker) handleEmployeeRejected(payload json.RawMessage) error {
+func (w *JobWorker) handleEmployeeRejected(ctx context.Context, payload json.RawMessage) error {
 	var data EmployeeWaitPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Application Status", "rejected.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Application Status", "rejected.html", data)
 }
 
-func (w *JobWorker) handleTicketConfirmation(payload json.RawMessage) error {
+func (w *JobWorker) handleTicketConfirmation(ctx context.Context, payload json.RawMessage) error {
 	var data TicketConfirmedPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Booking Confirmation", "ticket_confirmed.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Booking Confirmation", "ticket_confirmed.html", data)
 }
 
-func (w *JobWorker) handleTicketCancelled(payload json.RawMessage) error {
+func (w *JobWorker) handleTicketCancelled(ctx context.Context, payload json.RawMessage) error {
 	var data TicketCancelledPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Trip Cancellation Notice", "ticket_cancelled.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Trip Cancellation Notice", "ticket_cancelled.html", data)
 }
 
-func (w *JobWorker) handleAccountCreated(payload json.RawMessage) error {
+func (w *JobWorker) handleAccountCreated(ctx context.Context, payload json.RawMessage) error {
 	var data AccountCreatedPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Welcome to GIKI Transport", "account_created.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Welcome to GIKI Transport", "account_created.html", data)
 }
 
-func (w *JobWorker) handlePasswordReset(payload json.RawMessage) error {
+func (w *JobWorker) handlePasswordReset(ctx context.Context, payload json.RawMessage) error {
 	var data PasswordResetPayload
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return err
 	}
 
-	return w.mailer.SendTemplate(data.Email, "Reset Your GIKI Password", "reset_password.html", data)
+	return w.mailer.SendTemplate(ctx, data.Email, "Reset Your GIKI Password", "reset_password.html", data)
 }
 func (w *JobWorker) GetStatus(ctx context.Context) (map[string]interface{}, error) {
 	stats, err := w.q.GetJobStats(ctx)

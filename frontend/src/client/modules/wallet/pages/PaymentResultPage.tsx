@@ -5,12 +5,14 @@ import { CheckCircle2, XCircle, Clock, ArrowRight, Home, RefreshCcw } from 'luci
 import { Button } from '@/shared/components/ui/button';
 import { useWalletModuleStore } from '../store';
 import { getTransactionStatus } from '../api';
+import { useJazzCashDown } from '../hooks/useJazzCashDown';
 import { PaymentStatus } from '../types';
 
 const PaymentResultPage = () => {
     const [searchParams] = useSearchParams();
     const navigate = useNavigate();
     const { fetchBalance } = useWalletModuleStore();
+    const { isJazzCashDown } = useJazzCashDown();
     const [resolvedStatus, setResolvedStatus] = useState<PaymentStatus | null>(null);
     const [gatewayMessage, setGatewayMessage] = useState<string | null>(null);
 
@@ -118,9 +120,10 @@ const PaymentResultPage = () => {
                     <Button
                         variant="ghost"
                         onClick={() => navigate('/top-up')}
+                        disabled={isJazzCashDown}
                         className="w-full py-4 rounded-xl font-bold text-gray-500 hover:text-gray-900"
                     >
-                        {isFailed ? 'Try Again' : 'View Wallet'}
+                        {isJazzCashDown ? 'Top-ups unavailable' : isFailed ? 'Try Again' : 'View Wallet'}
                     </Button>
                 </div>
             </div>

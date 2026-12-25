@@ -13,17 +13,20 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 )
 
 type Handler struct {
-	service *Service
-	audit   *audit.Service
+	service   *Service
+	audit     *audit.Service
+	turnstile turnstile.Verifier
 }
 
-func NewHandler(service *Service, audit *audit.Service) *Handler {
+func NewHandler(service *Service, audit *audit.Service, verifier turnstile.Verifier) *Handler {
 	return &Handler{
-		service: service,
-		audit:   audit,
+		service:   service,
+		audit:     audit,
+		turnstile: verifier,
 	}
 }
 
@@ -45,6 +48,21 @@ func (h *Handler) HandlerRegister(w http.ResponseWriter, r *http.Request) {
 
 	if params.Email == "" || params.Password == "" {
 		middleware.HandleError(w, commonerrors.ErrMissingField.WithDetails("fields", "email, password"), requestID)
+		return
+	}
+
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, params.TurnstileToken, ip, turnstile.SignupAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionCaptchaFailure,
+				Details:   map[string]interface{}{"email": params.Email, "action": turnstile.SignupAction, "code": turnstile.FailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		middleware.HandleError(w, err, requestID)
 		return
 	}
 
@@ -146,27 +164,13 @@ func (h *Handler) HandlerRejectEmployee(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	result, err := h.service.RejectEmployee(r.Context(), userID)
+	err = h.service.RejectEmployee(r.Context(), userID)
 	if err != nil {
 		middleware.HandleError(w, err, requestID)
 		return
 	}
 
-	details := map[string]any{
-		"target_user_id":          userID.String(),
-		"email":                   result.Email,
-		"name":                    result.Name,
-		"account_deleted":         result.AccountDeleted,
-		"account_retained":        result.AccountRetained,
-		"account_deletion_failed": result.AccountDeletionFailed,
-		"deletion_error_code":     result.DeletionErrorCode,
-		"rejection_committed":     result.RejectionCommitted,
-		"notification_status":     result.NotificationStatus,
-		"already_rejected":        result.AlreadyRejected,
-	}
-	h.logAdminAction(r.Context(), r, audit.ActionAdminRejectEmployee, &userID, details)
-
-	common.ResponseWithJSON(w, http.StatusOK, result, requestID)
+	common.ResponseWithJSON(w, http.StatusOK, nil, requestID)
 }
 
 func (h *Handler) HandlerAdminCreateUser(w http.ResponseWriter, r *http.Request) {

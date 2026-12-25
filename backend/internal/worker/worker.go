@@ -7,7 +7,6 @@ import (
 	"log"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/common"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
@@ -16,12 +15,12 @@ import (
 )
 
 type JobWorker struct {
-	q             *worker.Queries
-	dbPool        *pgxpool.Pool
-	mailer        *mailer.GraphSender
-	lastHeartbeat time.Time
-	reconcileFunc func(ctx context.Context, txnRefNo string, attempt int) error
-	staleFetcher  func(ctx context.Context) []string
+	q              *worker.Queries
+	dbPool         *pgxpool.Pool
+	mailer         *mailer.GraphSender
+	lastHeartbeat  time.Time
+	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
+	staleFetcher   func(ctx context.Context) []string
 }
 
 func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
@@ -113,7 +112,10 @@ func (w *JobWorker) StartStatusTicker(ctx context.Context) {
 				middleware.LogAppError(err, "Error pruning jobs")
 			}
 			if err := w.q.PruneExpiredTokens(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning tokens")
+				middleware.LogAppError(err, "Error pruning access tokens")
+			}
+			if err := w.q.PruneExpiredRefreshTokens(ctx); err != nil {
+				middleware.LogAppError(err, "Error pruning refresh tokens")
 			}
 		case <-reconcileTicker.C:
 			w.runReconciliationSweep(ctx)
@@ -147,15 +149,13 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 	}
 }
 
+
 func (w *JobWorker) processNextJob(ctx context.Context) {
 	job, err := w.q.FetchNextJob(ctx)
 	if err != nil {
 		return
 	}
-	w.processJob(ctx, job)
-}
 
-func (w *JobWorker) processJob(ctx context.Context, job worker.GikiWalletJob) {
 	var processErr error
 
 	switch job.JobType {
@@ -166,14 +166,6 @@ func (w *JobWorker) processJob(ctx context.Context, job worker.GikiWalletJob) {
 	case "SEND_EMPLOYEE_APPROVED_EMAIL":
 		processErr = w.handleEmployeeApproved(job.Payload)
 	case "SEND_EMPLOYEE_REJECTED_EMAIL":
-		if rejectedUserID, ok := rejectedUserIDFromPayload(job.Payload); ok {
-			if err := w.q.MarkRejectionNotificationProcessing(ctx, rejectedUserID); err != nil {
-				middleware.LogAppError(
-					fmt.Errorf("rejection notification: mark processing for user %s: %w", rejectedUserID, err),
-					"rejection-notification-ledger",
-				)
-			}
-		}
 		processErr = w.handleEmployeeRejected(job.Payload)
 	case "SEND_TICKET_CONFIRMATION":
 		processErr = w.handleTicketConfirmation(job.Payload)
@@ -195,59 +187,8 @@ func (w *JobWorker) processJob(ctx context.Context, job worker.GikiWalletJob) {
 			ID:        job.ID,
 			LastError: common.StringToText(processErr.Error()),
 		})
-		if job.JobType == "SEND_EMPLOYEE_REJECTED_EMAIL" {
-			w.syncRejectionNotificationAfterFailure(ctx, job)
-		}
 	} else {
 		w.q.CompleteJob(ctx, job.ID)
-		if job.JobType == "SEND_EMPLOYEE_REJECTED_EMAIL" {
-			if rejectedUserID, ok := rejectedUserIDFromPayload(job.Payload); ok {
-				if err := w.q.MarkRejectionNotificationSent(ctx, rejectedUserID); err != nil {
-					middleware.LogAppError(
-						fmt.Errorf("rejection notification: mark sent for user %s: %w", rejectedUserID, err),
-						"rejection-notification-ledger",
-					)
-				}
-			}
-		}
-	}
-}
-
-func rejectedUserIDFromPayload(payload json.RawMessage) (uuid.UUID, bool) {
-	var data EmployeeWaitPayload
-	if err := json.Unmarshal(payload, &data); err != nil {
-		return uuid.Nil, false
-	}
-	if data.RejectedUserID == "" {
-		return uuid.Nil, false
-	}
-	id, err := uuid.Parse(data.RejectedUserID)
-	if err != nil {
-		return uuid.Nil, false
-	}
-	return id, true
-}
-
-func (w *JobWorker) syncRejectionNotificationAfterFailure(ctx context.Context, job worker.GikiWalletJob) {
-	updated, err := w.q.GetJobByID(ctx, job.ID)
-	if err != nil {
-		return
-	}
-	if updated.Status != "FAILED" {
-		return
-	}
-	rejectedUserID, ok := rejectedUserIDFromPayload(job.Payload)
-	if !ok {
-		return
-	}
-	if err := w.q.MarkRejectionNotificationFailed(ctx, worker.MarkRejectionNotificationFailedParams{
-		RejectedUserID: rejectedUserID,
-		LastError:      updated.LastError,
-	}); err != nil {
-		middleware.LogAppError(
-			fmt.Errorf("rejection notification: mark failed for user %s: %w", rejectedUserID, err),
-			"rejection-notification-ledger",
-		)
 	}
 }
 

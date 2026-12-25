@@ -17,8 +17,9 @@ type RegisterRequest struct {
 	BatchYear   int32  `json:"batch_year,omitempty"`  // For students
 	EmployeeID  string `json:"employee_id,omitempty"` // For employees
 	Password    string `json:"password"`
-	PhoneNumber string `json:"phone_number"`
-	Gender      string `json:"gender,omitempty"`
+	PhoneNumber    string `json:"phone_number"`
+	Gender         string `json:"gender,omitempty"`
+	TurnstileToken string `json:"turnstile_token"`
 }
 
 type User struct {
@@ -99,43 +100,20 @@ func mapDBEmployeeToEmployee(e userdb.GikiWalletEmployeeProfile) Employee {
 }
 
 type AdminUser struct {
-	ID          uuid.UUID  `json:"id"`
-	Name        string     `json:"name"`
-	Email       string     `json:"email"`
-	PhoneNumber string     `json:"phone_number"`
-	IsActive    bool       `json:"is_active"`
-	IsVerified  bool       `json:"is_verified"`
-	UserType    string     `json:"user_type"`
-	Gender      string     `json:"gender"`
-	RejectedAt  *time.Time `json:"rejected_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
-}
-
-const (
-	NotificationStatusEnqueued         = "enqueued"
-	NotificationStatusAlreadyQueued    = "already_queued"
-	NotificationStatusAlreadyDelivered = "already_delivered"
-	NotificationStatusEnqueueFailed      = "enqueue_failed"
-	NotificationStatusDeliveryFailed     = "delivery_failed"
-)
-
-// RejectEmployeeResult describes the outcome of rejecting an employee application.
-type RejectEmployeeResult struct {
-	User                  *AdminUser `json:"user,omitempty"`
-	AccountDeleted        bool       `json:"account_deleted"`
-	AccountRetained       bool       `json:"account_retained"`
-	AccountDeletionFailed bool       `json:"account_deletion_failed"`
-	DeletionErrorCode     string     `json:"deletion_error_code,omitempty"`
-	RejectionCommitted    bool       `json:"rejection_committed"`
-	NotificationStatus    string     `json:"notification_status"`
-	AlreadyRejected       bool       `json:"already_rejected"`
-	Email                 string     `json:"-"`
-	Name                  string     `json:"-"`
+	ID          uuid.UUID `json:"id"`
+	Name        string    `json:"name"`
+	Email       string    `json:"email"`
+	PhoneNumber string    `json:"phone_number"`
+	IsActive    bool      `json:"is_active"`
+	IsVerified  bool      `json:"is_verified"`
+	UserType    string    `json:"user_type"`
+	Gender      string    `json:"gender"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func mapDBAdminUserToAdminUser(u userdb.ListUsersRow) AdminUser {
-	admin := AdminUser{
+	return AdminUser{
 		ID:          u.ID,
 		Name:        u.Name,
 		Email:       u.Email,
@@ -147,11 +125,6 @@ func mapDBAdminUserToAdminUser(u userdb.ListUsersRow) AdminUser {
 		CreatedAt:   u.CreatedAt,
 		UpdatedAt:   u.UpdatedAt,
 	}
-	if u.RejectedAt.Valid {
-		t := u.RejectedAt.Time
-		admin.RejectedAt = &t
-	}
-	return admin
 }
 
 func mapDBUpdateUserStatusToAdminUser(u userdb.UpdateUserStatusRow) AdminUser {
@@ -167,32 +140,6 @@ func mapDBUpdateUserStatusToAdminUser(u userdb.UpdateUserStatusRow) AdminUser {
 		CreatedAt:   u.CreatedAt,
 		UpdatedAt:   u.UpdatedAt,
 	}
-}
-
-func mapDBUpdateUserStatusToAdminUserWithRejected(u userdb.UpdateUserStatusRow, rejectedAt time.Time) AdminUser {
-	admin := mapDBUpdateUserStatusToAdminUser(u)
-	admin.RejectedAt = &rejectedAt
-	return admin
-}
-
-func adminUserFromGetUserByID(u userdb.GetUserByIDRow, rejectedAt pgtype.Timestamptz) AdminUser {
-	admin := AdminUser{
-		ID:          u.ID,
-		Name:        u.Name,
-		Email:       u.Email,
-		PhoneNumber: u.PhoneNumber,
-		IsActive:    u.IsActive,
-		IsVerified:  u.IsVerified,
-		UserType:    u.UserType,
-		Gender:      common.TextToString(u.Gender),
-		CreatedAt:   u.CreatedAt,
-		UpdatedAt:   u.UpdatedAt,
-	}
-	if rejectedAt.Valid {
-		t := rejectedAt.Time
-		admin.RejectedAt = &t
-	}
-	return admin
 }
 
 type UsersListWithPagination struct {

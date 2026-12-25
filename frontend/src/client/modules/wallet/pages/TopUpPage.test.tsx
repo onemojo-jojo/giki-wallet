@@ -172,7 +172,10 @@ describe("TopUpPage JazzCash banner", () => {
             vi.mocked(getTransactionStatus).mockResolvedValue(pending)
             await submit()
 
-            await advance(181_000)
+            await advance(1_000)
+            expect(screen.getByText("Waiting for Approval...")).toBeInTheDocument()
+            vi.setSystemTime(Date.now() + 180_000)
+            await advance(1_000)
             expect(screen.getByText("Confirming Your Payment")).toBeInTheDocument()
             expect(screen.queryByRole("button", { name: "Try Again" })).not.toBeInTheDocument()
 

@@ -51,6 +51,7 @@ const pay = async () => {
     fireEvent.click(screen.getByRole("button", { name: "Pay with JazzCash" }))
     await advance(0)
 }
+const signIn = (id: string) => act(() => useAuthStore.setState({ user: { id } as AuthUser }))
 const tryAgain = () => screen.queryByRole("button", { name: "Try Again" })
 const expectConfirming = () => {
     expect(screen.getByText("Confirming Your Payment")).toBeInTheDocument()
@@ -205,7 +206,6 @@ describe("top-up recovery over HTTP", () => {
     })
 
     it("does not show the payment to another account", async () => {
-        const signIn = (id: string) => act(() => useAuthStore.setState({ user: { id } as AuthUser }))
         let reply!: (value: unknown) => void
         topUp = () => new Promise((resolve) => { reply = resolve })
         signIn("a")
@@ -222,4 +222,50 @@ describe("top-up recovery over HTTP", () => {
         expect(screen.queryByText("Payment Successful!")).not.toBeInTheDocument()
         expect(lookups()).toHaveLength(0)
     })
+
+    // React stops the old polling loop one microtask after the account changes. The switch is
+    // tried at every step of the reply's way back, so that it also lands inside that gap.
+    it.each([
+        ["reference", "success", payment("SUCCESS")],
+        ["reference", "failure", payment("FAILED")],
+        ["key", "success", payment("SUCCESS")],
+        ["key", "open payment", payment("PENDING")],
+        ["key", "missing payment", notFound],
+    ])("drops a status check by %s that returns a %s while another account signs in", async (kind, _, result) => {
+        const path = kind === "key" ? "/payment/status/key/" : "/payment/status/T1"
+        const cleared = { status: "idle", txnRefNo: null, errorMessage: null }
+        let sawReplyFirst = false
+
+        for (let steps = 0; !sawReplyFirst; steps++) {
+            expect(steps).toBeLessThan(60)
+            signIn("a")
+            topUp = kind === "key" ? networkError : payment("PENDING")
+            byKey = notFound
+            await pay()
+
+            let finish!: () => void
+            byKey = byRef = (config) =>
+                new Promise((resolve, reject) => { finish = () => result(config).then(resolve, reject) })
+            await advance(kind === "key" ? 10_000 : 1_000)
+            const checks = sent(path).length
+            const balanceRequests = sent("/wallet/balance").length
+            const open = useWalletModuleStore.getState()
+
+            finish()
+            for (let i = 0; i < steps; i++) await Promise.resolve()
+            // Once the reply is applied before the switch, every earlier step has been tried.
+            const now = useWalletModuleStore.getState()
+            sawReplyFirst = now.status !== open.status || now.txnRefNo !== open.txnRefNo
+            useAuthStore.setState({ user: { id: "b" } as AuthUser })
+
+            await advance(0)
+            expect(useWalletModuleStore.getState(), `after ${steps} steps`).toMatchObject(cleared)
+            await advance(20_000)
+            expect(useWalletModuleStore.getState()).toMatchObject(cleared)
+            // A reply applied before the switch may refresh its own balance.
+            if (!sawReplyFirst) expect(sent("/wallet/balance")).toHaveLength(balanceRequests)
+            expect(sent(path)).toHaveLength(checks)
+            cleanup()
+        }
+    }, 30_000)
 })

@@ -27,6 +27,11 @@ const failPayment = (message: string) => {
     setStatus('failed');
 };
 
+// The key stays fixed while a payment is open and changes when another account signs in, so
+// it tells whether a late response still belongs to the payment on screen.
+const isCurrentPayment = (key: string) =>
+    useWalletModuleStore.getState().formData.idempotency_key === key;
+
 // PENDING and UNKNOWN both leave the payment open.
 const applyResult = (result: TopUpResult) => {
     const { txnRefNo, setStatus, setTxnRefNo, fetchBalance } = useWalletModuleStore.getState();
@@ -57,6 +62,8 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         setErrorMessage,
         resetPaymentState: reset
     } = useWalletModuleStore();
+
+    const paymentKey = formData.idempotency_key;
 
     // --- Derived State for UI ---
 
@@ -102,13 +109,9 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         setStatus('processing');
 
         // The request outlives this page: leaving must not cancel a payment midway.
-        // The key changes only when another account signs in, and then the result is not theirs.
-        const isCurrent = () =>
-            useWalletModuleStore.getState().formData.idempotency_key === request.idempotency_key;
-
         try {
             const result = await topUp(request);
-            if (!isCurrent()) return;
+            if (!isCurrentPayment(request.idempotency_key)) return;
 
             if (result.redirect && result.status !== 'SUCCESS') {
                 const url = result.redirect.startsWith('/') ? window.location.origin + result.redirect : result.redirect;
@@ -117,7 +120,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
             }
             applyResult(result);
         } catch (err: unknown) {
-            if (!isCurrent()) return;
+            if (!isCurrentPayment(request.idempotency_key)) return;
             if (isDefinitiveRefusal(err)) {
                 failPayment(getErrorMessage(err));
                 return;
@@ -149,18 +152,20 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
         if (!isPaymentInProgress(status) || (!txnRefNo && status !== 'confirming')) return;
 
         const interval = status === 'processing' ? POLL_INTERVAL_MS : SLOW_POLL_INTERVAL_MS;
+        // The store changes at once, but React runs the cleanup below slightly later.
         let stopped = false;
+        const isStale = () => stopped || !isCurrentPayment(paymentKey);
         let notFound = 0;
 
         const poll = async () => {
             try {
                 const result = txnRefNo
                     ? await getTransactionStatus(txnRefNo)
-                    : await getTransactionStatusByKey(useWalletModuleStore.getState().formData.idempotency_key);
-                if (stopped) return;
+                    : await getTransactionStatusByKey(paymentKey);
+                if (isStale()) return;
                 applyResult(result);
             } catch (err) {
-                if (stopped) return;
+                if (isStale()) return;
                 if (!txnRefNo && extractAPIError(err).code === PaymentErrorCode.TRANSACTION_NOT_FOUND) {
                     notFound += 1;
                     if (notFound >= NOT_FOUND_LOOKUPS) {
@@ -178,7 +183,7 @@ export const useJazzCashPayment = (amount: number, phoneNumber: string, cnicLast
             stopped = true;
             clearTimeout(timer);
         };
-    }, [status, txnRefNo]);
+    }, [status, txnRefNo, paymentKey]);
 
     return {
         status,

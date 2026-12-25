@@ -1,35 +1,94 @@
 package monitoring
 
 import (
-	"fmt"
 	"net/http"
-	"sort"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Metrics exposes low-cardinality HTTP and pgxpool metrics in Prometheus text format.
+// Revision is the Git commit of the build. backend/Dockerfile sets it.
+var Revision = "unknown"
+
+// PanicsRecovered counts panics that middleware.ErrorHandler caught. A panic after
+// the response has started is not a 5xx, so request counts alone can miss it.
+var PanicsRecovered = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "giki_backend_panics_recovered_total",
+	Help: "Panics recovered while handling HTTP requests.",
+})
+
+// Top-ups wait for the gateway, so the buckets go well past 10 seconds.
+var durationBuckets = []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 120}
+
+// Metrics exposes HTTP, connection pool, runtime and build metrics to Prometheus.
+// Label values come only from fixed sets: never from paths, queries or raw methods.
 type Metrics struct {
-	pool     *pgxpool.Pool
-	mu       sync.Mutex
-	requests map[string]*requestStat
+	http.Handler
+	registry *prometheus.Registry
+	requests *prometheus.CounterVec
+	duration *prometheus.HistogramVec
+	inFlight prometheus.Gauge
 }
-
-type requestStat struct {
-	count    uint64
-	duration float64
-	buckets  []uint64
-}
-
-var bounds = []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}
 
 func New(pool *pgxpool.Pool) *Metrics {
-	return &Metrics{pool: pool, requests: make(map[string]*requestStat)}
+	labels := []string{"method", "route", "status"}
+	m := &Metrics{
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "giki_backend_http_requests_total",
+			Help: "HTTP requests handled.",
+		}, labels),
+		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "giki_backend_http_request_duration_seconds",
+			Help:    "HTTP request duration in seconds.",
+			Buckets: durationBuckets,
+		}, labels),
+		inFlight: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "giki_backend_http_requests_in_flight",
+			Help: "HTTP requests being handled now.",
+		}),
+	}
+	build := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name:        "giki_backend_build_info",
+		Help:        "Always 1. The labels identify the running build.",
+		ConstLabels: prometheus.Labels{"revision": Revision, "goversion": runtime.Version()},
+	})
+	build.Set(1)
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(m.requests, m.duration, m.inFlight, PanicsRecovered, build, poolCollector{pool},
+		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	m.registry = registry
+	// One failing collector must not hide the rest: BackendDown fires on a failed scrape.
+	m.Handler = promhttp.HandlerFor(registry, promhttp.HandlerOpts{ErrorHandling: promhttp.ContinueOnError})
+	return m
+}
+
+// Register adds metrics that other packages own.
+func (m *Metrics) Register(collectors ...prometheus.Collector) {
+	m.registry.MustRegister(collectors...)
+}
+
+// InitRoutes starts the server error counters of every route at zero. Prometheus
+// ignores the first value of a new series, so without this a route's first errors
+// would not count as an increase. Call it after the routes are mounted.
+func (m *Metrics) InitRoutes(routes chi.Routes) error {
+	return chi.Walk(routes, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		// chi drops the trailing slash from the pattern it reports for a request.
+		if route != "/" {
+			route = strings.TrimSuffix(route, "/")
+		}
+		for _, status := range []string{"500", "502", "503", "504"} {
+			m.requests.WithLabelValues(methodLabel(method), route, status)
+		}
+		return nil
+	})
 }
 
 func (m *Metrics) Middleware(next http.Handler) http.Handler {
@@ -38,6 +97,8 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		m.inFlight.Inc()
+		defer m.inFlight.Dec()
 		wrapped := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		start := time.Now()
 		next.ServeHTTP(wrapped, r)
@@ -45,23 +106,20 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 		if route == "" {
 			route = "unmatched"
 		}
-		key := r.Method + "\x00" + route + "\x00" + strconv.Itoa(wrapped.status)
-		m.mu.Lock()
-		stat := m.requests[key]
-		if stat == nil {
-			stat = &requestStat{buckets: make([]uint64, len(bounds))}
-			m.requests[key] = stat
-		}
-		elapsed := time.Since(start).Seconds()
-		stat.count++
-		stat.duration += elapsed
-		for i, bound := range bounds {
-			if elapsed <= bound {
-				stat.buckets[i]++
-			}
-		}
-		m.mu.Unlock()
+		method, status := methodLabel(r.Method), strconv.Itoa(wrapped.status)
+		m.requests.WithLabelValues(method, route, status).Inc()
+		m.duration.WithLabelValues(method, route, status).Observe(time.Since(start).Seconds())
 	})
+}
+
+// methodLabel keeps invented HTTP methods from creating new series.
+func methodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodDelete, http.MethodOptions, http.MethodConnect, http.MethodTrace:
+		return method
+	}
+	return "other"
 }
 
 type statusWriter struct {
@@ -92,53 +150,39 @@ func (w *statusWriter) Flush() {
 	}
 }
 
-func (m *Metrics) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	keys := make([]string, 0, len(m.requests))
-	for key := range m.requests {
-		keys = append(keys, key)
+var (
+	poolConnections     = prometheus.NewDesc("giki_backend_db_pool_connections", "Database pool connections by state.", []string{"state"}, nil)
+	poolMaxConnections  = prometheus.NewDesc("giki_backend_db_pool_max_connections", "Configured maximum database pool connections.", nil, nil)
+	poolAcquires        = prometheus.NewDesc("giki_backend_db_pool_acquire_total", "Total database pool acquisitions.", nil, nil)
+	poolEmptyAcquires   = prometheus.NewDesc("giki_backend_db_pool_empty_acquire_total", "Acquisitions that found the pool empty and waited.", nil, nil)
+	poolCanceled        = prometheus.NewDesc("giki_backend_db_pool_canceled_acquire_total", "Canceled database pool acquisitions.", nil, nil)
+	poolAcquireDuration = prometheus.NewDesc("giki_backend_db_pool_acquire_duration_seconds_total", "Total time spent acquiring connections.", nil, nil)
+)
+
+// poolCollector reads the pool once per scrape, so its values agree with each other.
+type poolCollector struct{ pool *pgxpool.Pool }
+
+func (c poolCollector) Describe(ch chan<- *prometheus.Desc) {
+	for _, desc := range []*prometheus.Desc{poolConnections, poolMaxConnections, poolAcquires, poolEmptyAcquires, poolCanceled, poolAcquireDuration} {
+		ch <- desc
 	}
-	sort.Strings(keys)
-	fmt.Fprintln(w, "# HELP giki_backend_http_requests_total HTTP requests handled.")
-	fmt.Fprintln(w, "# TYPE giki_backend_http_requests_total counter")
-	for _, key := range keys {
-		parts := strings.Split(key, "\x00")
-		fmt.Fprintf(w, "giki_backend_http_requests_total{method=%q,route=%q,status=%q} %d\n", parts[0], parts[1], parts[2], m.requests[key].count)
+}
+
+func (c poolCollector) Collect(ch chan<- prometheus.Metric) {
+	stat := c.pool.Stat()
+	gauge := func(desc *prometheus.Desc, value int32, labels ...string) {
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, float64(value), labels...)
 	}
-	fmt.Fprintln(w, "# HELP giki_backend_http_request_duration_seconds HTTP request duration in seconds.")
-	fmt.Fprintln(w, "# TYPE giki_backend_http_request_duration_seconds histogram")
-	for _, key := range keys {
-		parts, stat := strings.Split(key, "\x00"), m.requests[key]
-		labels := fmt.Sprintf("method=%q,route=%q,status=%q", parts[0], parts[1], parts[2])
-		for i, bound := range bounds {
-			fmt.Fprintf(w, "giki_backend_http_request_duration_seconds_bucket{%s,le=%q} %d\n", labels, strconv.FormatFloat(bound, 'g', -1, 64), stat.buckets[i])
-		}
-		fmt.Fprintf(w, "giki_backend_http_request_duration_seconds_bucket{%s,le=\"+Inf\"} %d\n", labels, stat.count)
-		fmt.Fprintf(w, "giki_backend_http_request_duration_seconds_sum{%s} %s\n", labels, strconv.FormatFloat(stat.duration, 'g', -1, 64))
-		fmt.Fprintf(w, "giki_backend_http_request_duration_seconds_count{%s} %d\n", labels, stat.count)
+	counter := func(desc *prometheus.Desc, value float64) {
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.CounterValue, value)
 	}
-	fmt.Fprintln(w, "# HELP giki_backend_db_pool_connections Database pool connections by state.")
-	fmt.Fprintln(w, "# TYPE giki_backend_db_pool_connections gauge")
-	fmt.Fprintln(w, "# HELP giki_backend_db_pool_max_connections Configured maximum database pool connections.")
-	fmt.Fprintln(w, "# TYPE giki_backend_db_pool_max_connections gauge")
-	fmt.Fprintln(w, "# HELP giki_backend_db_pool_acquire_total Total database pool acquisitions.")
-	fmt.Fprintln(w, "# TYPE giki_backend_db_pool_acquire_total counter")
-	fmt.Fprintln(w, "# HELP giki_backend_db_pool_empty_acquire_total Acquisitions that found the pool empty and waited.")
-	fmt.Fprintln(w, "# TYPE giki_backend_db_pool_empty_acquire_total counter")
-	fmt.Fprintln(w, "# HELP giki_backend_db_pool_canceled_acquire_total Canceled database pool acquisitions.")
-	fmt.Fprintln(w, "# TYPE giki_backend_db_pool_canceled_acquire_total counter")
-	fmt.Fprintln(w, "# HELP giki_backend_db_pool_acquire_duration_seconds_total Total time spent acquiring connections.")
-	fmt.Fprintln(w, "# TYPE giki_backend_db_pool_acquire_duration_seconds_total counter")
-	stat := m.pool.Stat()
-	fmt.Fprintf(w, "giki_backend_db_pool_connections{state=\"total\"} %d\n", stat.TotalConns())
-	fmt.Fprintf(w, "giki_backend_db_pool_connections{state=\"acquired\"} %d\n", stat.AcquiredConns())
-	fmt.Fprintf(w, "giki_backend_db_pool_connections{state=\"idle\"} %d\n", stat.IdleConns())
-	fmt.Fprintf(w, "giki_backend_db_pool_connections{state=\"constructing\"} %d\n", stat.ConstructingConns())
-	fmt.Fprintf(w, "giki_backend_db_pool_max_connections %d\n", stat.MaxConns())
-	fmt.Fprintf(w, "giki_backend_db_pool_acquire_total %d\n", stat.AcquireCount())
-	fmt.Fprintf(w, "giki_backend_db_pool_empty_acquire_total %d\n", stat.EmptyAcquireCount())
-	fmt.Fprintf(w, "giki_backend_db_pool_canceled_acquire_total %d\n", stat.CanceledAcquireCount())
-	fmt.Fprintf(w, "giki_backend_db_pool_acquire_duration_seconds_total %s\n", strconv.FormatFloat(stat.AcquireDuration().Seconds(), 'g', -1, 64))
+	gauge(poolConnections, stat.TotalConns(), "total")
+	gauge(poolConnections, stat.AcquiredConns(), "acquired")
+	gauge(poolConnections, stat.IdleConns(), "idle")
+	gauge(poolConnections, stat.ConstructingConns(), "constructing")
+	gauge(poolMaxConnections, stat.MaxConns())
+	counter(poolAcquires, float64(stat.AcquireCount()))
+	counter(poolEmptyAcquires, float64(stat.EmptyAcquireCount()))
+	counter(poolCanceled, float64(stat.CanceledAcquireCount()))
+	counter(poolAcquireDuration, stat.AcquireDuration().Seconds())
 }

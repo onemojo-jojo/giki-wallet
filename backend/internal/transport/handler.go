@@ -16,17 +16,26 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 )
 
-type Handler struct {
-	service *Service
-	audit   *audit.Service
+type confirmBatchService interface {
+	ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole string, items []ConfirmItem) (*ConfirmBatchResponse, error)
 }
 
-func NewHandler(service *Service, audit *audit.Service) *Handler {
+type Handler struct {
+	service    *Service
+	confirmSvc confirmBatchService
+	audit      *audit.Service
+	turnstile  turnstile.Verifier
+}
+
+func NewHandler(service *Service, audit *audit.Service, verifier turnstile.Verifier) *Handler {
 	return &Handler{
-		service: service,
-		audit:   audit,
+		service:    service,
+		confirmSvc: service,
+		audit:      audit,
+		turnstile:  verifier,
 	}
 }
 
@@ -230,53 +239,92 @@ func (h *Handler) parseUUIDListParam(r *http.Request, key string) ([]uuid.UUID, 
 // =============================================================================
 
 func (h *Handler) HoldSeats(w http.ResponseWriter, r *http.Request) {
+	observeBooking(w, r, bookingHold, h.holdSeats)
+}
+
+func (h *Handler) holdSeats(w http.ResponseWriter, r *http.Request) error {
 	requestID := middleware.GetRequestID(r.Context())
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
-		middleware.HandleError(w, commonerrors.ErrUnauthorized, requestID)
-		return
+		return commonerrors.ErrUnauthorized
 	}
 
 	userRole := getUserRoleForTransport(r)
 
 	var req HoldSeatsRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidJSON, err), requestID)
-		return
+		return commonerrors.Wrap(commonerrors.ErrInvalidJSON, err)
+	}
+
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, req.TurnstileToken, ip, turnstile.HoldAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionCaptchaFailure,
+				ActorID:   &userID,
+				Details:   map[string]interface{}{"action": turnstile.HoldAction, "code": turnstile.FailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		return err
 	}
 
 	resp, err := h.service.HoldSeats(r.Context(), userID, userRole, req)
 	if err != nil {
-		middleware.HandleError(w, err, requestID)
-		return
+		return err
 	}
 
 	common.ResponseWithJSON(w, http.StatusCreated, resp, requestID)
+	return nil
 }
 
 func (h *Handler) ConfirmBatch(w http.ResponseWriter, r *http.Request) {
+	observeBooking(w, r, bookingConfirm, h.confirmBatch)
+}
+
+func (h *Handler) confirmBatch(w http.ResponseWriter, r *http.Request) error {
 	requestID := middleware.GetRequestID(r.Context())
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
-		middleware.HandleError(w, commonerrors.ErrUnauthorized, requestID)
-		return
+		return commonerrors.ErrUnauthorized
 	}
 
 	userRole := getUserRoleForTransport(r)
 
 	var req ConfirmBatchRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidJSON, err), requestID)
-		return
+		return commonerrors.Wrap(commonerrors.ErrInvalidJSON, err)
 	}
 
-	resp, err := h.service.ConfirmBatch(r.Context(), userID, userRole, req.Confirmations)
+	ip := common.GetClientIP(r)
+	if err := turnstile.Check(r.Context(), h.turnstile, req.TurnstileToken, ip, turnstile.ConfirmBookingAction); err != nil {
+		if h.audit != nil {
+			_ = h.audit.LogSecurityEvent(r.Context(), audit.Event{
+				Action:    audit.ActionBookingCaptcha,
+				ActorID:   &userID,
+				Details:   map[string]interface{}{"code": turnstile.FailureCode(err)},
+				IPAddress: ip,
+				UserAgent: r.UserAgent(),
+				Status:    audit.StatusFailure,
+			})
+		}
+		return err
+	}
+
+	confirmSvc := h.confirmSvc
+	if confirmSvc == nil {
+		confirmSvc = h.service
+	}
+
+	resp, err := confirmSvc.ConfirmBatch(r.Context(), userID, userRole, req.Confirmations)
 	if err != nil {
-		middleware.HandleError(w, err, requestID)
-		return
+		return err
 	}
 
 	common.ResponseWithJSON(w, http.StatusOK, resp, requestID)
+	return nil
 }
 
 func (h *Handler) GetQuota(w http.ResponseWriter, r *http.Request) {
@@ -364,45 +412,50 @@ func (h *Handler) GetActiveHolds(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) ReleaseAllActiveHolds(w http.ResponseWriter, r *http.Request) {
+	observeBooking(w, r, bookingRelease, h.releaseAllActiveHolds)
+}
+
+func (h *Handler) releaseAllActiveHolds(w http.ResponseWriter, r *http.Request) error {
 	requestID := middleware.GetRequestID(r.Context())
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
-		middleware.HandleError(w, commonerrors.ErrUnauthorized, requestID)
-		return
+		return commonerrors.ErrUnauthorized
 	}
 
 	err := h.service.ReleaseAllHolds(r.Context(), userID)
 	if err != nil {
-		middleware.HandleError(w, err, requestID)
-		return
+		return err
 	}
 
 	common.ResponseWithJSON(w, http.StatusOK, map[string]string{"status": "RELEASED"}, requestID)
+	return nil
 }
 
 func (h *Handler) CancelTicket(w http.ResponseWriter, r *http.Request) {
+	observeBooking(w, r, bookingCancel, h.cancelTicket)
+}
+
+func (h *Handler) cancelTicket(w http.ResponseWriter, r *http.Request) error {
 	requestID := middleware.GetRequestID(r.Context())
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
-		middleware.HandleError(w, commonerrors.ErrUnauthorized, requestID)
-		return
+		return commonerrors.ErrUnauthorized
 	}
 
 	ticketIDParam := chi.URLParam(r, "ticket_id")
 	ticketID, err := uuid.Parse(ticketIDParam)
 	if err != nil {
-		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidInput, err), requestID)
-		return
+		return commonerrors.Wrap(commonerrors.ErrInvalidInput, err)
 	}
 
 	userRole := getUserRoleForTransport(r)
 
 	if err := h.service.CancelTicketWithRole(r.Context(), userID, ticketID, userRole); err != nil {
-		middleware.HandleError(w, err, requestID)
-		return
+		return err
 	}
 
 	common.ResponseWithJSON(w, http.StatusOK, map[string]string{"status": "CANCELLED"}, requestID)
+	return nil
 }
 
 func (h *Handler) GetUserTickets(w http.ResponseWriter, r *http.Request) {

@@ -554,6 +554,57 @@ Over 80% of `max_connections` is used, counting idle connections.
 
 **Possible false alarm:** Old and new backends overlapping.
 
+## PostgreSQLLockWaits
+
+**Owner:** Database
+
+One session holds a lock that the others need. In November, this kind of queue used up every connection.
+
+1. Find who blocks whom. This shows no query text, because that can contain personal data:
+   ```sql
+   SELECT b.pid AS blocker, cardinality(pg_blocking_pids(b.pid)) > 0 AS waits_too, b.application_name, b.state,
+          NOW() - b.xact_start AS open_for, count(*) AS blocked
+   FROM pg_stat_activity w CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS p(pid) JOIN pg_stat_activity b ON b.pid = p.pid
+   GROUP BY 1, 2, 3, 4, 5 ORDER BY waits_too, blocked DESC;
+   ```
+2. The first row, where `waits_too` is `f`, is the cause. The others only pass the wait on.
+3. If it is a forgotten `psql` or admin tool session, ask its user to finish it.
+4. Do not end a backend session without the backend owner. `SELECT pg_terminate_backend(<pid>)` rolls its transaction back, but a payment or email outside the database may already have happened.
+
+**Recovered when:** Fewer than five queries wait for locks.
+
+**Possible false alarm:** A migration that changes a busy table.
+
+## PostgreSQLLongTransaction
+
+**Owner:** Database
+
+1. Find it, and whether it blocks others with the query under [PostgreSQLLockWaits](#postgresqllockwaits):
+   ```sql
+   SELECT pid, usename, application_name, state, wait_event_type, NOW() - xact_start AS open_for
+   FROM pg_stat_activity WHERE xact_start < NOW() - INTERVAL '1 minute' ORDER BY xact_start;
+   ```
+2. `idle in transaction` means that the program does nothing while it holds the transaction. For the backend, that is a bug: save its log and tell the backend owner.
+3. `active` with `Lock` means that it waits for another session.
+4. The rule for ending a session under PostgreSQLLockWaits applies here too.
+
+**Recovered when:** No transaction is older than a minute.
+
+**Possible false alarm:** A migration, or somebody working in `psql`. `pg_dump` is left out.
+
+## PostgreSQLDeadlocks
+
+**Owner:** Backend
+
+PostgreSQL resolved the deadlock itself, so nothing hangs. The cancelled request failed and was rolled back.
+
+1. `docker logs --since 30m giki_wallet_db 2>&1 | grep -A8 'deadlock detected'` names the processes and tables. Do not share the output, because it contains query text.
+2. One deadlock can be chance. Repeated ones mean that two parts of the backend lock the same rows in a different order. Report which two.
+
+**Recovered when:** 15 minutes have passed without another deadlock.
+
+**Possible false alarm:** A migration or a manual change during traffic.
+
 ## HostDiskSpaceLow
 
 **Owner:** Server

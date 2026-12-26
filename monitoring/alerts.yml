@@ -466,6 +466,38 @@ groups:
           description: Idle connections count towards the limit too. Find out what holds them before raising max_connections.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqlconnectionpressure
 
+      - alert: PostgreSQLLockWaits
+        expr: sum by (instance) (pg_stat_activity_count{wait_event_type="Lock"}) >= 5
+        for: 1m
+        labels:
+          severity: warning
+          component: postgresql
+        annotations:
+          summary: Database queries are waiting for each other
+          description: At least five queries have been blocked by locks for a minute. Bookings and payments that touch the same rows hang, and the connection pool can fill up.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqllockwaits
+
+      - alert: PostgreSQLLongTransaction
+        expr: max by (instance) (pg_stat_activity_max_tx_duration{backend_type="client backend",application_name!="pg_dump"}) > 60
+        for: 1m
+        labels:
+          severity: warning
+          component: postgresql
+        annotations:
+          summary: A database transaction has been open for over a minute
+          description: It holds a connection, and other requests may be waiting for its locks. Normal requests finish within seconds.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqllongtransaction
+
+      - alert: PostgreSQLDeadlocks
+        expr: sum by (instance) (increase(pg_stat_database_deadlocks[15m])) > 0
+        labels:
+          severity: warning
+          component: postgresql
+        annotations:
+          summary: PostgreSQL had to cancel a deadlocked query
+          description: Two requests waited for each other in the last 15 minutes, so PostgreSQL cancelled one of them. That request failed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqldeadlocks
+
       - alert: HostDiskSpaceLow
         expr: min by (instance) (node_filesystem_avail_bytes{fstype=~"ext[234]|xfs|btrfs"} / node_filesystem_size_bytes) < 0.15
         for: 10m
@@ -629,6 +661,7 @@ groups:
           or (up{job="giki-backend"} == 1 unless on (instance) giki_backend_db_pool_connections{state="acquired"})
           or (pg_up == 1 unless on (instance) pg_settings_max_connections)
           or (pg_up == 1 unless on (instance) pg_stat_activity_count)
+          or (pg_up == 1 unless on (instance) pg_stat_database_deadlocks)
           or (up{job="host"} == 1 unless on (instance) node_filesystem_avail_bytes{fstype=~"ext[234]|xfs|btrfs"})
           or (up{job="host"} == 1 unless on (instance) node_memory_MemAvailable_bytes)
           or (probe_success{check="frontend"} == 1 unless on (instance) probe_ssl_earliest_cert_expiry)

@@ -767,6 +767,8 @@ tests:
         values: '1x80'
       - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="idle"}'
         values: '1x80'
+      - series: 'pg_stat_database_deadlocks{job="postgres",instance="postgres-exporter:9187",datname="giki"}'
+        values: '0x80'
       - series: 'pg_settings_max_connections{job="postgres",instance="postgres-exporter:9187"}'
         values: '100x80'
     alert_rule_test:
@@ -2029,4 +2031,96 @@ tests:
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostcpuhigh"
       - eval_time: 32m
         alertname: HostCpuHigh
+        exp_alerts: []
+  - name: "Lock waits fire across lock types, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="active",wait_event="transactionid",wait_event_type="Lock"}'
+        values: '3x20 _x20'
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="active",wait_event="tuple",wait_event_type="Lock"}'
+        values: '2x20 _x20'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PostgreSQLLockWaits
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "Database queries are waiting for each other"
+              description: "At least five queries have been blocked by locks for a minute. Bookings and payments that touch the same rows hang, and the connection pool can fill up."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqllockwaits"
+      - eval_time: 11m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+  - name: "Short lock waits and idle connections are quiet"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="active",wait_event="transactionid",wait_event_type="Lock"}'
+        values: '4x10 20x2 0x20'
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="idle",wait_event="ClientRead",wait_event_type="Client"}'
+        values: '50x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+  - name: "A long transaction fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="backend",backend_type="client backend",state="idle in transaction"}'
+        values: '0+15x20 0x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "A database transaction has been open for over a minute"
+              description: "It holds a connection, and other requests may be waiting for its locks. Normal requests finish within seconds."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqllongtransaction"
+      - eval_time: 6m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts: []
+  - name: "Backups, vacuum and short transactions are quiet"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="pg_dump",backend_type="client backend",state="active"}'
+        values: '0+15x40'
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="",backend_type="autovacuum worker",state="active"}'
+        values: '0+15x40'
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="backend",backend_type="client backend",state="idle in transaction"}'
+        values: '59x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts: []
+  - name: "A deadlock fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_database_deadlocks{instance="postgres-exporter:9187",job="postgres",datname="giki"}'
+        values: '7x10 8x100'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgreSQLDeadlocks
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PostgreSQLDeadlocks
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "PostgreSQL had to cancel a deadlocked query"
+              description: "Two requests waited for each other in the last 15 minutes, so PostgreSQL cancelled one of them. That request failed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqldeadlocks"
+      - eval_time: 20m
+        alertname: PostgreSQLDeadlocks
         exp_alerts: []

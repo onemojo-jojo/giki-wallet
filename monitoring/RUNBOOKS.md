@@ -788,6 +788,98 @@ Nearly all CPU time of the server has been in use for 15 minutes.
 
 **Possible false alarm:** The first minutes after an installation or after `deploy.log` was emptied.
 
+## BackupOverdue
+
+**Owner:** Server
+
+The server makes a backup every day at 20:00 UTC. The check looks for the newest file that is complete and contains the wallet database.
+
+1. `sudo /usr/local/sbin/giki-backup status` names files that are incomplete or damaged.
+2. `ls -lt /opt_2/giki-wallet-deploy/backups | head` shows whether a new file was written at all. If not, look for the backup script with `sudo crontab -l`, and check the free disk space.
+3. Run the existing backup script by hand once the cause is fixed. Do not set up a second one.
+4. Old backups are deleted after 7 days. If this has lasted for several days, first copy the last good file to another folder.
+
+**Recovered when:** A complete backup is less than 26 hours old.
+
+**Possible false alarm:** None known.
+
+## BackupTooSmall
+
+**Owner:** Database
+
+The file is complete, but much smaller than before.
+
+1. Compare the sizes: `ls -lt /opt_2/giki-wallet-deploy/backups | head`.
+2. Keep the last large file safe before it is deleted: copy it to another folder that only root can read.
+3. Find out whether data was deleted from the database, or whether the backup script now leaves something out. Large tables are `giki_wallet.jobs`, `system_audit_logs` and `payment_audit_log`.
+
+**Recovered when:** The size is back, or the larger backups are more than a week old.
+
+**Possible false alarm:** Somebody deleted old data on purpose, or changed the compression.
+
+## BackupOffsiteMissing
+
+**Owner:** Server
+
+All backups are on the same disk as the database. This alert keeps firing until copies to another place are set up and confirmed, as described under *Off-site copies* in the [README](README.md#off-site-copies).
+
+1. If copies are already set up, check the log of that job and whether the other place can be reached.
+2. If the hosting owner already copies the whole server, ask how old the copy is, whether it is encrypted, and how to get it back. Then have that confirmed regularly.
+3. Never put a backup in Discord, email, a public link or the repository. It contains personal and financial data.
+
+**Recovered when:** A copy was confirmed in the last two days.
+
+**Possible false alarm:** The copy works, but nothing touches the marker file.
+
+## RestoreTestOverdue
+
+**Owner:** Database
+
+A backup that was never restored is only a hope.
+
+1. Run the test in a quiet hour and read its result: `sudo /usr/local/sbin/giki-backup restore-test`. It uses its own container without a network, and never the real database.
+2. `cannot be restored` comes with an error code. Try the backup from the day before. If that fails too, tell the database owner today: there may be no usable backup.
+3. `row counts differ` or `missing or empty`: treat the backup as incomplete, see [BackupTooSmall](#backuptoosmall).
+4. `not enough free disk space` or `did not start`: the backup itself may be fine. Fix that and repeat the test.
+
+**Recovered when:** A restore test passes.
+
+**Possible false alarm:** The first test after the installation has not run yet.
+
+## BackupLedgerMismatch
+
+**Owner:** Payments
+
+The backup is fine, but its data breaks a rule: the entries of each transaction add up to zero, and the latest balance of each wallet is the sum of its entries.
+
+1. Find them in the real database. This only reads:
+   ```sql
+   SELECT 'transaction' AS kind, transaction_id AS id FROM giki_wallet.ledger GROUP BY transaction_id HAVING sum(amount) <> 0
+   UNION ALL
+   SELECT 'wallet', wallet_id FROM giki_wallet.ledger GROUP BY wallet_id
+   HAVING sum(amount) <> (array_agg(balance_after ORDER BY created_at DESC, id DESC))[1];
+   ```
+2. Do not correct balances by hand. Give the list to the payments owner, and keep it out of Discord.
+3. Compare the dates with earlier incidents. Old entries can come from errors that were fixed since.
+
+**Recovered when:** A restore test of a newer backup finds no mismatch.
+
+**Possible false alarm:** None known.
+
+## BackupStatusMissing
+
+**Owner:** Server
+
+`giki-backup status` runs from cron once an hour. Until it works again, alerts about backups cannot be trusted.
+
+1. Run it by hand and read the error: `sudo /usr/local/sbin/giki-backup status`.
+2. Check `/etc/cron.d/giki-backup` and `journalctl -t giki-backup`.
+3. If the backup folder was moved, set `BACKUP_DIR` in the cron file.
+
+**Recovered when:** A report is less than three hours old.
+
+**Possible false alarm:** The first hour after an installation.
+
 ## ScrapeTargetDown
 
 **Owner:** Server

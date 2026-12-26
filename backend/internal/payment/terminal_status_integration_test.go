@@ -541,3 +541,34 @@ func TestFinalizeUsesOnePoolConnection(t *testing.T) {
 	require.NoError(t, err)
 	requireCreditedOnce(t, setup, svc, userID, ref)
 }
+
+// A credit that creates the system wallet must undo that too when it rolls back.
+func TestRolledBackCreditRemovesNewSystemWallet(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	userID, ref := seedPayment(t, pool, "PENDING", 0)
+	svc := newPaymentTestService(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	// The wallet is shared by every test, so move any existing one aside in this transaction only.
+	_, err = tx.Exec(ctx, `UPDATE giki_wallet.wallets SET name = 'moved-' || id
+		WHERE name = 'GIKI Wallet' AND type = 'SYS_LIABILITY'`)
+	require.NoError(t, err)
+	require.NoError(t, svc.creditWalletFromPayment(ctx, tx, userID, testPaymentPaisa, ref))
+
+	var newWalletID uuid.UUID
+	require.NoError(t, tx.QueryRow(ctx, `SELECT id FROM giki_wallet.wallets
+		WHERE name = 'GIKI Wallet' AND type = 'SYS_LIABILITY'`).Scan(&newWalletID))
+	require.NoError(t, tx.Rollback(ctx))
+
+	var wallets int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM giki_wallet.wallets
+		WHERE id = $1 OR user_id = $2`, newWalletID, userID).Scan(&wallets))
+	require.Zero(t, wallets)
+	deposits, err := countJazzCashDepositHeaders(ctx, pool, ref)
+	require.NoError(t, err)
+	require.Zero(t, deposits)
+}

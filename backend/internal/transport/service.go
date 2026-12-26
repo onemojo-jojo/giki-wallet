@@ -430,7 +430,7 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 			}
 			userWalletID = userWallet.ID
 
-			revWalletID, err := s.wallet.GetSystemWalletByName(ctx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue)
+			revWalletID, err := s.wallet.GetOrCreateSystemWalletInTx(ctx, tx, wallet.TransportSystemWallet, wallet.SystemWalletRevenue)
 			if err != nil {
 				return err
 			}

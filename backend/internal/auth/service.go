@@ -199,6 +199,8 @@ func (s *Service) issueTokenPair(ctx context.Context, tx pgx.Tx, user user_db.Gi
 		UserType: user.UserType,
 		Email:    user.Email,
 		RegisteredClaims: jwt.RegisteredClaims{
+			// Keeps tokens issued in the same second different, so other tabs notice a new sign-in.
+			ID:        uuid.NewString(),
 			Issuer:    "giki-wallet",
 			IssuedAt:  jwt.NewNumericDate(time.Now().UTC()),
 			ExpiresAt: jwt.NewNumericDate(time.Now().UTC().Add(expiresIn)),

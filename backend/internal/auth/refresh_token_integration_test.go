@@ -119,6 +119,25 @@ func TestRefreshTokenReuseDetection(t *testing.T) {
 	require.Equal(t, 0, countActiveRefreshTokens(t, ctx, pool, userID))
 }
 
+// Other tabs learn about a new session from its access token changing. Timestamps have one-second
+// precision, so tokens issued together must differ some other way.
+func TestAccessTokensIssuedTogetherAreUnique(t *testing.T) {
+	pool := openAuthTestPool(t)
+	ctx := context.Background()
+	userID := insertAuthTestUser(t, ctx, pool)
+	svc := NewService(pool, "integration-test-jwt-secret", nil)
+
+	refreshToken, _ := seedRefreshToken(t, ctx, authdb.New(pool), userID)
+	seen := make(map[string]bool)
+	for range 5 {
+		tokens, err := svc.RefreshToken(ctx, refreshToken)
+		require.NoError(t, err)
+		require.False(t, seen[tokens.AccessToken], "access token was issued twice")
+		seen[tokens.AccessToken] = true
+		refreshToken = tokens.RefreshToken
+	}
+}
+
 func TestUnknownRefreshTokenDoesNotRevokeFamily(t *testing.T) {
 	pool := openAuthTestPool(t)
 	ctx := context.Background()

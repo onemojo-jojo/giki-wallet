@@ -29,6 +29,7 @@ The site is checked from three places:
 | `alertmanager.yml` | Grouping, repeats, inhibition and receivers |
 | `RUNBOOKS.md` | What to do for each alert |
 | `host/giki-host-status.sh` | Reports container and deployment state to node-exporter |
+| `host/giki-backup.sh` | Checks the daily database backup, and tests whether it can be restored |
 | `sql/create_monitoring_role.sql` | Read-only database login for the exporter |
 | `tests/` | Rule tests and a delivery test against a mock Discord |
 
@@ -71,6 +72,35 @@ echo '* * * * * root timeout 50 /usr/local/sbin/giki-host-status 2>&1 | logger -
 The file must contain `giki_deploy_last_success_timestamp_seconds`. If it does not, `deploy.sh` on the server words its log differently from the one in this repository. If the deployment folder is not `/opt_2/giki-wallet-deploy`, write `timeout 50 env DEPLOY_LOG=<folder>/deploy.log /usr/local/sbin/giki-host-status` in the cron line.
 
 When you add this to an installation that already runs, do it before you update the rules. Then run `docker compose up -d --force-recreate prometheus alertmanager node-exporter`.
+
+### Backup check and restore test
+
+The server already makes a daily backup. `giki-backup` only watches it, and adds no second one:
+
+- `status` looks for the newest `*.sql.gz` file that is complete and contains the wallet database. File names do not matter.
+- `restore-test` restores that file into its own PostgreSQL container, which has no network and limited memory and CPU. It checks the row count of every table and that the ledger adds up, then removes the container and its data. It never connects to the real database.
+
+```bash
+sudo install -m 755 -o root -g root host/giki-backup.sh /usr/local/sbin/giki-backup
+sudo /usr/local/sbin/giki-backup status && cat /var/lib/giki-monitoring/giki_backup.prom
+sudo /usr/local/sbin/giki-backup restore-test
+sudo tee /etc/cron.d/giki-backup <<'CRON'
+30 * * * * root timeout 600 /usr/local/sbin/giki-backup status 2>&1 | logger -t giki-backup
+0 22 1 * * root timeout 3600 nice -n 19 /usr/local/sbin/giki-backup restore-test 2>&1 | logger -t giki-backup
+CRON
+```
+
+Run the first restore test by hand in a quiet hour. If it fails with an error code, the backup script uses an option that the test does not know, or the backup is broken. Find out which before you rely on it.
+
+The backups contain personal and financial data, so only root should be able to read them: `sudo chmod 700 /opt_2/giki-wallet-deploy/backups`. First make sure that the backup script runs as root and nothing else needs the folder.
+
+### Off-site copies
+
+Until a copy outside the server is confirmed, `BackupOffsiteMissing` fires, because losing the server would mean losing the data. Choose a place that the hosting owner approves:
+
+- Encrypt each file before it leaves the server, with a public key such as `age` or `gpg` uses. Keep the private key somewhere else, and make sure that two people can reach it.
+- Use a login that can add files but not delete or change old ones.
+- After the copy, compare its size or checksum with the original. Only then run `touch /var/lib/giki-monitoring/backup-offsite-copied`.
 
 ### Log limits
 
@@ -154,7 +184,7 @@ New metrics must not use labels taken from users, payments, raw paths or gateway
 
 ## Host metrics
 
-`giki-host-status` writes these, and node-exporter publishes them. Containers that Docker is not told to restart, such as `migrations`, are left out.
+`giki-host-status` and `giki-backup` write these, and node-exporter publishes them. Containers that Docker is not told to restart, such as `migrations`, are left out.
 
 | Metric | Meaning |
 |---|---|
@@ -163,6 +193,10 @@ New metrics must not use labels taken from users, payments, raw paths or gateway
 | `giki_container_log_bytes` | Size of the container's log files |
 | `giki_deploy_last_run_timestamp_seconds`, `giki_deploy_last_success_timestamp_seconds` | When `deploy.sh` last wrote to its log, and last finished without an error |
 | `giki_host_status_timestamp_seconds` | When the report was written |
+| `giki_backup_last_success_timestamp_seconds`, `giki_backup_size_bytes` | Age and size of the newest complete wallet backup |
+| `giki_backup_offsite_last_copy_timestamp_seconds` | When a copy outside the server was last confirmed |
+| `giki_backup_status_timestamp_seconds` | When backups were last checked |
+| `giki_restore_test_last_success_timestamp_seconds`, `giki_restore_test_ledger_errors` | The last successful restore test, and ledger mismatches in it |
 
 ## Test
 
@@ -172,8 +206,9 @@ monitoring/tests/delivery_test.sh
 monitoring/tests/probe_test.sh
 python3 monitoring/tests/probe_message_test.py
 monitoring/tests/host_status_test.sh
+monitoring/tests/backup_test.sh
 ```
 
 ## Not covered yet
 
-Backups and JavaScript errors have no alerts.
+JavaScript errors have no alerts.

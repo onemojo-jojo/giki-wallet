@@ -147,15 +147,17 @@ type HoldTicketRequest struct {
 
 // Batch hold request (new flow)
 type HoldSeatsRequest struct {
-	TripID        uuid.UUID `json:"trip_id"`
-	Count         int       `json:"count"` // Number of seats to hold
-	PickupStopID  uuid.UUID `json:"pickup_stop_id"`
-	DropoffStopID uuid.UUID `json:"dropoff_stop_id"`
+	TripID         uuid.UUID `json:"trip_id"`
+	Count          int       `json:"count"` // Number of seats to hold
+	PickupStopID   uuid.UUID `json:"pickup_stop_id"`
+	DropoffStopID  uuid.UUID `json:"dropoff_stop_id"`
+	TurnstileToken string    `json:"turnstile_token"`
 }
 
 // Batch confirm request
 type ConfirmBatchRequest struct {
-	Confirmations []ConfirmItem `json:"confirmations"`
+	Confirmations  []ConfirmItem `json:"confirmations"`
+	TurnstileToken string        `json:"turnstile_token"`
 }
 
 // Individual confirmation item with passenger details

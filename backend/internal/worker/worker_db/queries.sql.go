@@ -167,6 +167,16 @@ func (q *Queries) PruneCompletedJobs(ctx context.Context) error {
 	return err
 }
 
+const pruneExpiredRefreshTokens = `-- name: PruneExpiredRefreshTokens :exec
+DELETE FROM giki_wallet.refresh_tokens
+WHERE expires_at < NOW() - INTERVAL '24 hours'
+`
+
+func (q *Queries) PruneExpiredRefreshTokens(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, pruneExpiredRefreshTokens)
+	return err
+}
+
 const pruneExpiredTokens = `-- name: PruneExpiredTokens :exec
 DELETE FROM giki_wallet.access_tokens
 WHERE expires_at < NOW() - INTERVAL '24 hours'

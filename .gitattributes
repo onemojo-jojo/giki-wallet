@@ -1,0 +1,58 @@
+# Line endings and binary detection (conservative policy)
+#
+# - Use text=auto so Git classifies text vs binary without rewriting every blob today.
+# - Do NOT add a global eol=lf on `*` and do NOT run `git add --renormalize` unless the
+#   project explicitly plans a one-time line-ending migration.
+# - On Windows, many contributors have `core.autocrlf=true` (checkout CRLF, store LF in Git
+#   for normalized text). These rules work with that setup; avoid mass touches to churn the tree.
+#
+# See CONTRIBUTING.md for contributor expectations.
+
+* text=auto
+
+# Go and backend text
+*.go          text
+go.mod        text
+go.sum        text
+*.sql         text
+
+# Frontend and toolchain
+*.js                      text
+*.jsx                     text
+*.ts                      text
+*.tsx                     text
+*.mjs                     text
+*.cjs                     text
+*.json                    text
+*.yml                     text
+*.yaml                    text
+*.html                    text
+*.css                     text
+*.scss                    text
+*.md                      text
+*.dbml                    text
+Dockerfile*               text
+Makefile                  text
+
+# Web and UI assets (text; keep LF in repo when committed)
+*.svg                     text
+
+# Binaries — never apply line-ending normalization
+*.png                     binary
+*.jpg                     binary
+*.jpeg                    binary
+*.gif                     binary
+*.ico                     binary
+*.webp                    binary
+*.woff                    binary
+*.woff2                   binary
+*.ttf                     binary
+*.eot                     binary
+*.pdf                     binary
+*.zip                     binary
+*.gz                      binary
+*.7z                      binary
+*.exe                     binary
+*.dll                     binary
+*.so                      binary
+*.dylib                   binary

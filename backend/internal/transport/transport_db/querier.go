@@ -11,13 +11,13 @@ import (
 )
 
 type Querier interface {
-	BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) error
-	CancelConfirmedTicketsByTripReturning(ctx context.Context, tripID uuid.UUID) ([]CancelConfirmedTicketsByTripReturningRow, error)
+	BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) (int64, error)
 	CancelTicketsByTripID(ctx context.Context, tripID uuid.UUID) error
 	// =============================================
 	// 4. TICKET CONFIRMATION (Finalizing)
 	// =============================================
 	ConfirmBookingWithDetails(ctx context.Context, arg ConfirmBookingWithDetailsParams) (ConfirmBookingWithDetailsRow, error)
+	CountHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error)
 	CreateBlankHold(ctx context.Context, arg CreateBlankHoldParams) (CreateBlankHoldRow, error)
 	CreateTrip(ctx context.Context, arg CreateTripParams) (uuid.UUID, error)
 	CreateTripStop(ctx context.Context, arg CreateTripStopParams) error
@@ -27,6 +27,7 @@ type Querier interface {
 	DecreaseTripSeat(ctx context.Context, id uuid.UUID) (int32, error)
 	DeleteAllActiveHoldsByUserID(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
 	DeleteHold(ctx context.Context, id uuid.UUID) error
+	DeleteHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error)
 	DeleteTrip(ctx context.Context, id uuid.UUID) error
 	GetActiveHoldsByUserID(ctx context.Context, userID uuid.UUID) ([]GetActiveHoldsByUserIDRow, error)
 	// =============================================
@@ -34,6 +35,7 @@ type Querier interface {
 	// =============================================
 	GetAllRoutes(ctx context.Context) ([]GetAllRoutesRow, error)
 	GetConfirmedTicketsForTrip(ctx context.Context, tripID uuid.UUID) ([]GetConfirmedTicketsForTripRow, error)
+	GetExpiredHolds(ctx context.Context) ([]GetExpiredHoldsRow, error)
 	GetHold(ctx context.Context, id uuid.UUID) (GikiTransportTripHold, error)
 	GetHoldForUpdate(ctx context.Context, id uuid.UUID) (GikiTransportTripHold, error)
 	// =============================================
@@ -44,7 +46,6 @@ type Querier interface {
 	GetRouteStopsDetails(ctx context.Context, id uuid.UUID) ([]GetRouteStopsDetailsRow, error)
 	GetRouteWeeklySchedule(ctx context.Context, routeID uuid.UUID) ([]GikiTransportRouteWeeklySchedule, error)
 	GetTicketForCancellation(ctx context.Context, id uuid.UUID) (GetTicketForCancellationRow, error)
-	GetTicketForCancellationForUpdate(ctx context.Context, id uuid.UUID) (GetTicketForCancellationForUpdateRow, error)
 	GetTicketHistoryForAdmin(ctx context.Context, arg GetTicketHistoryForAdminParams) ([]GetTicketHistoryForAdminRow, error)
 	// Admin query: Get confirmed tickets for a specific week and specific trip filters
 	GetTicketsForAdmin(ctx context.Context, arg GetTicketsForAdminParams) ([]GetTicketsForAdminRow, error)
@@ -53,24 +54,21 @@ type Querier interface {
 	GetTripForUpdate(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	GetTripInfoForExport(ctx context.Context, dollar_1 []uuid.UUID) ([]GetTripInfoForExportRow, error)
 	GetTripPrice(ctx context.Context, id uuid.UUID) (int32, error)
+	GetTripStopSequence(ctx context.Context, arg GetTripStopSequenceParams) (int32, error)
 	GetTripsForExport(ctx context.Context, dollar_1 []uuid.UUID) ([]GetTripsForExportRow, error)
 	GetTripsForWeekWithStops(ctx context.Context, arg GetTripsForWeekWithStopsParams) ([]GetTripsForWeekWithStopsRow, error)
 	GetUserEmailAndName(ctx context.Context, id uuid.UUID) (GetUserEmailAndNameRow, error)
 	GetUserTicketsByID(ctx context.Context, userID uuid.UUID) ([]GetUserTicketsByIDRow, error)
-	// Counts CONFIRMED tickets + ACTIVE HOLDS for the same calendar week (Mon-Sun) as the given reference time, for a specific direction.
+	// Counts CONFIRMED tickets + ACTIVE HOLDS for the quota week [week_start, week_end) in the application timezone.
 	GetWeeklyTicketCountByDirection(ctx context.Context, arg GetWeeklyTicketCountByDirectionParams) (int64, error)
 	GetWeeklyTicketStats(ctx context.Context, arg GetWeeklyTicketStatsParams) (GetWeeklyTicketStatsRow, error)
 	// =============================================
 	// 5. CANCELLATION & REAPER (Cleanup)
 	// =============================================
 	IncrementTripSeat(ctx context.Context, id uuid.UUID) error
-	ListActiveHoldsByUser(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserRow, error)
-	ListActiveHoldsByUserForUpdate(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserForUpdateRow, error)
-	ListActiveHoldsForTripForUpdate(ctx context.Context, tripID uuid.UUID) ([]ListActiveHoldsForTripForUpdateRow, error)
-	ListExpiredHoldCandidates(ctx context.Context) ([]ListExpiredHoldCandidatesRow, error)
 	SetTicketCancelled(ctx context.Context, id uuid.UUID) error
 	UpdateTrip(ctx context.Context, arg UpdateTripParams) error
-	UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) error
+	UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

@@ -103,7 +103,7 @@ func TestHoldSeatsDoesNotNeedSecondPoolConnection(t *testing.T) {
 			reqCtx, cancel := context.WithTimeout(context.Background(), holdSeatsRequestTimeout)
 			defer cancel()
 			resp, callErr := svc.HoldSeats(reqCtx, userID, fixture.role, HoldSeatsRequest{
-				TripID:        fixture.tripIDs[i],
+				TripID:        fixture.tripID,
 				Count:         1,
 				PickupStopID:  fixture.pickupStopID,
 				DropoffStopID: fixture.dropoffStopID,
@@ -135,11 +135,9 @@ func TestHoldSeatsDoesNotNeedSecondPoolConnection(t *testing.T) {
 	countCtx, countCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer countCancel()
 	var stored int
-	for _, tripID := range fixture.tripIDs {
-		err = adminPool.QueryRow(countCtx, `SELECT COUNT(*) FROM giki_transport.trip_holds WHERE trip_id = $1`, tripID).Scan(&stored)
-		require.NoError(t, err)
-		require.Equal(t, 1, stored)
-	}
+	err = adminPool.QueryRow(countCtx, `SELECT COUNT(*) FROM giki_transport.trip_holds WHERE trip_id = $1`, fixture.tripID).Scan(&stored)
+	require.NoError(t, err)
+	require.Equal(t, holdSeatsCallers, stored)
 }
 
 type holdSeatsCallResult struct {
@@ -149,7 +147,7 @@ type holdSeatsCallResult struct {
 
 type holdSeatsDeadlockFixture struct {
 	role          string
-	tripIDs       []uuid.UUID
+	tripID        uuid.UUID
 	routeID       uuid.UUID
 	pickupStopID  uuid.UUID
 	dropoffStopID uuid.UUID
@@ -212,22 +210,27 @@ func seedHoldSeatsDeadlockFixture(t *testing.T, ctx context.Context, pool *pgxpo
 		RETURNING id
 	`, "Hold seats "+runID, fixture.pickupStopID, fixture.dropoffStopID).Scan(&fixture.routeID)
 	require.NoError(t, err)
-	fixture.tripIDs = make([]uuid.UUID, holdSeatsCallers)
-	for i := 0; i < holdSeatsCallers; i++ {
-		err = tx.QueryRow(ctx, `
-			INSERT INTO giki_transport.trip (
-				route_id, departure_time,
-				booking_open_offset_minutes, booking_close_offset_minutes,
-				direction, bus_type, total_capacity, available_seats, manual_status
-			) VALUES (
-				$1, now() + interval '2 days',
-				0, 0,
-				'OUTBOUND', $2, 100, 100, 'OPEN'
-			)
-			RETURNING id
-		`, fixture.routeID, fixture.role).Scan(&fixture.tripIDs[i])
-		require.NoError(t, err)
-	}
+	err = tx.QueryRow(ctx, `
+		INSERT INTO giki_transport.trip (
+			route_id, departure_time,
+			booking_open_offset_minutes, booking_close_offset_minutes,
+			direction, bus_type, total_capacity, available_seats, manual_status
+		) VALUES (
+			$1, now() + interval '2 days',
+			0, 0,
+			'OUTBOUND', $2, 100, 100, 'OPEN'
+		)
+		RETURNING id
+	`, fixture.routeID, fixture.role).Scan(&fixture.tripID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, 1)
+	`, fixture.tripID, fixture.pickupStopID)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO giki_transport.trip_stops (trip_id, stop_id, sequence_order) VALUES ($1, $2, 2)
+	`, fixture.tripID, fixture.dropoffStopID)
+	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO giki_transport.quota_rules (user_role, direction, weekly_limit, allow_dependent_booking)
 		VALUES ($1, 'OUTBOUND', 10, false)
@@ -262,16 +265,14 @@ func cleanupHoldSeatsDeadlockFixture(t *testing.T, ctx context.Context, pool *pg
 		require.NoError(t, execErr)
 	}
 
-	for _, tripID := range fixture.tripIDs {
-		exec(`DELETE FROM giki_transport.trip_holds WHERE trip_id = $1`, tripID)
-		exec(`DELETE FROM giki_transport.tickets WHERE trip_id = $1`, tripID)
-		exec(`DELETE FROM giki_transport.trip_stops WHERE trip_id = $1`, tripID)
-		exec(`DELETE FROM giki_transport.trip WHERE id = $1`, tripID)
-	}
+	exec(`DELETE FROM giki_transport.trip_holds WHERE trip_id = $1`, fixture.tripID)
+	exec(`DELETE FROM giki_transport.tickets WHERE trip_id = $1`, fixture.tripID)
 	for _, userID := range fixture.userIDs {
 		exec(`DELETE FROM giki_transport.trip_holds WHERE user_id = $1`, userID)
 		exec(`DELETE FROM giki_transport.tickets WHERE user_id = $1`, userID)
 	}
+	exec(`DELETE FROM giki_transport.trip_stops WHERE trip_id = $1`, fixture.tripID)
+	exec(`DELETE FROM giki_transport.trip WHERE id = $1`, fixture.tripID)
 	exec(`DELETE FROM giki_transport.route_weekly_schedules WHERE route_id = $1`, fixture.routeID)
 	exec(`DELETE FROM giki_transport.route_master_stops WHERE route_id = $1`, fixture.routeID)
 	exec(`DELETE FROM giki_transport.routes WHERE id = $1`, fixture.routeID)

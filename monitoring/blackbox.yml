@@ -1,0 +1,30 @@
+# The probes connect to nginx directly but ask for the public host name, so they check
+# the certificate that visitors get.
+modules:
+  frontend:
+    prober: http
+    timeout: 8s
+    http:
+      headers: { Host: giktransport.giki.edu.pk }
+      tls_config: { server_name: giktransport.giki.edu.pk }
+      preferred_ip_protocol: ip4
+      follow_redirects: false
+      valid_status_codes: [200]
+      fail_if_not_ssl: true
+      fail_if_header_not_matches:
+        - { header: Content-Type, regexp: "^text/html" }
+      fail_if_body_not_matches_regexp: ['<div id="root">']
+
+  readiness:
+    prober: http
+    timeout: 5s
+    http:
+      headers: { Host: giktransport.giki.edu.pk }
+      tls_config: { server_name: giktransport.giki.edu.pk }
+      preferred_ip_protocol: ip4
+      follow_redirects: false
+      valid_status_codes: [200]
+      fail_if_not_ssl: true
+      fail_if_header_not_matches:
+        - { header: Content-Type, regexp: "^application/json" }
+      fail_if_body_not_matches_regexp: ['^\{"status":"ready"\}$']

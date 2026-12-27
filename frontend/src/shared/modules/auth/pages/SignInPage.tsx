@@ -7,23 +7,23 @@ import { useAuthStore } from '@/shared/stores/authStore';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { signInSchema, type SignInFormData } from '../validators';
+import { LoginTurnstile, TURNSTILE_LOGIN_ACTION } from '../components/LoginTurnstile';
+import { useTurnstile } from '../hooks/useTurnstile';
 
 export const SignInPage = () => {
     const navigate = useNavigate();
     const location = useLocation();
     const { login, isLoading } = useAuthStore();
+    const turnstile = useTurnstile();
 
     const redirectTo = useMemo(() => {
-        // 1. Check for 'from' state passed by protection components
-        const from = (location.state as any)?.from?.pathname;
+        const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
         if (from) return from;
 
-        // 2. Check for 'redirect' query parameter
         const params = new URLSearchParams(location.search);
         const queryRedirect = params.get('redirect');
         if (queryRedirect) return queryRedirect;
 
-        // 3. Fallback: If we are on the admin sign-in page, default to admin dashboard
         if (location.pathname.startsWith('/admin')) {
             return '/admin';
         }
@@ -43,13 +43,24 @@ export const SignInPage = () => {
     });
 
     const isSubmitting = isLoading;
+    const submitDisabled = isSubmitting || !turnstile.ready;
 
     const onSubmit = async (data: SignInFormData) => {
+        if (!turnstile.token) {
+            toast.error('Please complete the security check before signing in.');
+            return;
+        }
+
         try {
-            await login({ email: data.email.trim(), password: data.password });
+            await login({
+                email: data.email.trim(),
+                password: data.password,
+                turnstile_token: turnstile.token,
+            });
             toast.success('Signed in');
             navigate(redirectTo, { replace: true });
         } catch (e) {
+            turnstile.reset();
             const msg = e instanceof Error ? e.message : 'Sign in failed. Please try again.';
             toast.error(msg);
         }
@@ -96,7 +107,20 @@ export const SignInPage = () => {
                         </div>
                     </div>
 
-                    <Button className="w-full font-semibold" disabled={isSubmitting} type="submit">
+                    <LoginTurnstile
+                        key={turnstile.widgetKey}
+                        siteKey={turnstile.siteKey}
+                        action={TURNSTILE_LOGIN_ACTION}
+                        unavailableMessage="Sign-in security verification is not configured. Contact support."
+                        onToken={turnstile.setToken}
+                        onExpired={() => turnstile.setToken(null)}
+                        onError={() => {
+                            turnstile.setToken(null);
+                            toast.error('Security verification failed to load. Please try again.');
+                        }}
+                    />
+
+                    <Button className="w-full font-semibold" disabled={submitDisabled} type="submit">
                         {isSubmitting ? 'Signing in...' : 'Sign In'}
                     </Button>
                 </form>
@@ -104,5 +128,3 @@ export const SignInPage = () => {
         </div>
     );
 };
-
-

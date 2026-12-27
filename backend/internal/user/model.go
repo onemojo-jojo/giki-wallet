@@ -17,8 +17,9 @@ type RegisterRequest struct {
 	BatchYear   int32  `json:"batch_year,omitempty"`  // For students
 	EmployeeID  string `json:"employee_id,omitempty"` // For employees
 	Password    string `json:"password"`
-	PhoneNumber string `json:"phone_number"`
-	Gender      string `json:"gender,omitempty"`
+	PhoneNumber    string `json:"phone_number"`
+	Gender         string `json:"gender,omitempty"`
+	TurnstileToken string `json:"turnstile_token"`
 }
 
 type User struct {

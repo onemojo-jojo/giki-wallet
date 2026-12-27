@@ -13,10 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const batchUpdateTripManualStatus = `-- name: BatchUpdateTripManualStatus :exec
+const batchUpdateTripManualStatus = `-- name: BatchUpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = ANY($1::uuid[])
+WHERE id = ANY($1::uuid[]) AND manual_status IS DISTINCT FROM 'CANCELLED'
 `
 
 type BatchUpdateTripManualStatusParams struct {
@@ -24,62 +24,12 @@ type BatchUpdateTripManualStatusParams struct {
 	ManualStatus pgtype.Text `json:"manual_status"`
 }
 
-func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) error {
-	_, err := q.db.Exec(ctx, batchUpdateTripManualStatus, arg.Column1, arg.ManualStatus)
-	return err
-}
-
-const cancelConfirmedTicketsByTripReturning = `-- name: CancelConfirmedTicketsByTripReturning :many
-UPDATE giki_transport.tickets t
-SET status = 'CANCELLED_BY_ADMIN', updated_at = NOW()
-FROM giki_transport.trip tr
-JOIN giki_transport.routes r ON tr.route_id = r.id
-WHERE t.trip_id = $1
-  AND t.trip_id = tr.id
-  AND t.status = 'CONFIRMED'
-RETURNING
-    t.id AS ticket_id,
-    t.user_id,
-    t.ticket_code,
-    t.passenger_name,
-    t.price_paid AS base_price,
-    r.name AS route_name
-`
-
-type CancelConfirmedTicketsByTripReturningRow struct {
-	TicketID      uuid.UUID `json:"ticket_id"`
-	UserID        uuid.UUID `json:"user_id"`
-	TicketCode    string    `json:"ticket_code"`
-	PassengerName string    `json:"passenger_name"`
-	BasePrice     int32     `json:"base_price"`
-	RouteName     string    `json:"route_name"`
-}
-
-func (q *Queries) CancelConfirmedTicketsByTripReturning(ctx context.Context, tripID uuid.UUID) ([]CancelConfirmedTicketsByTripReturningRow, error) {
-	rows, err := q.db.Query(ctx, cancelConfirmedTicketsByTripReturning, tripID)
+func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, batchUpdateTripManualStatus, arg.Column1, arg.ManualStatus)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	var items []CancelConfirmedTicketsByTripReturningRow
-	for rows.Next() {
-		var i CancelConfirmedTicketsByTripReturningRow
-		if err := rows.Scan(
-			&i.TicketID,
-			&i.UserID,
-			&i.TicketCode,
-			&i.PassengerName,
-			&i.BasePrice,
-			&i.RouteName,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return result.RowsAffected(), nil
 }
 
 const cancelTicketsByTripID = `-- name: CancelTicketsByTripID :exec
@@ -101,6 +51,7 @@ INSERT INTO giki_transport.tickets (
     status, passenger_name, passenger_relation, price_paid
 )
 VALUES ($1, $2, COALESCE((SELECT MAX(serial_no) FROM giki_transport.tickets WHERE trip_id = $1), 0) + 1, $3, $4, $5, 'CONFIRMED', $6, $7, $8)
+ON CONFLICT (trip_id, ticket_code) DO NOTHING
 RETURNING id, serial_no, price_paid
 `
 
@@ -138,6 +89,19 @@ func (q *Queries) ConfirmBookingWithDetails(ctx context.Context, arg ConfirmBook
 	var i ConfirmBookingWithDetailsRow
 	err := row.Scan(&i.ID, &i.SerialNo, &i.PricePaid)
 	return i, err
+}
+
+const countHoldsByTripID = `-- name: CountHoldsByTripID :one
+SELECT COUNT(*)::bigint AS hold_count
+FROM giki_transport.trip_holds
+WHERE trip_id = $1
+`
+
+func (q *Queries) CountHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countHoldsByTripID, tripID)
+	var hold_count int64
+	err := row.Scan(&hold_count)
+	return hold_count, err
 }
 
 const createBlankHold = `-- name: CreateBlankHold :one
@@ -289,6 +253,18 @@ func (q *Queries) DeleteHold(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
+const deleteHoldsByTripID = `-- name: DeleteHoldsByTripID :execrows
+DELETE FROM giki_transport.trip_holds WHERE trip_id = $1
+`
+
+func (q *Queries) DeleteHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteHoldsByTripID, tripID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteTrip = `-- name: DeleteTrip :exec
 DELETE FROM giki_transport.trip
 WHERE id = $1
@@ -416,6 +392,38 @@ func (q *Queries) GetConfirmedTicketsForTrip(ctx context.Context, tripID uuid.UU
 			&i.BasePrice,
 			&i.RouteName,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getExpiredHolds = `-- name: GetExpiredHolds :many
+
+SELECT id, trip_id FROM giki_transport.trip_holds
+WHERE expires_at < NOW()
+FOR UPDATE SKIP LOCKED LIMIT 50
+`
+
+type GetExpiredHoldsRow struct {
+	ID     uuid.UUID `json:"id"`
+	TripID uuid.UUID `json:"trip_id"`
+}
+
+func (q *Queries) GetExpiredHolds(ctx context.Context) ([]GetExpiredHoldsRow, error) {
+	rows, err := q.db.Query(ctx, getExpiredHolds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetExpiredHoldsRow
+	for rows.Next() {
+		var i GetExpiredHoldsRow
+		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -629,38 +637,6 @@ type GetTicketForCancellationRow struct {
 func (q *Queries) GetTicketForCancellation(ctx context.Context, id uuid.UUID) (GetTicketForCancellationRow, error) {
 	row := q.db.QueryRow(ctx, getTicketForCancellation, id)
 	var i GetTicketForCancellationRow
-	err := row.Scan(
-		&i.ID,
-		&i.TripID,
-		&i.UserID,
-		&i.Status,
-		&i.BasePrice,
-	)
-	return i, err
-}
-
-const getTicketForCancellationForUpdate = `-- name: GetTicketForCancellationForUpdate :one
-SELECT
-    t.id, t.trip_id, t.user_id, t.status, t.price_paid as base_price
-FROM giki_transport.tickets t
-         JOIN giki_transport.trip tr ON t.trip_id = tr.id
-WHERE t.id = $1
-  AND t.status = 'CONFIRMED'
-  AND NOW() < (tr.departure_time - (tr.booking_close_offset_minutes * INTERVAL '1 minute'))
-FOR UPDATE OF t
-`
-
-type GetTicketForCancellationForUpdateRow struct {
-	ID        uuid.UUID `json:"id"`
-	TripID    uuid.UUID `json:"trip_id"`
-	UserID    uuid.UUID `json:"user_id"`
-	Status    string    `json:"status"`
-	BasePrice int32     `json:"base_price"`
-}
-
-func (q *Queries) GetTicketForCancellationForUpdate(ctx context.Context, id uuid.UUID) (GetTicketForCancellationForUpdateRow, error) {
-	row := q.db.QueryRow(ctx, getTicketForCancellationForUpdate, id)
-	var i GetTicketForCancellationForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.TripID,
@@ -899,8 +875,8 @@ SELECT
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
         WHEN t.available_seats <= 0 THEN 'FULL'
         WHEN t.manual_status = 'CLOSED' THEN 'CLOSED'
-        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() >= (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute')) THEN 'CLOSED'
+        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END::TEXT as computed_status
@@ -1032,6 +1008,24 @@ func (q *Queries) GetTripPrice(ctx context.Context, id uuid.UUID) (int32, error)
 	return base_price, err
 }
 
+const getTripStopSequence = `-- name: GetTripStopSequence :one
+SELECT sequence_order
+FROM giki_transport.trip_stops
+WHERE trip_id = $1 AND stop_id = $2
+`
+
+type GetTripStopSequenceParams struct {
+	TripID uuid.UUID `json:"trip_id"`
+	StopID uuid.UUID `json:"stop_id"`
+}
+
+func (q *Queries) GetTripStopSequence(ctx context.Context, arg GetTripStopSequenceParams) (int32, error) {
+	row := q.db.QueryRow(ctx, getTripStopSequence, arg.TripID, arg.StopID)
+	var sequence_order int32
+	err := row.Scan(&sequence_order)
+	return sequence_order, err
+}
+
 const getTripsForExport = `-- name: GetTripsForExport :many
 SELECT
     t.id as trip_id,
@@ -1121,8 +1115,8 @@ SELECT
         WHEN t.manual_status = 'CANCELLED' THEN 'CANCELLED'
         WHEN t.available_seats <= 0 THEN 'FULL'
         WHEN t.manual_status = 'CLOSED' THEN 'CLOSED'
-        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() >= (t.departure_time - (t.booking_close_offset_minutes * INTERVAL '1 minute')) THEN 'CLOSED'
+        WHEN t.manual_status = 'OPEN' THEN 'OPEN'
         WHEN NOW() < (t.departure_time - (t.booking_open_offset_minutes * INTERVAL '1 minute')) THEN 'SCHEDULED'
         ELSE 'OPEN'
     END as status,
@@ -1327,39 +1321,45 @@ func (q *Queries) GetUserTicketsByID(ctx context.Context, userID uuid.UUID) ([]G
 
 const getWeeklyTicketCountByDirection = `-- name: GetWeeklyTicketCountByDirection :one
 SELECT COUNT(*) FROM (
-       -- Part 1: Confirmed Tickets (trips departing in the same week as reference_time)
+       -- Part 1: Confirmed Tickets (trips departing in the quota week)
        SELECT t.id
        FROM giki_transport.tickets t
                 JOIN giki_transport.trip tr ON t.trip_id = tr.id
        WHERE t.user_id = $1
          AND t.status = 'CONFIRMED'
-         AND tr.departure_time >= date_trunc('week', $2::timestamptz)
-         AND tr.departure_time <  date_trunc('week', $2::timestamptz) + INTERVAL '7 days'
-         AND tr.direction = $3
+         AND tr.departure_time >= $2
+         AND tr.departure_time < $3
+         AND tr.direction = $4
 
        UNION ALL
 
-       -- Part 2: Active Holds (for trips departing in the same week as reference_time)
+       -- Part 2: Active Holds (for trips departing in the quota week)
        SELECT h.id
        FROM giki_transport.trip_holds h
                 JOIN giki_transport.trip tr ON h.trip_id = tr.id
        WHERE h.user_id = $1
-         AND tr.direction = $3
+         AND tr.direction = $4
          AND h.expires_at > NOW()
-         AND tr.departure_time >= date_trunc('week', $2::timestamptz)
-         AND tr.departure_time <  date_trunc('week', $2::timestamptz) + INTERVAL '7 days'
+         AND tr.departure_time >= $2
+         AND tr.departure_time < $3
 ) as total_count
 `
 
 type GetWeeklyTicketCountByDirectionParams struct {
-	UserID        uuid.UUID `json:"user_id"`
-	ReferenceTime time.Time `json:"reference_time"`
-	Direction     string    `json:"direction"`
+	UserID    uuid.UUID `json:"user_id"`
+	WeekStart time.Time `json:"week_start"`
+	WeekEnd   time.Time `json:"week_end"`
+	Direction string    `json:"direction"`
 }
 
-// Counts CONFIRMED tickets + ACTIVE HOLDS for the same calendar week (Mon-Sun) as the given reference time, for a specific direction.
+// Counts CONFIRMED tickets + ACTIVE HOLDS for the quota week [week_start, week_end) in the application timezone.
 func (q *Queries) GetWeeklyTicketCountByDirection(ctx context.Context, arg GetWeeklyTicketCountByDirectionParams) (int64, error) {
-	row := q.db.QueryRow(ctx, getWeeklyTicketCountByDirection, arg.UserID, arg.ReferenceTime, arg.Direction)
+	row := q.db.QueryRow(ctx, getWeeklyTicketCountByDirection,
+		arg.UserID,
+		arg.WeekStart,
+		arg.WeekEnd,
+		arg.Direction,
+	)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -1412,134 +1412,6 @@ func (q *Queries) IncrementTripSeat(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
-const listActiveHoldsByUser = `-- name: ListActiveHoldsByUser :many
-SELECT id, trip_id FROM giki_transport.trip_holds
-WHERE user_id = $1 AND expires_at > NOW()
-ORDER BY id
-`
-
-type ListActiveHoldsByUserRow struct {
-	ID     uuid.UUID `json:"id"`
-	TripID uuid.UUID `json:"trip_id"`
-}
-
-func (q *Queries) ListActiveHoldsByUser(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserRow, error) {
-	rows, err := q.db.Query(ctx, listActiveHoldsByUser, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListActiveHoldsByUserRow
-	for rows.Next() {
-		var i ListActiveHoldsByUserRow
-		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listActiveHoldsByUserForUpdate = `-- name: ListActiveHoldsByUserForUpdate :many
-SELECT id, trip_id FROM giki_transport.trip_holds
-WHERE user_id = $1 AND expires_at > NOW()
-ORDER BY id
-FOR UPDATE
-`
-
-type ListActiveHoldsByUserForUpdateRow struct {
-	ID     uuid.UUID `json:"id"`
-	TripID uuid.UUID `json:"trip_id"`
-}
-
-func (q *Queries) ListActiveHoldsByUserForUpdate(ctx context.Context, userID uuid.UUID) ([]ListActiveHoldsByUserForUpdateRow, error) {
-	rows, err := q.db.Query(ctx, listActiveHoldsByUserForUpdate, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListActiveHoldsByUserForUpdateRow
-	for rows.Next() {
-		var i ListActiveHoldsByUserForUpdateRow
-		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listActiveHoldsForTripForUpdate = `-- name: ListActiveHoldsForTripForUpdate :many
-SELECT id, user_id, expires_at FROM giki_transport.trip_holds
-WHERE trip_id = $1 AND expires_at > NOW()
-ORDER BY id
-FOR UPDATE
-`
-
-type ListActiveHoldsForTripForUpdateRow struct {
-	ID        uuid.UUID `json:"id"`
-	UserID    uuid.UUID `json:"user_id"`
-	ExpiresAt time.Time `json:"expires_at"`
-}
-
-func (q *Queries) ListActiveHoldsForTripForUpdate(ctx context.Context, tripID uuid.UUID) ([]ListActiveHoldsForTripForUpdateRow, error) {
-	rows, err := q.db.Query(ctx, listActiveHoldsForTripForUpdate, tripID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListActiveHoldsForTripForUpdateRow
-	for rows.Next() {
-		var i ListActiveHoldsForTripForUpdateRow
-		if err := rows.Scan(&i.ID, &i.UserID, &i.ExpiresAt); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listExpiredHoldCandidates = `-- name: ListExpiredHoldCandidates :many
-SELECT id, trip_id FROM giki_transport.trip_holds
-WHERE expires_at < NOW()
-ORDER BY id
-LIMIT 50
-`
-
-type ListExpiredHoldCandidatesRow struct {
-	ID     uuid.UUID `json:"id"`
-	TripID uuid.UUID `json:"trip_id"`
-}
-
-func (q *Queries) ListExpiredHoldCandidates(ctx context.Context) ([]ListExpiredHoldCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, listExpiredHoldCandidates)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListExpiredHoldCandidatesRow
-	for rows.Next() {
-		var i ListExpiredHoldCandidatesRow
-		if err := rows.Scan(&i.ID, &i.TripID); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const setTicketCancelled = `-- name: SetTicketCancelled :exec
 UPDATE giki_transport.tickets
 SET status = 'CANCELLED'
@@ -1558,10 +1430,9 @@ SET
     booking_open_offset_minutes = $3,
     booking_close_offset_minutes = $4,
     total_capacity = $5,
-    -- Adjust available seats by the difference in capacity (if any), ensuring it doesn't go below 0
-    available_seats = GREATEST(0, available_seats + ($5 - total_capacity)),
-    base_price = $6,
-    bus_type = $7,
+    available_seats = $6,
+    base_price = $7,
+    bus_type = $8,
     updated_at = NOW()
 WHERE id = $1
 `
@@ -1572,6 +1443,7 @@ type UpdateTripParams struct {
 	BookingOpenOffsetMinutes  int32     `json:"booking_open_offset_minutes"`
 	BookingCloseOffsetMinutes int32     `json:"booking_close_offset_minutes"`
 	TotalCapacity             int32     `json:"total_capacity"`
+	AvailableSeats            int32     `json:"available_seats"`
 	BasePrice                 int32     `json:"base_price"`
 	BusType                   string    `json:"bus_type"`
 }
@@ -1583,16 +1455,17 @@ func (q *Queries) UpdateTrip(ctx context.Context, arg UpdateTripParams) error {
 		arg.BookingOpenOffsetMinutes,
 		arg.BookingCloseOffsetMinutes,
 		arg.TotalCapacity,
+		arg.AvailableSeats,
 		arg.BasePrice,
 		arg.BusType,
 	)
 	return err
 }
 
-const updateTripManualStatus = `-- name: UpdateTripManualStatus :exec
+const updateTripManualStatus = `-- name: UpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = $1
+WHERE id = $1 AND manual_status IS DISTINCT FROM 'CANCELLED'
 `
 
 type UpdateTripManualStatusParams struct {
@@ -1600,7 +1473,10 @@ type UpdateTripManualStatusParams struct {
 	ManualStatus pgtype.Text `json:"manual_status"`
 }
 
-func (q *Queries) UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) error {
-	_, err := q.db.Exec(ctx, updateTripManualStatus, arg.ID, arg.ManualStatus)
-	return err
+func (q *Queries) UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateTripManualStatus, arg.ID, arg.ManualStatus)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

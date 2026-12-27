@@ -27,12 +27,6 @@ export const TripService = {
         await apiClient.delete(`/admin/trips/${tripId}`);
     },
 
-    getAllUpcomingTrips: async (): Promise<TripResponse[]> => {
-        // Backend: r.Get("/trips/upcoming", s.Transport.GetAllUpcomingTrips) under /transport
-        const { data } = await apiClient.get<TripResponse[]>('/transport/trips/upcoming');
-        return data;
-    },
-
     getAllTrips: async (startDate?: Date, endDate?: Date): Promise<TripResponse[]> => {
         const params = new URLSearchParams();
         if (startDate) params.append('start_date', startDate.toISOString());
@@ -58,8 +52,9 @@ export const TripService = {
         await apiClient.patch(`/admin/trips/${tripId}/status`, { manual_status: manualStatus });
     },
 
-    batchUpdateTripManualStatus: async (tripIds: string[], manualStatus: string): Promise<void> => {
-        await apiClient.patch('/admin/trips/batch-status', { trip_ids: tripIds, manual_status: manualStatus });
+    batchUpdateTripManualStatus: async (tripIds: string[], manualStatus: string): Promise<number> => {
+        const response = await apiClient.patch<{ updated: number }>('/admin/trips/batch-status', { trip_ids: tripIds, manual_status: manualStatus });
+        return response.data.updated;
     },
 
     cancelTrip: async (tripId: string): Promise<void> => {

@@ -3,14 +3,18 @@ import { Link } from 'react-router-dom';
 import { Button } from '@/shared/components/ui/button';
 import { Input } from '@/shared/components/ui/Input';
 import { toast } from '@/lib/toast';
+import { getErrorMessage } from '@/lib/errors';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { forgotPasswordSchema, type ForgotPasswordFormData } from '../validators';
 import { requestPasswordReset } from '../api';
+import { LoginTurnstile, TURNSTILE_FORGOT_PASSWORD_ACTION } from '../components/LoginTurnstile';
+import { useTurnstile } from '../hooks/useTurnstile';
 
 export const ForgotPasswordPage = () => {
     const [isEmailSent, setIsEmailSent] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
+    const turnstile = useTurnstile();
 
     const {
         register,
@@ -22,13 +26,19 @@ export const ForgotPasswordPage = () => {
     });
 
     const onSubmit = async (data: ForgotPasswordFormData) => {
+        if (!turnstile.token) {
+            toast.error('Please complete the security check before requesting a reset link.');
+            return;
+        }
+
         setIsLoading(true);
         try {
-            await requestPasswordReset(data.email.trim());
+            await requestPasswordReset(data.email.trim(), turnstile.token);
             setIsEmailSent(true);
             toast.success('Reset link sent to your email');
-        } catch (e: any) {
-            toast.error(e.response?.data?.message || 'Failed to send reset link');
+        } catch (e: unknown) {
+            turnstile.reset();
+            toast.error(getErrorMessage(e) || 'Failed to send reset link');
         } finally {
             setIsLoading(false);
         }
@@ -74,7 +84,19 @@ export const ForgotPasswordPage = () => {
                         error={errors.email?.message}
                     />
 
-                    <Button className="w-full font-semibold" disabled={isLoading} type="submit">
+                    <LoginTurnstile
+                        key={turnstile.widgetKey}
+                        siteKey={turnstile.siteKey}
+                        action={TURNSTILE_FORGOT_PASSWORD_ACTION}
+                        onToken={turnstile.setToken}
+                        onExpired={() => turnstile.setToken(null)}
+                        onError={() => {
+                            turnstile.setToken(null);
+                            toast.error('Security verification failed to load. Please try again.');
+                        }}
+                    />
+
+                    <Button className="w-full font-semibold" disabled={isLoading || !turnstile.ready} type="submit">
                         {isLoading ? 'Sending...' : 'Send Reset Link'}
                     </Button>
 

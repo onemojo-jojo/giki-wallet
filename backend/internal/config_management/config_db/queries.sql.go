@@ -28,6 +28,23 @@ func (q *Queries) GetConfig(ctx context.Context, key string) (GikiWalletSystemCo
 	return i, err
 }
 
+const insertConfigIfMissing = `-- name: InsertConfigIfMissing :exec
+INSERT INTO giki_wallet.system_configs (key, value, description)
+VALUES ($1, $2, $3)
+ON CONFLICT (key) DO NOTHING
+`
+
+type InsertConfigIfMissingParams struct {
+	Key         string      `json:"key"`
+	Value       string      `json:"value"`
+	Description pgtype.Text `json:"description"`
+}
+
+func (q *Queries) InsertConfigIfMissing(ctx context.Context, arg InsertConfigIfMissingParams) error {
+	_, err := q.db.Exec(ctx, insertConfigIfMissing, arg.Key, arg.Value, arg.Description)
+	return err
+}
+
 const listConfigs = `-- name: ListConfigs :many
 SELECT key, value, description, updated_at FROM giki_wallet.system_configs
 ORDER BY key ASC

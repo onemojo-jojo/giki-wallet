@@ -13,30 +13,14 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const autoFailStalePendingTransactions = `-- name: AutoFailStalePendingTransactions :exec
-UPDATE giki_wallet.gateway_transactions
-SET status = 'FAILED',
-    gateway_message = 'Automatically failed: payment abandoned after 24 hours',
-    gateway_status_code = 'AUTO_FAILED',
-    updated_at = NOW()
-WHERE status IN ('PENDING', 'UNKNOWN')
-  AND is_polling = FALSE
-  AND created_at < NOW() - INTERVAL '24 hours'
-`
-
-// Mark transactions older than 24 hours that are still PENDING/UNKNOWN as FAILED.
-// These are permanently abandoned payments that will never resolve.
-func (q *Queries) AutoFailStalePendingTransactions(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, autoFailStalePendingTransactions)
-	return err
-}
-
 const clearPollingStatus = `-- name: ClearPollingStatus :exec
 UPDATE giki_wallet.gateway_transactions
 SET is_polling = FALSE
 WHERE txn_ref_no = $1
 `
 
+// Only for SUCCESS, which is final. A FAILED payment can return to PENDING and be polled
+// again, so clearing it here would let two pollers overlap.
 func (q *Queries) ClearPollingStatus(ctx context.Context, txnRefNo string) error {
 	_, err := q.db.Exec(ctx, clearPollingStatus, txnRefNo)
 	return err
@@ -112,41 +96,6 @@ func (q *Queries) CreateGatewayTransaction(ctx context.Context, arg CreateGatewa
 		arg.Status,
 		arg.Amount,
 	)
-	var i GikiWalletGatewayTransaction
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.IdempotencyKey,
-		&i.BillRefID,
-		&i.TxnRefNo,
-		&i.PaymentMethod,
-		&i.GatewayRrn,
-		&i.Status,
-		&i.Amount,
-		&i.RawResponse,
-		&i.IsPolling,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.GatewayMessage,
-		&i.GatewayStatusCode,
-	)
-	return i, err
-}
-
-const forceUpdateGatewayTransactionStatus = `-- name: ForceUpdateGatewayTransactionStatus :one
-UPDATE giki_wallet.gateway_transactions
-SET status = $1::current_status
-WHERE txn_ref_no = $2
-RETURNING id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code
-`
-
-type ForceUpdateGatewayTransactionStatusParams struct {
-	Status   CurrentStatus `json:"status"`
-	TxnRefNo string        `json:"txn_ref_no"`
-}
-
-func (q *Queries) ForceUpdateGatewayTransactionStatus(ctx context.Context, arg ForceUpdateGatewayTransactionStatusParams) (GikiWalletGatewayTransaction, error) {
-	row := q.db.QueryRow(ctx, forceUpdateGatewayTransactionStatus, arg.Status, arg.TxnRefNo)
 	var i GikiWalletGatewayTransaction
 	err := row.Scan(
 		&i.ID,
@@ -507,9 +456,11 @@ const getPendingTransaction = `-- name: GetPendingTransaction :one
 SELECT id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code FROM giki_wallet.gateway_transactions
 WHERE user_id = $1
     AND status IN ('PENDING', 'UNKNOWN')
+ORDER BY (gateway_status_code IS NOT DISTINCT FROM 'PAID_CREDIT_PENDING') DESC, created_at DESC
 LIMIT 1
 `
 
+// A paid but uncredited top-up comes first: it must block a new charge.
 func (q *Queries) GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error) {
 	row := q.db.QueryRow(ctx, getPendingTransaction, userID)
 	var i GikiWalletGatewayTransaction
@@ -536,22 +487,30 @@ func (q *Queries) GetPendingTransaction(ctx context.Context, userID uuid.UUID) (
 const getStalePendingTransactions = `-- name: GetStalePendingTransactions :many
 SELECT gt.id, gt.user_id, gt.idempotency_key, gt.bill_ref_id, gt.txn_ref_no, gt.payment_method, gt.gateway_rrn, gt.status, gt.amount, gt.raw_response, gt.is_polling, gt.created_at, gt.updated_at, gt.gateway_message, gt.gateway_status_code FROM giki_wallet.gateway_transactions gt
 WHERE gt.status IN ('PENDING', 'UNKNOWN')
-  AND gt.is_polling = FALSE
+  AND (
+    gt.is_polling = FALSE
+    OR gt.updated_at < clock_timestamp() - make_interval(secs => $1::int)
+  )
   AND gt.created_at < NOW() - INTERVAL '3 minutes'
-  AND gt.created_at > NOW() - INTERVAL '24 hours'
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
     WHERE j.job_type = 'RECONCILE_PAYMENT'
-      AND j.status = 'PENDING'
       AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
+      AND (
+        j.status = 'PENDING'
+        OR (gt.created_at < NOW() - INTERVAL '24 hours' AND j.created_at > NOW() - INTERVAL '6 hours')
+      )
   )
 ORDER BY gt.created_at ASC
 `
 
-// Fetch PENDING/UNKNOWN transactions between 3 minutes and 24 hours old,
-// not currently being polled, and not already having a pending RECONCILE_PAYMENT job.
-func (q *Queries) GetStalePendingTransactions(ctx context.Context) ([]GikiWalletGatewayTransaction, error) {
-	rows, err := q.db.Query(ctx, getStalePendingTransactions)
+// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
+// (a lock untouched for the whole lease belongs to a poller that died),
+// and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
+// only a definitive gateway result may end recovery. After 24 hours a transaction is
+// retried at most every 6 hours so abandoned payments do not flood the gateway.
+func (q *Queries) GetStalePendingTransactions(ctx context.Context, leaseSeconds int32) ([]GikiWalletGatewayTransaction, error) {
+	rows, err := q.db.Query(ctx, getStalePendingTransactions, leaseSeconds)
 	if err != nil {
 		return nil, err
 	}
@@ -586,6 +545,46 @@ func (q *Queries) GetStalePendingTransactions(ctx context.Context) ([]GikiWallet
 	return items, nil
 }
 
+const getSuccessfulGatewayMissingDepositRefNos = `-- name: GetSuccessfulGatewayMissingDepositRefNos :many
+SELECT gt.txn_ref_no
+FROM giki_wallet.gateway_transactions gt
+WHERE gt.status = 'SUCCESS'
+  AND gt.created_at > NOW() - INTERVAL '90 days'
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.transactions t
+    WHERE t.type = 'JAZZCASH_DEPOSIT' AND t.reference_id = gt.txn_ref_no
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM giki_wallet.jobs j
+    WHERE j.job_type = 'RECONCILE_PAYMENT'
+      AND j.status = 'PENDING'
+      AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
+  )
+ORDER BY gt.created_at ASC
+LIMIT 200
+`
+
+// SUCCESS gateway rows with no matching JAZZCASH_DEPOSIT ledger header (orphaned credits).
+func (q *Queries) GetSuccessfulGatewayMissingDepositRefNos(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, getSuccessfulGatewayMissingDepositRefNos)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var txn_ref_no string
+		if err := rows.Scan(&txn_ref_no); err != nil {
+			return nil, err
+		}
+		items = append(items, txn_ref_no)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getTransactionByTxnRefNo = `-- name: GetTransactionByTxnRefNo :one
 
 SELECT id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code from giki_wallet.gateway_transactions
@@ -594,6 +593,35 @@ WHERE txn_ref_no = $1
 
 func (q *Queries) GetTransactionByTxnRefNo(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error) {
 	row := q.db.QueryRow(ctx, getTransactionByTxnRefNo, txnRefNo)
+	var i GikiWalletGatewayTransaction
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.IdempotencyKey,
+		&i.BillRefID,
+		&i.TxnRefNo,
+		&i.PaymentMethod,
+		&i.GatewayRrn,
+		&i.Status,
+		&i.Amount,
+		&i.RawResponse,
+		&i.IsPolling,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.GatewayMessage,
+		&i.GatewayStatusCode,
+	)
+	return i, err
+}
+
+const getTransactionByTxnRefNoForUpdate = `-- name: GetTransactionByTxnRefNoForUpdate :one
+SELECT id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code FROM giki_wallet.gateway_transactions
+WHERE txn_ref_no = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetTransactionByTxnRefNoForUpdate(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error) {
+	row := q.db.QueryRow(ctx, getTransactionByTxnRefNoForUpdate, txnRefNo)
 	var i GikiWalletGatewayTransaction
 	err := row.Scan(
 		&i.ID,
@@ -686,15 +714,88 @@ func (q *Queries) MarkAuditProcessed(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
-const updateGatewayTransactionStatus = `-- name: UpdateGatewayTransactionStatus :exec
+const markGatewayPaidCreditPending = `-- name: MarkGatewayPaidCreditPending :execrows
+UPDATE giki_wallet.gateway_transactions
+SET status = 'PENDING',
+    gateway_message = 'Payment confirmed by the gateway; wallet credit pending',
+    gateway_status_code = 'PAID_CREDIT_PENDING',
+    gateway_rrn = $1,
+    raw_response = $2,
+    updated_at = clock_timestamp()
+WHERE txn_ref_no = $3
+  AND status <> 'SUCCESS'
+`
+
+type MarkGatewayPaidCreditPendingParams struct {
+	GatewayRrn  pgtype.Text `json:"gateway_rrn"`
+	RawResponse []byte      `json:"raw_response"`
+	TxnRefNo    string      `json:"txn_ref_no"`
+}
+
+// Records that the gateway confirmed the payment although the wallet credit rolled back.
+// PENDING keeps the row in the stale sweep, including when it was FAILED before.
+func (q *Queries) MarkGatewayPaidCreditPending(ctx context.Context, arg MarkGatewayPaidCreditPendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markGatewayPaidCreditPending, arg.GatewayRrn, arg.RawResponse, arg.TxnRefNo)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markStalePendingGatewayReview = `-- name: MarkStalePendingGatewayReview :exec
+UPDATE giki_wallet.gateway_transactions
+SET gateway_message = 'Payment unresolved for 24+ hours: verify with JazzCash',
+    gateway_status_code = 'STALE_REVIEW'
+WHERE status IN ('PENDING', 'UNKNOWN')
+  AND created_at < NOW() - INTERVAL '24 hours'
+  AND (gateway_status_code IS NULL OR gateway_status_code NOT IN ('STALE_REVIEW', 'PAID_CREDIT_PENDING'))
+`
+
+// Flags payments unresolved for 24 hours for an admin. The status stays recoverable, and
+// updated_at is left alone because it dates the polling lock. A paid payment that awaits its
+// credit keeps its own code, which is what protects it.
+func (q *Queries) MarkStalePendingGatewayReview(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, markStalePendingGatewayReview)
+	return err
+}
+
+const releasePollingLock = `-- name: ReleasePollingLock :exec
+UPDATE giki_wallet.gateway_transactions
+SET is_polling = FALSE
+WHERE txn_ref_no = $1
+  AND clock_timestamp() < $2::timestamptz + make_interval(secs => $3::int)
+`
+
+type ReleasePollingLockParams struct {
+	TxnRefNo     string    `json:"txn_ref_no"`
+	AcquiredAt   time.Time `json:"acquired_at"`
+	LeaseSeconds int32     `json:"lease_seconds"`
+}
+
+// Releases the lock its caller took at acquired_at. Nobody else can take the lock before
+// the lease ends, so refusing a later release protects a newer poller's lock.
+func (q *Queries) ReleasePollingLock(ctx context.Context, arg ReleasePollingLockParams) error {
+	_, err := q.db.Exec(ctx, releasePollingLock, arg.TxnRefNo, arg.AcquiredAt, arg.LeaseSeconds)
+	return err
+}
+
+const updateGatewayTransactionStatus = `-- name: UpdateGatewayTransactionStatus :execrows
 UPDATE giki_wallet.gateway_transactions 
 SET status = $1::current_status, 
     gateway_message = $2, 
     gateway_status_code = $3,
     gateway_rrn = $4,
     raw_response = $5,
-    updated_at = NOW()
+    updated_at = clock_timestamp()
 WHERE txn_ref_no = $6
+  AND (
+    $1::current_status = 'SUCCESS'
+    OR (
+      status <> 'SUCCESS'
+      AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING'
+      AND (status <> 'FAILED' OR $1::current_status = 'FAILED')
+    )
+  )
 `
 
 type UpdateGatewayTransactionStatusParams struct {
@@ -706,8 +807,12 @@ type UpdateGatewayTransactionStatusParams struct {
 	TxnRefNo          string        `json:"txn_ref_no"`
 }
 
-func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) error {
-	_, err := q.db.Exec(ctx, updateGatewayTransactionStatus,
+// Never downgrades a committed SUCCESS or a verified payment that still awaits its credit,
+// and only SUCCESS may replace FAILED; callers must treat 0 rows as a refused write.
+// updated_at also dates the polling lock, so status writes use clock_timestamp(): NOW() is
+// the transaction start and could move it back behind a lock taken while the write waited.
+func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg UpdateGatewayTransactionStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateGatewayTransactionStatus,
 		arg.Status,
 		arg.GatewayMessage,
 		arg.GatewayStatusCode,
@@ -715,20 +820,35 @@ func (q *Queries) UpdateGatewayTransactionStatus(ctx context.Context, arg Update
 		arg.RawResponse,
 		arg.TxnRefNo,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updatePollingStatus = `-- name: UpdatePollingStatus :one
 
 UPDATE giki_wallet.gateway_transactions
-SET is_polling = TRUE
-WHERE txn_ref_no = $1 AND is_polling = FALSE
+SET is_polling = TRUE,
+    updated_at = clock_timestamp()
+WHERE txn_ref_no = $1
+  AND (
+    is_polling = FALSE
+    OR updated_at < clock_timestamp() - make_interval(secs => $2::int)
+  )
 RETURNING id, user_id, idempotency_key, bill_ref_id, txn_ref_no, payment_method, gateway_rrn, status, amount, raw_response, is_polling, created_at, updated_at, gateway_message, gateway_status_code
 `
 
+type UpdatePollingStatusParams struct {
+	TxnRefNo     string `json:"txn_ref_no"`
+	LeaseSeconds int32  `json:"lease_seconds"`
+}
+
 // - update polling status
-func (q *Queries) UpdatePollingStatus(ctx context.Context, txnRefNo string) (GikiWalletGatewayTransaction, error) {
-	row := q.db.QueryRow(ctx, updatePollingStatus, txnRefNo)
+// Takes the polling lock if it is free or abandoned. updated_at dates the lock: later
+// writes to the row can only extend it.
+func (q *Queries) UpdatePollingStatus(ctx context.Context, arg UpdatePollingStatusParams) (GikiWalletGatewayTransaction, error) {
+	row := q.db.QueryRow(ctx, updatePollingStatus, arg.TxnRefNo, arg.LeaseSeconds)
 	var i GikiWalletGatewayTransaction
 	err := row.Scan(
 		&i.ID,

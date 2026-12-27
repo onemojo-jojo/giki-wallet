@@ -1,4 +1,6 @@
 import { useMemo } from 'react';
+import { LoginTurnstile, TURNSTILE_SIGNUP_ACTION } from '../components/LoginTurnstile';
+import { useTurnstile } from '../hooks/useTurnstile';
 import { Link, useNavigate } from 'react-router-dom';
 import { Button } from '@/shared/components/ui/button';
 import { Input } from '@/shared/components/ui/Input';
@@ -12,6 +14,7 @@ import { signUpSchema, type SignUpFormData } from '../validators';
 export const SignUpPage = () => {
     const navigate = useNavigate();
     const { registerUser, isLoading } = useAuthStore();
+    const turnstile = useTurnstile();
 
     const isSubmitting = isLoading;
 
@@ -51,6 +54,11 @@ export const SignUpPage = () => {
             return;
         }
 
+        if (!turnstile.token) {
+            toast.error('Please complete the security check before signing up.');
+            return;
+        }
+
         try {
             await registerUser({
                 name: (data.name || '').trim(),
@@ -59,6 +67,7 @@ export const SignUpPage = () => {
                 password: data.password,
                 user_type: data.userType,
                 reg_id: regId || '',
+                turnstile_token: turnstile.token,
             });
             if (data.userType === 'STUDENT') {
                 toast.success('Account created. Please check your email to verify, then sign in.');
@@ -67,6 +76,7 @@ export const SignUpPage = () => {
             }
             navigate('/auth/sign-in', { replace: true });
         } catch (e) {
+            turnstile.reset();
             const msg = e instanceof Error ? e.message : 'Sign up failed. Please try again.';
             toast.error(msg);
         }
@@ -160,7 +170,19 @@ export const SignUpPage = () => {
                         error={errors.confirmPassword?.message}
                     />
 
-                    <Button className="w-full font-semibold" disabled={isSubmitting || isFormSubmitting} type="submit">
+                    <LoginTurnstile
+                        key={turnstile.widgetKey}
+                        siteKey={turnstile.siteKey}
+                        action={TURNSTILE_SIGNUP_ACTION}
+                        onToken={turnstile.setToken}
+                        onExpired={() => turnstile.setToken(null)}
+                        onError={() => {
+                            turnstile.setToken(null);
+                            toast.error('Security verification failed to load. Please try again.');
+                        }}
+                    />
+
+                    <Button className="w-full font-semibold" disabled={isSubmitting || isFormSubmitting || !turnstile.ready} type="submit">
                         {isSubmitting || isFormSubmitting ? 'Creating account...' : 'Sign Up'}
                     </Button>
                 </form>

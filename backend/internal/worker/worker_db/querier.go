@@ -23,6 +23,7 @@ type Querier interface {
 	FetchNextJob(ctx context.Context) (GikiWalletJob, error)
 	GetJobStats(ctx context.Context) (GetJobStatsRow, error)
 	PruneCompletedJobs(ctx context.Context) error
+	PruneExpiredRefreshTokens(ctx context.Context) error
 	PruneExpiredTokens(ctx context.Context) error
 }
 

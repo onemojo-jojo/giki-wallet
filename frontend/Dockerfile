@@ -11,8 +11,11 @@ COPY . .
 # Vite reads VITE_* env vars at build-time
 ARG VITE_API_URL=/api
 ENV VITE_API_URL=${VITE_API_URL}
+ARG VITE_TURNSTILE_SITE_KEY
+ENV VITE_TURNSTILE_SITE_KEY=${VITE_TURNSTILE_SITE_KEY}
+ENV REQUIRE_PRODUCTION_TURNSTILE=1
 
-RUN npm run build
+RUN node scripts/assert-turnstile-site-key.mjs && npm run build
 
 FROM alpine:3.20
 

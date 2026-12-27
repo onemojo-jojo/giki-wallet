@@ -11,16 +11,17 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	worker "github.com/hash-walker/giki-wallet/internal/worker/worker_db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type JobWorker struct {
-	q              *worker.Queries
-	dbPool         *pgxpool.Pool
-	mailer         *mailer.GraphSender
-	lastHeartbeat  time.Time
-	reconcileFunc  func(ctx context.Context, txnRefNo string, attempt int) error
-	staleFetcher   func(ctx context.Context) []string
+	q             *worker.Queries
+	dbPool        *pgxpool.Pool
+	mailer        *mailer.GraphSender
+	lastHeartbeat time.Time
+	reconcileFunc func(ctx context.Context, txnRefNo string, attempt int) error
+	staleFetcher  func(ctx context.Context) []string
 }
 
 func NewWorker(dbPool *pgxpool.Pool, mailer *mailer.GraphSender) *JobWorker {
@@ -47,6 +48,15 @@ func (w *JobWorker) Enqueue(ctx context.Context, jobType string, payload interfa
 }
 
 func (w *JobWorker) EnqueueIn(ctx context.Context, jobType string, payload interface{}, delay time.Duration) error {
+	return enqueue(ctx, w.q, jobType, payload, delay)
+}
+
+// EnqueueTx adds the job in the caller's transaction, so that it exists only if that commits.
+func (w *JobWorker) EnqueueTx(ctx context.Context, tx pgx.Tx, jobType string, payload interface{}) error {
+	return enqueue(ctx, w.q.WithTx(tx), jobType, payload, 0)
+}
+
+func enqueue(ctx context.Context, q *worker.Queries, jobType string, payload interface{}, delay time.Duration) error {
 	jsonBytes, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal job payload: %w", err)
@@ -54,7 +64,7 @@ func (w *JobWorker) EnqueueIn(ctx context.Context, jobType string, payload inter
 
 	runAt := time.Now().Add(delay)
 
-	_, err = w.q.CreateJob(ctx, worker.CreateJobParams{
+	_, err = q.CreateJob(ctx, worker.CreateJobParams{
 		JobType: jobType,
 		Payload: jsonBytes,
 		RunAt:   runAt,
@@ -112,7 +122,10 @@ func (w *JobWorker) StartStatusTicker(ctx context.Context) {
 				middleware.LogAppError(err, "Error pruning jobs")
 			}
 			if err := w.q.PruneExpiredTokens(ctx); err != nil {
-				middleware.LogAppError(err, "Error pruning tokens")
+				middleware.LogAppError(err, "Error pruning access tokens")
+			}
+			if err := w.q.PruneExpiredRefreshTokens(ctx); err != nil {
+				middleware.LogAppError(err, "Error pruning refresh tokens")
 			}
 		case <-reconcileTicker.C:
 			w.runReconciliationSweep(ctx)
@@ -145,7 +158,6 @@ func (w *JobWorker) runReconciliationSweep(ctx context.Context) {
 		}
 	}
 }
-
 
 func (w *JobWorker) processNextJob(ctx context.Context) {
 	job, err := w.q.FetchNextJob(ctx)

@@ -1,6 +1,7 @@
 // Axios instance with security configurations
 import axios from 'axios';
-import { extractAPIError, logError, type APIResponse } from './errors';
+import { AppError, extractAPIError, logError, type APIResponse } from './errors';
+import type { AxiosResponse } from 'axios';
 
 // Get API URL from environment variable
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080/';
@@ -42,8 +43,37 @@ const onRereshed = (token: string) => {
     refreshSubscribers = [];
 };
 
+function isUnexpectedHtmlResponse(response: AxiosResponse): boolean {
+    const rawContentType = response.headers?.['content-type'];
+    const contentType =
+        typeof rawContentType === 'string' ? rawContentType.toLowerCase() : '';
+    if (contentType.includes('text/html')) {
+        return true;
+    }
+
+    const data = response.data;
+    if (typeof data === 'string') {
+        const trimmed = data.trim().toLowerCase();
+        if (trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html')) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 apiClient.interceptors.response.use(
     (response) => {
+        if (isUnexpectedHtmlResponse(response)) {
+            return Promise.reject(
+                new AppError(
+                    'UNEXPECTED_HTML_RESPONSE',
+                    'The server returned HTML instead of the expected API response.',
+                    response.status
+                )
+            );
+        }
+
         // For successful responses, unwrap the APIResponse structure
         // and return just the data if available
         const data = response.data as APIResponse<unknown>;

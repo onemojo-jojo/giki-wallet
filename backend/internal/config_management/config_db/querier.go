@@ -10,6 +10,7 @@ import (
 
 type Querier interface {
 	GetConfig(ctx context.Context, key string) (GikiWalletSystemConfig, error)
+	InsertConfigIfMissing(ctx context.Context, arg InsertConfigIfMissingParams) error
 	ListConfigs(ctx context.Context) ([]GikiWalletSystemConfig, error)
 	UpdateConfig(ctx context.Context, arg UpdateConfigParams) (GikiWalletSystemConfig, error)
 	UpsertConfig(ctx context.Context, arg UpsertConfigParams) (GikiWalletSystemConfig, error)

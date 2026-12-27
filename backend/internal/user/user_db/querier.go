@@ -23,10 +23,15 @@ type Querier interface {
 	GetUserByID(ctx context.Context, id uuid.UUID) (GetUserByIDRow, error)
 	GetUserByRegOrEmail(ctx context.Context, arg GetUserByRegOrEmailParams) (GetUserByRegOrEmailRow, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error)
+	// Approving and rejecting both lock the account, so only one of them can win. The lock also
+	// stops new records from being linked to the user until the transaction ends.
+	LockUserByID(ctx context.Context, id uuid.UUID) (LockUserByIDRow, error)
 	UpdateUserDetails(ctx context.Context, arg UpdateUserDetailsParams) (UpdateUserDetailsRow, error)
 	UpdateUserPasswordWithAlgo(ctx context.Context, arg UpdateUserPasswordWithAlgoParams) (UpdateUserPasswordWithAlgoRow, error)
 	UpdateUserStatus(ctx context.Context, arg UpdateUserStatusParams) (UpdateUserStatusRow, error)
 	UpdateUserVerification(ctx context.Context, id uuid.UUID) (UpdateUserVerificationRow, error)
+	// Checked explicitly because several of these tables are deleted along with the user.
+	UserHasLinkedRecords(ctx context.Context, userID uuid.UUID) (bool, error)
 }
 
 var _ Querier = (*Queries)(nil)

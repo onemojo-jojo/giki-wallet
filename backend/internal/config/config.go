@@ -4,14 +4,17 @@ import (
 	"log"
 	"os"
 	"time"
+
+	"github.com/hash-walker/giki-wallet/internal/turnstile"
 )
 
 type Config struct {
-	Database DatabaseConfig
-	Server   ServerConfig
-	Jazzcash JazzcashConfig
-	Mailer   GraphSenderConfig
-	Secrets  SecretsConfig
+	Database  DatabaseConfig
+	Server    ServerConfig
+	Jazzcash  JazzcashConfig
+	Mailer    GraphSenderConfig
+	Secrets   SecretsConfig
+	Turnstile TurnstileConfig
 }
 
 type DatabaseConfig struct {
@@ -54,6 +57,11 @@ type SecretsConfig struct {
 	LedgerSecret string
 }
 
+type TurnstileConfig struct {
+	Secret           string
+	AllowedHostnames string
+}
+
 func LoadConfig() *Config {
 	cfg := &Config{
 		Database: DatabaseConfig{
@@ -87,10 +95,53 @@ func LoadConfig() *Config {
 			JWTSecret:    getRequiredEnv("TOKEN_SECRET"),
 			LedgerSecret: getRequiredEnv("LEDGER_HASH_SECRET"),
 		},
+		Turnstile: loadTurnstileConfig(),
 	}
 
 	return cfg
 }
+
+func loadTurnstileConfig() TurnstileConfig {
+	secret := os.Getenv("TURNSTILE_SECRET")
+	hostnames := os.Getenv("TURNSTILE_HOSTNAMES")
+	env := os.Getenv("ENV")
+	if env == "" {
+		env = "production"
+	}
+	if err := ValidateTurnstileSettings(env, secret, hostnames); err != nil {
+		log.Fatal(err)
+	}
+	return TurnstileConfig{
+		Secret:           secret,
+		AllowedHostnames: hostnames,
+	}
+}
+
+// ValidateTurnstileSettings checks Turnstile env values without reading process state.
+func ValidateTurnstileSettings(env, secret, hostnames string) error {
+	production := env == "production"
+	if production {
+		if secret == "" {
+			return errString("Required environment variable TURNSTILE_SECRET is not set")
+		}
+		if turnstile.IsTestSecret(secret) {
+			return errString("TURNSTILE_SECRET must not use a Cloudflare test secret in production")
+		}
+		if hostnames == "" {
+			return errString("Required environment variable TURNSTILE_HOSTNAMES is not set")
+		}
+	}
+	if hostnames != "" || production {
+		if err := turnstile.ValidateHostnames(turnstile.ParseHostnames(hostnames), production); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 func getRequiredEnv(key string) string {
 	value := os.Getenv(key)

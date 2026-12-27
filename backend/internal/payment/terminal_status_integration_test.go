@@ -397,7 +397,7 @@ func TestPaidCardSurvivesCreditRollback(t *testing.T) {
 		tx, err := pool.Begin(ctx)
 		require.NoError(t, err)
 		defer func() { _ = tx.Rollback(ctx) }()
-		result, err := svc.CompleteCardPayment(ctx, tx, &gateway.CardCallback{TxnRefNo: ref, Status: status, ResponseCode: code}, uuid.New())
+		result, _, err := svc.CompleteCardPayment(ctx, tx, &gateway.CardCallback{TxnRefNo: ref, Status: status, ResponseCode: code})
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit(ctx))
 		return result

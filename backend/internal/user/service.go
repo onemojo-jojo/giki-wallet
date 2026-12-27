@@ -553,7 +553,7 @@ func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*Us
 		}
 
 		// Enqueue the "Account Created" email with the raw password
-		err = s.jobs.Enqueue(ctx, "SEND_ACCOUNT_CREATED_EMAIL", worker.AccountCreatedPayload{
+		err = s.jobs.EnqueueTx(ctx, tx, "SEND_ACCOUNT_CREATED_EMAIL", worker.AccountCreatedPayload{
 			Email:    req.Email,
 			Name:     req.Name,
 			Password: password,

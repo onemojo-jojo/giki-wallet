@@ -253,6 +253,18 @@ func (q *Queries) DeleteHold(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
+const deleteHoldsByTripID = `-- name: DeleteHoldsByTripID :execrows
+DELETE FROM giki_transport.trip_holds WHERE trip_id = $1
+`
+
+func (q *Queries) DeleteHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteHoldsByTripID, tripID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteTrip = `-- name: DeleteTrip :exec
 DELETE FROM giki_transport.trip
 WHERE id = $1

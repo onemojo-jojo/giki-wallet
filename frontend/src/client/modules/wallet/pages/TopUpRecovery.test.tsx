@@ -141,6 +141,60 @@ describe("top-up recovery over HTTP", () => {
         expect(sentKey(1)).toBe(sentKey(0))
     })
 
+    const retry = async () => {
+        fireEvent.click(tryAgain()!)
+        expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(100)
+        expect(screen.getByPlaceholderText("03XX-XXXXXXX")).toHaveValue("03001234567")
+        fireEvent.click(screen.getByRole("button", { name: "Pay with JazzCash" }))
+        await advance(0)
+    }
+
+    it.each([
+        ["at once", payment("FAILED"), 0],
+        ["while waiting for approval", payment("PENDING"), 1_000],
+        ["after an unknown status", payment("UNKNOWN"), 1_000],
+        ["after a lost response", networkError, 0],
+        ["after a timeout", timeoutError, 0],
+    ])("retries with a new key once the payment has failed %s", async (_, reply, wait) => {
+        topUp = reply
+        byKey = byRef = payment("FAILED")
+        await pay()
+        await advance(wait)
+        expect(screen.getByText("Payment Failed")).toBeInTheDocument()
+
+        topUp = payment("SUCCESS", { txn_ref_no: "T2" })
+        await retry()
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(2)
+        expect(sentKey(1)).not.toBe(sentKey(0))
+    })
+
+    it("retries a refused request with the same key", async () => {
+        topUp = refused(400, "INVALID_PHONE")
+        await pay()
+        await retry()
+        expect(topUps()).toHaveLength(2)
+        expect(sentKey(1)).toBe(sentKey(0))
+    })
+
+    it.each([
+        ["times out", timeoutError],
+        ["is lost", networkError],
+        ["is unknown", payment("UNKNOWN")],
+    ])("offers no retry when the first response %s and the payment succeeds late", async (_, reply) => {
+        topUp = reply
+        byKey = byRef = payment("UNKNOWN")
+        await pay()
+        await advance(10 * 60_000)
+        expectConfirming()
+        expect(useWalletModuleStore.getState().formData.idempotency_key).toBe(sentKey())
+
+        byRef = payment("SUCCESS")
+        await advance(10_000)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(1)
+    })
+
     it("treats UNKNOWN as still open", async () => {
         topUp = payment("UNKNOWN")
         await pay()

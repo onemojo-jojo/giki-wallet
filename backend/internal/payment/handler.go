@@ -112,9 +112,11 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	result, err := h.pService.CompleteCardPayment(r.Context(), tx, callback, auditID)
+	result, auditErr, err := h.pService.CompleteCardPayment(r.Context(), tx, callback)
 
 	if err != nil {
+		// Release the connection before MarkAuditFailed takes one from the pool.
+		_ = tx.Rollback(r.Context())
 		middleware.LogAppError(err, requestID)
 		h.pService.MarkAuditFailed(r.Context(), auditID, err.Error())
 		http.Redirect(w, r, h.pService.AppURL+"/payment/pending", http.StatusSeeOther)
@@ -126,6 +128,12 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 		h.pService.MarkAuditFailed(r.Context(), auditID, err.Error())
 		http.Redirect(w, r, h.pService.AppURL+"/payment/error", http.StatusSeeOther)
 		return
+	}
+
+	if auditErr != nil {
+		h.pService.MarkAuditFailed(r.Context(), auditID, auditErr.Error())
+	} else if result.Status == PaymentStatusSuccess {
+		h.pService.MarkAuditProcessed(r.Context(), auditID)
 	}
 
 	if result.Status == PaymentStatusSuccess {

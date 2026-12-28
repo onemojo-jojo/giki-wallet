@@ -276,6 +276,9 @@ JOIN giki_transport.trip tr ON h.trip_id = tr.id
 JOIN giki_transport.routes r ON tr.route_id = r.id
 WHERE h.user_id = $1 AND h.expires_at > NOW();
 
+-- name: DeleteHoldsByTripID :execrows
+DELETE FROM giki_transport.trip_holds WHERE trip_id = $1;
+
 -- name: DeleteAllActiveHoldsByUserID :many
 DELETE FROM giki_transport.trip_holds
 WHERE user_id = $1 AND expires_at > NOW()
@@ -438,15 +441,15 @@ LIMIT $1 OFFSET $2;
 -- name: GetUserEmailAndName :one
 SELECT name, email FROM giki_wallet.users WHERE id = $1;
 
--- name: UpdateTripManualStatus :exec
+-- name: UpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = $1;
+WHERE id = $1 AND manual_status IS DISTINCT FROM 'CANCELLED';
 
--- name: BatchUpdateTripManualStatus :exec
+-- name: BatchUpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = ANY($1::uuid[]);
+WHERE id = ANY($1::uuid[]) AND manual_status IS DISTINCT FROM 'CANCELLED';
 
 -- name: GetConfirmedTicketsForTrip :many
 SELECT 

@@ -221,8 +221,8 @@ func hasJazzCashDeposit(ctx context.Context, q *wallet.Queries, paymentTxnRefNo 
 
 // VerifyBookingDebitExists checks that a TRANSPORT_BOOKING transaction exists for the given ticket ID.
 // This is a safety check before issuing refunds to prevent crediting money that was never debited.
-func (s *Service) VerifyBookingDebitExists(ctx context.Context, ticketID string) (bool, error) {
-	_, err := s.q.GetTransactionHeaderByTypeAndRef(ctx, wallet.GetTransactionHeaderByTypeAndRefParams{
+func (s *Service) VerifyBookingDebitExists(ctx context.Context, tx pgx.Tx, ticketID string) (bool, error) {
+	_, err := s.q.WithTx(tx).GetTransactionHeaderByTypeAndRef(ctx, wallet.GetTransactionHeaderByTypeAndRefParams{
 		Type:        "TRANSPORT_BOOKING",
 		ReferenceID: ticketID,
 	})

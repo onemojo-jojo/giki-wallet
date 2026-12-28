@@ -11,7 +11,7 @@ import (
 )
 
 type Querier interface {
-	BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) error
+	BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) (int64, error)
 	CancelTicketsByTripID(ctx context.Context, tripID uuid.UUID) error
 	// =============================================
 	// 4. TICKET CONFIRMATION (Finalizing)
@@ -27,6 +27,7 @@ type Querier interface {
 	DecreaseTripSeat(ctx context.Context, id uuid.UUID) (int32, error)
 	DeleteAllActiveHoldsByUserID(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
 	DeleteHold(ctx context.Context, id uuid.UUID) error
+	DeleteHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error)
 	DeleteTrip(ctx context.Context, id uuid.UUID) error
 	GetActiveHoldsByUserID(ctx context.Context, userID uuid.UUID) ([]GetActiveHoldsByUserIDRow, error)
 	// =============================================
@@ -67,7 +68,7 @@ type Querier interface {
 	IncrementTripSeat(ctx context.Context, id uuid.UUID) error
 	SetTicketCancelled(ctx context.Context, id uuid.UUID) error
 	UpdateTrip(ctx context.Context, arg UpdateTripParams) error
-	UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) error
+	UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

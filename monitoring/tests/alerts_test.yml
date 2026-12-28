@@ -767,6 +767,8 @@ tests:
         values: '1x80'
       - series: 'pg_stat_activity_count{job="postgres",instance="postgres-exporter:9187",datname="giki",state="idle"}'
         values: '1x80'
+      - series: 'pg_stat_database_deadlocks{job="postgres",instance="postgres-exporter:9187",datname="giki"}'
+        values: '0x80'
       - series: 'pg_settings_max_connections{job="postgres",instance="postgres-exporter:9187"}'
         values: '100x80'
     alert_rule_test:
@@ -1621,5 +1623,504 @@ tests:
           - exp_labels: {severity: "warning", component: "worker", job: "giki-backend", instance: "backend:8080"}
             exp_annotations:
               summary: "Job monitoring has stopped updating"
-              description: "The job queue has not been read for over 10 minutes, so stopped workers and failing emails would go unnoticed."
+              description: "The job queue has not been read for over 10 minutes, so stopped workers, failing emails and stopped scheduled tasks would go unnoticed."
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#jobmetricsstale"
+  - name: "A stopped payment sweep fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="payment_sweep"}'
+        values: '0+15x100 0x40'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="open_trips"}'
+        values: '0x140'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: PaymentSweepStopped
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: PaymentSweepStopped
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "worker"}
+            exp_annotations:
+              summary: "Unfinished payments are not being rechecked"
+              description: "A top-up without a result has waited over 15 minutes for its next check, which is normally created within 3 minutes. Customers may have paid without getting their balance."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsweepstopped"
+      - eval_time: 21m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: PaymentSweepStopped
+        exp_alerts: []
+  - name: "Trips that stay unopened fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="open_trips"}'
+        values: '0+15x70 0x40'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="close_trips"}'
+        values: '0x110'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: TripStatusNotUpdating
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "Trips are not being opened or closed on time"
+              description: "A trip should have been marked open or closed over 10 minutes ago. The same timer runs the payment rechecks and the clean-up, so check those too."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tripstatusnotupdating"
+      - eval_time: 20m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+  - name: "A stopped clean-up fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_access_tokens"}'
+        values: '21000+15x80 0x40'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_jobs"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: CleanupOverdue
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: CleanupOverdue
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "worker"}
+            exp_annotations:
+              summary: "Old data is not being deleted"
+              description: "Expired tokens or finished jobs should have been deleted over 6 hours ago. The clean-up normally runs every hour."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#cleanupoverdue"
+      - eval_time: 22m
+        alertname: CleanupOverdue
+        exp_alerts: []
+  - name: "Scheduled tasks between their normal runs are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="payment_sweep"}'
+        values: '180x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="open_trips"}'
+        values: '60x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="close_trips"}'
+        values: '60x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_access_tokens"}'
+        values: '3600x80'
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="prune_jobs"}'
+        values: '3600x80'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: PaymentSweepStopped
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CleanupOverdue
+        exp_alerts: []
+  - name: "A trip edited into the past is quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_scheduled_task_overdue_seconds{job="giki-backend",instance="backend:8080",task="close_trips"}'
+        values: '0x20 7200x6 0x60'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: TripStatusNotUpdating
+        exp_alerts: []
+  - name: "A crash loop fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'giki_container_restarts_total{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '0x19 1x3 2x3 3x3 4x100'
+      - series: 'giki_container_restarts_total{instance="node-exporter:9100",job="host",container="bus_report_db"}'
+        values: '0+1x130'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ContainerRestarting
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ContainerRestarting
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "container", instance: "node-exporter:9100", job: "host", container: "giki_wallet_backend"}
+            exp_annotations:
+              summary: "A container keeps crashing"
+              description: "giki_wallet_backend exited and was restarted at least three times in 15 minutes. A missing or wrong setting is a common cause."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containerrestarting"
+      - eval_time: 30m
+        alertname: ContainerRestarting
+        exp_alerts: []
+  - name: "Deployments and single restarts are quiet"
+    interval: 15s
+    input_series:
+      - series: 'giki_container_restarts_total{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '9x20 0x20 1x60'
+      - series: 'giki_container_running{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '1x20 0x12 1x70'
+      - series: 'giki_container_healthy{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '1x20 0x12 1x70'
+      - series: 'giki_container_log_bytes{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '250000000x100'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ContainerRestarting
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ContainerNotRunning
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ContainerUnhealthy
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ContainerLogLarge
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: ContainerRestarting
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: ContainerNotRunning
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: ContainerUnhealthy
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: ContainerLogLarge
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ContainerRestarting
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ContainerNotRunning
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ContainerUnhealthy
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: ContainerLogLarge
+        exp_alerts: []
+  - name: "Stopped, unhealthy and overgrown containers fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'giki_container_running{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '0x60 1x20'
+      - series: 'giki_container_running{instance="node-exporter:9100",job="host",container="bus_report_db"}'
+        values: '0x80'
+      - series: 'giki_container_healthy{instance="node-exporter:9100",job="host",container="giki_wallet_backend"}'
+        values: '0x60 1x20'
+      - series: 'giki_container_log_bytes{instance="node-exporter:9100",job="host",container="bus_report_db"}'
+        values: '2000000000x60 0x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ContainerNotRunning
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ContainerNotRunning
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "container", instance: "node-exporter:9100", job: "host", container: "giki_wallet_backend"}
+            exp_annotations:
+              summary: "A container is not running"
+              description: "giki_wallet_backend has been stopped or missing for five minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containernotrunning"
+      - eval_time: 16m
+        alertname: ContainerNotRunning
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ContainerUnhealthy
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "container", instance: "node-exporter:9100", job: "host", container: "giki_wallet_backend"}
+            exp_annotations:
+              summary: "A container fails its health check"
+              description: "Docker has reported giki_wallet_backend as unhealthy for five minutes."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containerunhealthy"
+      - eval_time: 16m
+        alertname: ContainerUnhealthy
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: ContainerLogLarge
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "container", instance: "node-exporter:9100", job: "host", container: "bus_report_db"}
+            exp_annotations:
+              summary: "A container log is over 1 GB"
+              description: "The log of bus_report_db has no working size limit and could fill the disk that PostgreSQL uses."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#containerloglarge"
+      - eval_time: 16m
+        alertname: ContainerLogLarge
+        exp_alerts: []
+  - name: "Failing deployments fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x160'
+      - series: 'giki_host_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+15x160'
+      - series: 'giki_deploy_last_run_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+15x160'
+      - series: 'giki_deploy_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x120 1815+15x40'
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: DeploymentFailing
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: DeploymentFailing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "deployment", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "Deployments are failing"
+              description: "deploy.sh runs but has not finished without an error for over 20 minutes. The new version may be missing or only partly live."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#deploymentfailing"
+      - eval_time: 26m
+        alertname: AutoDeployStopped
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: HostStatusMissing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: DeploymentFailing
+        exp_alerts: []
+  - name: "Stopped automatic deployment fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x160'
+      - series: 'giki_host_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+15x160'
+      - series: 'giki_deploy_last_run_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x120 1815+15x40'
+      - series: 'giki_deploy_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x120 1815+15x40'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: AutoDeployStopped
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: AutoDeployStopped
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "deployment", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "Automatic deployment has stopped"
+              description: "deploy.sh has not written to its log for over 15 minutes. It normally runs every two. Merged changes do not go live."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#autodeploystopped"
+      - eval_time: 30m
+        alertname: DeploymentFailing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: AutoDeployStopped
+        exp_alerts: []
+  - name: "A stopped status script fires and is not mistaken for stopped deployments"
+    interval: 15s
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x160'
+      - series: 'giki_host_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x100 1515+15x60'
+      - series: 'giki_deploy_last_run_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x100 1515+15x60'
+      - series: 'giki_deploy_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x100 1515+15x60'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: HostStatusMissing
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: HostStatusMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "Container and deployment checks have stopped"
+              description: "The status script on the server has not reported or cannot read everything, so crashed containers and failed deployments could go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hoststatusmissing"
+      - eval_time: 24m
+        alertname: AutoDeployStopped
+        exp_alerts: []
+      - eval_time: 24m
+        alertname: DeploymentFailing
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: HostStatusMissing
+        exp_alerts: []
+  - name: "A missing status script or unreadable deployment log fires"
+    interval: 15s
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: HostStatusMissing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: HostStatusMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "Container and deployment checks have stopped"
+              description: "The status script on the server has not reported or cannot read everything, so crashed containers and failed deployments could go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hoststatusmissing"
+  - name: "An unreadable deployment log fires"
+    interval: 15s
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x160'
+      - series: 'giki_host_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+15x160'
+      - series: 'giki_deploy_last_run_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+15x160'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HostStatusMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "monitoring", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "Container and deployment checks have stopped"
+              description: "The status script on the server has not reported or cannot read everything, so crashed containers and failed deployments could go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hoststatusmissing"
+      - eval_time: 30m
+        alertname: DeploymentFailing
+        exp_alerts: []
+  - name: "Out of memory, inodes and CPU fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'node_vmstat_oom_kill{instance="node-exporter:9100",job="host"}'
+        values: '5x20 6x140'
+      - series: 'node_filesystem_files_free{instance="node-exporter:9100",job="host",fstype="ext4",mountpoint="/"}'
+        values: '10x60 50x100'
+      - series: 'node_filesystem_files{instance="node-exporter:9100",job="host",fstype="ext4",mountpoint="/"}'
+        values: '100x160'
+      - series: 'node_cpu_seconds_total{instance="node-exporter:9100",job="host",cpu="0",mode="idle"}'
+        values: '0+0.75x100 75+12x60'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ProcessKilledOutOfMemory
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ProcessKilledOutOfMemory
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "host", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The kernel killed a process to free memory"
+              description: "The server or a container ran out of memory in the last 15 minutes. The backend or PostgreSQL may have restarted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#processkilledoutofmemory"
+      - eval_time: 25m
+        alertname: ProcessKilledOutOfMemory
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: HostInodesLow
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: HostInodesLow
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "host", instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "A server disk is running out of inodes"
+              description: "Under 15% are left. Without inodes no file can be created, even if there is free space."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostinodeslow"
+      - eval_time: 16m
+        alertname: HostInodesLow
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: HostCpuHigh
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: HostCpuHigh
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "host", instance: "node-exporter:9100"}
+            exp_annotations:
+              summary: "The server CPU has been over 90% busy for 15 minutes"
+              description: "Requests are probably slow. Find out what uses the CPU before restarting anything."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hostcpuhigh"
+      - eval_time: 32m
+        alertname: HostCpuHigh
+        exp_alerts: []
+  - name: "Lock waits fire across lock types, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="active",wait_event="transactionid",wait_event_type="Lock"}'
+        values: '3x20 _x20'
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="active",wait_event="tuple",wait_event_type="Lock"}'
+        values: '2x20 _x20'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PostgreSQLLockWaits
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "Database queries are waiting for each other"
+              description: "At least five queries have been blocked by locks for a minute. Bookings and payments that touch the same rows hang, and the connection pool can fill up."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqllockwaits"
+      - eval_time: 11m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+  - name: "Short lock waits and idle connections are quiet"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="active",wait_event="transactionid",wait_event_type="Lock"}'
+        values: '4x10 20x2 0x20'
+      - series: 'pg_stat_activity_count{instance="postgres-exporter:9187",job="postgres",backend_type="client backend",state="idle",wait_event="ClientRead",wait_event_type="Client"}'
+        values: '50x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PostgreSQLLockWaits
+        exp_alerts: []
+  - name: "A long transaction fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="backend",backend_type="client backend",state="idle in transaction"}'
+        values: '0+15x20 0x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "A database transaction has been open for over a minute"
+              description: "It holds a connection, and other requests may be waiting for its locks. Normal requests finish within seconds."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqllongtransaction"
+      - eval_time: 6m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts: []
+  - name: "Backups, vacuum and short transactions are quiet"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="pg_dump",backend_type="client backend",state="active"}'
+        values: '0+15x40'
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="",backend_type="autovacuum worker",state="active"}'
+        values: '0+15x40'
+      - series: 'pg_stat_activity_max_tx_duration{instance="postgres-exporter:9187",job="postgres",application_name="backend",backend_type="client backend",state="idle in transaction"}'
+        values: '59x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: PostgreSQLLongTransaction
+        exp_alerts: []
+  - name: "A deadlock fires, then resolves"
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_database_deadlocks{instance="postgres-exporter:9187",job="postgres",datname="giki"}'
+        values: '7x10 8x100'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgreSQLDeadlocks
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: PostgreSQLDeadlocks
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "postgresql", instance: "postgres-exporter:9187"}
+            exp_annotations:
+              summary: "PostgreSQL had to cancel a deadlocked query"
+              description: "Two requests waited for each other in the last 15 minutes, so PostgreSQL cancelled one of them. That request failed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#postgresqldeadlocks"
+      - eval_time: 20m
+        alertname: PostgreSQLDeadlocks
+        exp_alerts: []

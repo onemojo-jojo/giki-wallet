@@ -328,10 +328,13 @@ func (s *Service) VerifyCardPayment(ctx context.Context, rForm url.Values) (*gat
 	return callback, nil
 }
 
-func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *gateway.CardCallback, auditID uuid.UUID) (*TopUpResult, error) {
+// CompleteCardPayment stores the callback's result and credits a paid top-up in tx.
+// auditErr is why the payment was not credited. The caller records it on the audit log once tx
+// has ended: that write uses the pool, and a failure in it must not undo a credit.
+func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *gateway.CardCallback) (result *TopUpResult, auditErr error, err error) {
 	var lockedID uuid.UUID
 	if err := tx.QueryRow(ctx, `SELECT id FROM giki_wallet.gateway_transactions WHERE txn_ref_no = $1 FOR UPDATE`, callback.TxnRefNo).Scan(&lockedID); err != nil {
-		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+		return nil, nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
 
 	paymentQ := s.q.WithTx(tx)
@@ -339,7 +342,7 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 	gatewayTxn, err := paymentQ.GetTransactionByTxnRefNo(ctx, callback.TxnRefNo)
 
 	if err != nil {
-		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
+		return nil, nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
 
 	callback.Status = confirmedStatus(callback.Status, callback.ResponseCode)
@@ -371,30 +374,27 @@ func (s *Service) CompleteCardPayment(ctx context.Context, tx pgx.Tx, callback *
 		updated, err := paymentQ.UpdateGatewayTransactionStatus(ctx, update)
 
 		if err != nil {
-			return nil, commonerrors.Wrap(ErrTransactionUpdate, err)
+			return nil, nil, commonerrors.Wrap(ErrTransactionUpdate, err)
 		}
 		if updated != 1 {
-			return nil, commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("status write refused for %s", callback.TxnRefNo))
+			return nil, nil, commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("status write refused for %s", callback.TxnRefNo))
 		}
 	}
 
 	switch paymentStatus {
 	case PaymentStatusFailed:
-		s.MarkAuditFailed(ctx, auditID, fmt.Sprintf("Gateway logic: %s (%s)", callback.Message, callback.ResponseCode))
+		auditErr = fmt.Errorf("Gateway logic: %s (%s)", callback.Message, callback.ResponseCode)
 	case PaymentStatusSuccess:
 		creditErr, err := s.settlePaidTransaction(ctx, tx, gatewayTxn, update)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if creditErr != nil {
 			middleware.LogAppError(fmt.Errorf("wallet credit failed for paid card transaction %s: %w", gatewayTxn.TxnRefNo, creditErr), "payment-integrity")
-			s.MarkAuditFailed(ctx, auditID, creditErr.Error())
-			return markCreditPending(MapCardCallbackToTopUpResult(gatewayTxn, callback)), nil
+			return markCreditPending(MapCardCallbackToTopUpResult(gatewayTxn, callback)), creditErr, nil
 		}
-
-		s.MarkAuditProcessed(ctx, auditID)
 	}
-	return MapCardCallbackToTopUpResult(gatewayTxn, callback), nil
+	return MapCardCallbackToTopUpResult(gatewayTxn, callback), auditErr, nil
 }
 
 // =============================================================================

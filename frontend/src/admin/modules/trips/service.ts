@@ -52,8 +52,9 @@ export const TripService = {
         await apiClient.patch(`/admin/trips/${tripId}/status`, { manual_status: manualStatus });
     },
 
-    batchUpdateTripManualStatus: async (tripIds: string[], manualStatus: string): Promise<void> => {
-        await apiClient.patch('/admin/trips/batch-status', { trip_ids: tripIds, manual_status: manualStatus });
+    batchUpdateTripManualStatus: async (tripIds: string[], manualStatus: string): Promise<number> => {
+        const response = await apiClient.patch<{ updated: number }>('/admin/trips/batch-status', { trip_ids: tripIds, manual_status: manualStatus });
+        return response.data.updated;
     },
 
     cancelTrip: async (tripId: string): Promise<void> => {

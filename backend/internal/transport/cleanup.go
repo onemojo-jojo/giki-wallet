@@ -56,19 +56,21 @@ func cleanupSingleHold(ctx context.Context, dbPool *pgxpool.Pool, q *transport_d
 
 	qtx := q.WithTx(tx)
 
-	// Lock the hold first (consistent lock order: hold -> trip, same as ConfirmBatch)
-	_, err = qtx.GetHoldForUpdate(ctx, holdID)
+	// Lock the trip before the hold, the same order as ConfirmBatch and CancelTrip.
+	_, err = qtx.GetTripForUpdate(ctx, tripID)
 	if err != nil {
 		if err == pgx.ErrNoRows {
-			// Hold already deleted (race with ConfirmBatch), this is fine
 			return nil
 		}
 		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 
-	// Then lock the trip
-	_, err = qtx.GetTripForUpdate(ctx, tripID)
+	_, err = qtx.GetHoldForUpdate(ctx, holdID)
 	if err != nil {
+		if err == pgx.ErrNoRows {
+			// Already released by ConfirmBatch, CancelTrip or the user.
+			return nil
+		}
 		return commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
 

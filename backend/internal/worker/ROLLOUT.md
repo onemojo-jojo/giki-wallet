@@ -48,7 +48,7 @@ SET status = 'FAILED', last_error = 'closed before stale job recovery was deploy
 WHERE status = 'PROCESSING' AND job_type LIKE 'SEND%' AND updated_at < NOW() - INTERVAL '24 hours';
 ```
 
-`updated_at` stays as it is, so this does not trigger the `JobsGivenUp` alert. The first hourly cleanup deletes all `FAILED` jobs older than 7 days, including these. Export them first if you need them.
+`updated_at` stays as it is, so this does not trigger the `JobsGivenUp` alert. The first hourly cleanup deletes all `FAILED` jobs older than 7 days, including these. Export them first if you need them. Until that cleanup, about an hour after the start, `CleanupOverdue` can fire once because of old `FAILED` jobs.
 
 Stuck payment rechecks need nothing: they are safe to repeat.
 

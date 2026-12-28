@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { User } from './schema';
 import { UserService } from './service';
 import { toast } from '@/lib/toast';
-import { AppError } from '@/lib/errors';
+import { AppError, getErrorMessage } from '@/lib/errors';
 
 interface UserState {
     // Data
@@ -111,7 +111,8 @@ export const useUserStore = create<UserState>((set, get) => ({
             toast.success('User approved and verification email sent');
         } catch (error) {
             console.error(error);
-            toast.error('Failed to approve user');
+            toast.error(getErrorMessage(error));
+            get().fetchUsers(get().pagination.page); // The account may have changed
         } finally {
             set({ isUpdating: false });
         }
@@ -122,12 +123,17 @@ export const useUserStore = create<UserState>((set, get) => ({
         try {
             await UserService.rejectUser(userId);
             set((state) => ({
-                users: state.users.map((u) => (u.id === userId ? { ...u, is_active: false } : u)),
+                users: state.users.filter((u) => u.id !== userId),
+                pagination: {
+                    ...state.pagination,
+                    totalCount: state.pagination.totalCount - 1,
+                }
             }));
-            toast.success('User application rejected');
+            toast.success('Application rejected. The applicant can register again.');
         } catch (error) {
             console.error(error);
-            toast.error('Failed to reject user');
+            toast.error(getErrorMessage(error));
+            get().fetchUsers(get().pagination.page); // The account may have changed
         } finally {
             set({ isUpdating: false });
         }

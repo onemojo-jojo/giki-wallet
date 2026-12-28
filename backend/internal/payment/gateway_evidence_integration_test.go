@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	paymentdb "github.com/hash-walker/giki-wallet/internal/payment/payment_db"
 	"github.com/stretchr/testify/require"
@@ -106,7 +105,7 @@ func TestOnlySuccessReplacesFailed(t *testing.T) {
 
 		tx, err := pool.Begin(ctx)
 		require.NoError(t, err)
-		_, err = svc.CompleteCardPayment(ctx, tx, &gateway.CardCallback{TxnRefNo: ref, Status: status, ResponseCode: code}, uuid.New())
+		_, _, err = svc.CompleteCardPayment(ctx, tx, &gateway.CardCallback{TxnRefNo: ref, Status: status, ResponseCode: code})
 		require.NoError(t, err)
 		require.NoError(t, tx.Commit(ctx))
 

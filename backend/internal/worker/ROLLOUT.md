@@ -34,11 +34,16 @@ There is no migration and nothing to do in a certain order. `docker compose up -
 **Jobs already stuck in `PROCESSING`** are requeued within about a minute of the start, however old they are, if they have retries left. So old emails would be sent now: outdated ticket emails, or password links that have expired. Count them before merging, because merging deploys:
 
 ```sql
-SELECT job_type, count(*), min(updated_at), max(updated_at)
+SELECT job_type,
+       count(*) FILTER (WHERE retry_count < max_retries) AS will_run_again,
+       count(*) FILTER (WHERE retry_count >= max_retries) AS will_be_failed,
+       min(updated_at) AS oldest, max(updated_at) AS newest
 FROM giki_wallet.jobs
-WHERE status = 'PROCESSING' AND updated_at < NOW() - INTERVAL '15 minutes'
+WHERE status = 'PROCESSING' AND updated_at < NOW() - INTERVAL '5 minutes'
 GROUP BY job_type;
 ```
+
+Jobs in `will_be_failed` have no retries left: they become `FAILED` and do not run. Run the query shortly before merging. Jobs that the restart itself interrupts are not in the count. `TestRolloutQueryMatchesRecovery` runs this query and checks that it agrees with the recovery.
 
 To keep old emails from being sent, close them first. This example keeps those of the last day:
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	workerdb "github.com/hash-walker/giki-wallet/internal/worker/worker_db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -151,6 +153,66 @@ func TestRecoveryUsesTheRetryBudget(t *testing.T) {
 		require.Equal(t, want, readJob(t, pool, id).Status)
 	}
 	require.EqualValues(t, 4, readJob(t, pool, id).RetryCount)
+}
+
+// The query in ROLLOUT.md must count exactly the jobs that the recovery will pick up.
+func TestRolloutQueryMatchesRecovery(t *testing.T) {
+	doc, err := os.ReadFile("ROLLOUT.md")
+	require.NoError(t, err)
+	_, rest, found := strings.Cut(strings.ReplaceAll(string(doc), "\r\n", "\n"), "```sql\n")
+	require.True(t, found)
+	query, _, found := strings.Cut(rest, "```")
+	require.True(t, found)
+	require.True(t, strings.HasPrefix(query, "SELECT job_type,"), "the first query must be the count")
+
+	ctx := context.Background()
+	tx, err := openWorkerTestPool(t).Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, `DELETE FROM giki_wallet.jobs`)
+	require.NoError(t, err)
+	for _, job := range []struct {
+		jobType, status string
+		age             time.Duration
+		retries         int
+	}{
+		{"RECENT", "PROCESSING", staleJobAfter - time.Minute, 0},
+		{"STALE", "PROCESSING", staleJobAfter + time.Minute, 0},
+		{"LAST_RETRY", "PROCESSING", staleJobAfter + time.Minute, 2},
+		{"NO_RETRIES", "PROCESSING", staleJobAfter + time.Minute, 3},
+		{"WAITING", "PENDING", 24 * time.Hour, 0},
+	} {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO giki_wallet.jobs (job_type, payload, status, retry_count, max_retries, updated_at)
+			VALUES ($1, '{}', $2, $3, 3, clock_timestamp() - $4::interval)`,
+			job.jobType, job.status, job.retries, job.age)
+		require.NoError(t, err)
+	}
+
+	counted := map[string]string{}
+	rows, err := tx.Query(ctx, query)
+	require.NoError(t, err)
+	var jobType string
+	var runAgain, failed int
+	var oldest, newest time.Time
+	_, err = pgx.ForEachRow(rows, []any{&jobType, &runAgain, &failed, &oldest, &newest}, func() error {
+		require.Equal(t, 1, runAgain+failed, jobType)
+		counted[jobType] = "PENDING"
+		if failed == 1 {
+			counted[jobType] = "FAILED"
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	recovered := map[string]string{}
+	jobs, err := workerdb.New(tx).RecoverStaleJobs(ctx, int32(staleJobAfter/time.Second))
+	require.NoError(t, err)
+	for _, job := range jobs {
+		recovered[job.JobType] = job.Status
+	}
+	require.Equal(t, map[string]string{"STALE": "PENDING", "LAST_RETRY": "PENDING", "NO_RETRIES": "FAILED"}, recovered)
+	require.Equal(t, recovered, counted)
 }
 
 func TestStaleThresholdExceedsTimeLimits(t *testing.T) {

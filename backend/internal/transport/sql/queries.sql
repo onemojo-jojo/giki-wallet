@@ -276,6 +276,9 @@ JOIN giki_transport.trip tr ON h.trip_id = tr.id
 JOIN giki_transport.routes r ON tr.route_id = r.id
 WHERE h.user_id = $1 AND h.expires_at > NOW();
 
+-- name: DeleteHoldsByTripID :execrows
+DELETE FROM giki_transport.trip_holds WHERE trip_id = $1;
+
 -- name: DeleteAllActiveHoldsByUserID :many
 DELETE FROM giki_transport.trip_holds
 WHERE user_id = $1 AND expires_at > NOW()

@@ -27,6 +27,7 @@ type Querier interface {
 	DecreaseTripSeat(ctx context.Context, id uuid.UUID) (int32, error)
 	DeleteAllActiveHoldsByUserID(ctx context.Context, userID uuid.UUID) ([]uuid.UUID, error)
 	DeleteHold(ctx context.Context, id uuid.UUID) error
+	DeleteHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error)
 	DeleteTrip(ctx context.Context, id uuid.UUID) error
 	GetActiveHoldsByUserID(ctx context.Context, userID uuid.UUID) ([]GetActiveHoldsByUserIDRow, error)
 	// =============================================

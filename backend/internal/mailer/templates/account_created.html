@@ -4,24 +4,27 @@
 <h1>Welcome to GIKI Transport!</h1>
 <p>Dear <strong>{{.Name}}</strong>,</p>
 <p>Your account has been created by the administrator.</p>
-<p>Here are your login credentials:</p>
+<p>Your sign-in email is <strong>{{.Email}}</strong>.</p>
 
-<div class="box">
-    <div style="font-weight: 600; margin-bottom: 16px; color: #0F172A; font-size: 16px;">Your Credentials</div>
-    <div style="margin-bottom: 12px; display: flex; flex-direction: column;">
-        <span class="text-sm text-muted" style="margin-bottom: 4px;">Email</span>
-        <span style="color: #0F172A; font-weight: 500;">{{.Email}}</span>
-    </div>
-    <div style="display: flex; flex-direction: column;">
-        <span class="text-sm text-muted" style="margin-bottom: 4px;">Temporary Password</span>
-        <span
-            style="font-family: Menlo, Monaco, Consolas, 'Courier New', monospace; background: #E2E8F0; padding: 8px 12px; border-radius: 6px; color: #0F172A; display: inline-block; width: fit-content;">{{.Password}}</span>
-    </div>
+{{if .Link}}
+<p>Click the button below to choose your password. This link is valid for <strong>3 days</strong> and works once.</p>
+
+<div style="text-align: center; margin: 32px 0;">
+    <a href="{{.Link}}" class="button">Set Password</a>
 </div>
 
-<p>Please log in to the portal using these credentials.</p>
+<p class="text-muted text-sm">
+    If the button above doesn't work, copy and paste this link into your browser:<br>
+    <a href="{{.Link}}" style="color: #0D9488; word-break: break-all;">{{.Link}}</a>
+</p>
 
-<div style="text-align: center; margin-top: 24px;">
-    <a href="https://giktransport.giki.edu.pk/auth/signin" class="button">Log In</a>
+<p class="text-muted text-sm">If the link has expired, <a
+        href="https://giktransport.giki.edu.pk/auth/forgot-password" style="color: #0D9488;">request a new one</a>.</p>
+{{else}}
+<p>Click the button below and enter this email address. We will send you a link to choose your password.</p>
+
+<div style="text-align: center; margin: 32px 0;">
+    <a href="https://giktransport.giki.edu.pk/auth/forgot-password" class="button">Set Password</a>
 </div>
+{{end}}
 {{end}}

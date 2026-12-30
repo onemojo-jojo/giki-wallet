@@ -15,6 +15,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
 	"github.com/hash-walker/giki-wallet/internal/github"
+	"github.com/hash-walker/giki-wallet/internal/logging"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment"
@@ -33,6 +34,7 @@ import (
 func main() {
 	ctx := context.Background()
 
+	logging.Setup(os.Stdout)
 	_ = godotenv.Load()
 
 	cfg := config.LoadConfig()
@@ -114,6 +116,8 @@ func main() {
 	transportService := transport.NewService(pool, walletService, newWorker, loc)
 	transportHandler := transport.NewHandler(transportService, auditService, turnstileVerifier)
 
+	configHandler.SetAudit(auditService)
+
 	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)
 	newWorker.SetStaleFetcher(paymentService.StalePendingRefNos)
@@ -129,6 +133,7 @@ func main() {
 	metrics.Register(payment.StateCollectors()...)
 	metrics.Register(transport.BookingCollectors()...)
 	metrics.Register(worker.QueueCollectors()...)
+	metrics.Register(audit.Collectors()...)
 	go payment.RunStateMetrics(ctx, cfg.Database.DbURL)
 	go transport.RunBookingStateMetrics(ctx, cfg.Database.DbURL)
 	go worker.RunQueueMetrics(ctx, cfg.Database.DbURL)

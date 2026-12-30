@@ -173,6 +173,44 @@ groups:
           description: Renew it now. Every student is locked out once it expires.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#tlscertificateexpirycritical
 
+      - alert: SecurityEventsNotSaved
+        expr: sum(increase(giki_security_event_write_failures_total{reason="error"}[15m])) > 0
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: Security events are not being saved
+          description: Sign-ins or admin changes happened without a record in the security log. The change itself may have gone through.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#securityeventsnotsaved
+
+      - alert: SignInFailuresHigh
+        expr: |
+          sum(increase(giki_security_events_total{action="LOGIN_FAILURE"}[10m])) >= 50
+          and
+          sum(increase(giki_security_events_total{action="LOGIN_FAILURE"}[10m])) > 3 * sum(increase(giki_security_events_total{action="LOGIN_SUCCESS"}[10m]))
+        for: 2m
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: Far more sign-ins fail than succeed
+          description: At least 50 sign-ins failed in ten minutes, over three for each success. Somebody may be guessing passwords, or sign-in is broken.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#signinfailureshigh
+
+      - alert: SignInCaptchaRejecting
+        expr: |
+          sum(increase(giki_security_events_total{action="LOGIN_CAPTCHA_FAILURE"}[10m])) >= 10
+          and
+          sum(increase(giki_security_events_total{action="LOGIN_CAPTCHA_FAILURE"}[10m])) > sum(increase(giki_security_events_total{action="LOGIN_ATTEMPT"}[10m]))
+        for: 2m
+        labels:
+          severity: warning
+          component: security
+        annotations:
+          summary: Most sign-ins fail the security check
+          description: Turnstile stopped over half of the sign-ins in ten minutes, before the password was checked. Check its site key, secret and hostnames.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#signincaptcharejecting
+
       - alert: BookingServerErrors
         expr: sum(route:giki_backend_http_5xx:increase5m{route=~"/transport/(holds|holds/active|confirm|tickets/.*)"}) >= 3
         for: 1m

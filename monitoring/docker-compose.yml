@@ -82,6 +82,35 @@ services:
       resources:
         limits: { cpus: "0.25", memory: 128M }
 
+  # Dashboards. They come from files and nothing is stored, so there is no volume.
+  # Alerts do not depend on it.
+  grafana:
+    <<: *defaults
+    image: grafana/grafana:12.4.18
+    user: "65534"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_LOG_LEVEL: warn
+    ports: ["127.0.0.1:3001:3000"]
+    networks: [monitoring]
+    tmpfs: ["/var/lib/grafana:uid=65534,gid=65534,mode=0700,size=128m"]
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    secrets: [grafana_password]
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 512M }
+
 networks:
   monitoring:
   # Created by the application stack. Only the services that must reach the
@@ -96,6 +125,7 @@ secrets:
   discord_webhook_url: { file: "${SECRETS_DIR:-./secrets}/discord_webhook_url" }
   heartbeat_url: { file: "${SECRETS_DIR:-./secrets}/heartbeat_url" }
   postgres_password: { file: "${SECRETS_DIR:-./secrets}/postgres_password" }
+  grafana_password: { file: "${SECRETS_DIR:-./secrets}/grafana_password" }
 
 volumes:
   prometheus_data:

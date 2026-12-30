@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -294,7 +295,7 @@ func (s *Service) checkUserAndPassword(ctx context.Context, tx pgx.Tx, email str
 				PasswordAlgo: "BCRYPT",
 			})
 			if updateErr != nil {
-				fmt.Printf("Failed to upgrade legacy password for %s: %v\n", user.Email, updateErr)
+				slog.Error("failed to upgrade a legacy password", "user_id", user.ID, "error", updateErr)
 			}
 		}
 	}

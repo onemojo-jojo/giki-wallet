@@ -64,6 +64,7 @@ jobs:
           push: true
           build-args: |
             VITE_API_URL=/api
+            GIT_SHA=${{ github.sha }}
             VITE_TURNSTILE_SITE_KEY=${{ secrets.VITE_TURNSTILE_SITE_KEY }}
           tags: |
             ${{ env.IMAGE_PREFIX }}-frontend:latest

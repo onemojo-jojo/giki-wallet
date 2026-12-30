@@ -136,6 +136,7 @@ func main() {
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
 	srv.Router.Get("/ready", monitoring.Readiness(pool))
+	srv.Router.Post("/frontend/status", monitoring.FrontendStatus())
 	if err := metrics.InitRoutes(srv.Router); err != nil {
 		log.Printf("Warning: error counters do not start at zero: %v", err)
 	}

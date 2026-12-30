@@ -2351,3 +2351,211 @@ tests:
       - eval_time: 6m
         alertname: BackupOverdue
         exp_alerts: []
+  - name: "Crashes on many pages fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0+10x120'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="crash",version="same"}'
+        values: '0x20 0+4x20 80x80'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: FrontendBroken
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "site"}
+            exp_annotations:
+              summary: "The website breaks for many visitors"
+              description: "In the last ten minutes, over 20% of page loads ended in a blank page or the crash page. The server itself may look healthy."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendbroken"
+      - eval_time: 32m
+        alertname: FrontendCrashes
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site"}
+            exp_annotations:
+              summary: "A page of the website keeps crashing"
+              description: "In the last 30 minutes, at least five page loads ended in a blank page or the crash page. One page or one kind of browser may be affected."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendcrashes"
+      - eval_time: 60m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: FrontendCrashes
+        exp_alerts: []
+  - name: "A blank page fires although no page starts"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0+10x20 200x40'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="load_failed",version="unknown"}'
+        values: '0x20 0+5x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: FrontendBroken
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "site"}
+            exp_annotations:
+              summary: "The website breaks for many visitors"
+              description: "In the last ten minutes, over 20% of page loads ended in a blank page or the crash page. The server itself may look healthy."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendbroken"
+  - name: "One crashing page is a warning"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0+10x90'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="crash",version="same"}'
+        values: '0x9 0+0.5x80'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: FrontendCrashes
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site"}
+            exp_annotations:
+              summary: "A page of the website keeps crashing"
+              description: "In the last 30 minutes, at least five page loads ended in a blank page or the crash page. One page or one kind of browser may be affected."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendcrashes"
+  - name: "A few errors among many visitors are quiet"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0+50x90'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="crash",version="same"}'
+        values: '0+0.2x90'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="load_failed",version="unknown"}'
+        values: '0+0.1x90'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="script_error",version="same"}'
+        values: '0+1x90'
+      - series: 'giki_backend_http_requests_total{instance="backend:8080",job="giki-backend",method="GET",route="/auth/me",status="200"}'
+        values: '0+20x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: FrontendCrashes
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: FrontendScriptErrors
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: FrontendVersionMismatch
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: FrontendNotReporting
+        exp_alerts: []
+  - name: "Two crashes at a quiet time are quiet"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0x10 3x80'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="crash",version="same"}'
+        values: '0x12 2x78'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: FrontendCrashes
+        exp_alerts: []
+  - name: "Script errors fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0+10x120'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="script_error",version="same"}'
+        values: '0x10 0+1x30 30x80'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="unhandled_rejection",version="same"}'
+        values: '0x10 0+1x30 30x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FrontendScriptErrors
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: FrontendScriptErrors
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site"}
+            exp_annotations:
+              summary: "The website has JavaScript errors"
+              description: "In the last 30 minutes, over 5% of page loads had an error in the app's own code. The page stays open, but a button or form may do nothing."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendscripterrors"
+      - eval_time: 90m
+        alertname: FrontendScriptErrors
+        exp_alerts: []
+  - name: "A normal deployment is quiet, one that stops partway fires"
+    interval: 1m
+    input_series:
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0+10x20 200x60 200+10x60'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="different"}'
+        values: '0x9 0+5x10 50x30 50+10x30 350x60'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: FrontendVersionMismatch
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: FrontendVersionMismatch
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: FrontendVersionMismatch
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site"}
+            exp_annotations:
+              summary: "Website and backend are from different versions"
+              description: "For over 20 minutes, most new page loads have come from another commit than the backend. A deployment probably stopped partway."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendversionmismatch"
+      - eval_time: 115m
+        alertname: FrontendVersionMismatch
+        exp_alerts: []
+  - name: "Visitors without reports fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'giki_backend_http_requests_total{instance="backend:8080",job="giki-backend",method="GET",route="/auth/me",status="200"}'
+        values: '0+2x200'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0x120 0+1x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FrontendNotReporting
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: FrontendNotReporting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site"}
+            exp_annotations:
+              summary: "The website does not report its state"
+              description: "Students used the app in the last hour, but no browser reported a page load. Crashes would go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendnotreporting"
+      - eval_time: 130m
+        alertname: FrontendNotReporting
+        exp_alerts: []
+  - name: "A night without visitors is quiet"
+    interval: 1m
+    input_series:
+      - series: 'giki_backend_http_requests_total{instance="backend:8080",job="giki-backend",method="GET",route="/auth/me",status="200"}'
+        values: '0+0.1x120'
+      - series: 'giki_frontend_events_total{instance="backend:8080",job="giki-backend",kind="started",version="same"}'
+        values: '0x120'
+    alert_rule_test:
+      - eval_time: 110m
+        alertname: FrontendBroken
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: FrontendCrashes
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: FrontendScriptErrors
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: FrontendVersionMismatch
+        exp_alerts: []
+      - eval_time: 110m
+        alertname: FrontendNotReporting
+        exp_alerts: []

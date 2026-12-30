@@ -70,6 +70,76 @@ groups:
           description: Nginx has not served the app page over a valid TLS connection for three minutes.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendunavailable
 
+      - alert: FrontendBroken
+        expr: |
+          sum(increase(giki_frontend_events_total{kind=~"crash|load_failed"}[10m])) >= 10
+          and
+          sum(increase(giki_frontend_events_total{kind=~"crash|load_failed"}[10m])) / sum(increase(giki_frontend_events_total{kind=~"started|load_failed"}[10m])) > 0.2
+        for: 2m
+        labels:
+          severity: critical
+          component: site
+        annotations:
+          summary: The website breaks for many visitors
+          description: In the last ten minutes, over 20% of page loads ended in a blank page or the crash page. The server itself may look healthy.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendbroken
+
+      - alert: FrontendCrashes
+        expr: |
+          sum(increase(giki_frontend_events_total{kind=~"crash|load_failed"}[30m])) >= 5
+          and
+          sum(increase(giki_frontend_events_total{kind=~"crash|load_failed"}[30m])) / sum(increase(giki_frontend_events_total{kind=~"started|load_failed"}[30m])) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: A page of the website keeps crashing
+          description: In the last 30 minutes, at least five page loads ended in a blank page or the crash page. One page or one kind of browser may be affected.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendcrashes
+
+      - alert: FrontendScriptErrors
+        expr: |
+          sum(increase(giki_frontend_events_total{kind=~"script_error|unhandled_rejection"}[30m])) >= 10
+          and
+          sum(increase(giki_frontend_events_total{kind=~"script_error|unhandled_rejection"}[30m])) / sum(increase(giki_frontend_events_total{kind="started"}[30m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: The website has JavaScript errors
+          description: In the last 30 minutes, over 5% of page loads had an error in the app's own code. The page stays open, but a button or form may do nothing.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendscripterrors
+
+      - alert: FrontendVersionMismatch
+        expr: |
+          sum(increase(giki_frontend_events_total{kind="started",version="different"}[15m])) >= 5
+          and
+          sum(increase(giki_frontend_events_total{kind="started",version="different"}[15m])) / sum(increase(giki_frontend_events_total{kind="started",version=~"same|different"}[15m])) > 0.5
+        for: 20m
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: Website and backend are from different versions
+          description: For over 20 minutes, most new page loads have come from another commit than the backend. A deployment probably stopped partway.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendversionmismatch
+
+      - alert: FrontendNotReporting
+        expr: |
+          sum(increase(giki_backend_http_requests_total{route="/auth/me",status="200"}[1h])) > 30
+          unless
+          sum(increase(giki_frontend_events_total[1h])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: The website does not report its state
+          description: Students used the app in the last hour, but no browser reported a page load. Crashes would go unnoticed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendnotreporting
+
       - alert: BackendNotReady
         expr: probe_success{check="readiness"} == 0
         for: 2m

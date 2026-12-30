@@ -66,6 +66,78 @@ Nginx has not served the app page with a valid certificate for three minutes. Th
 
 **Possible false alarm:** A deployment that takes over three minutes.
 
+## FrontendBroken
+
+**Owner:** Frontend
+
+Browsers report `crash` when the crash page replaced a page, and `load_failed` when the app's code did not load, which leaves a blank page.
+
+1. Open the site in a private window, on a phone and a computer. Try sign-in, booking and top-up up to the last step.
+2. In Prometheus, `sum by (kind) (increase(giki_frontend_events_total[10m]))` shows which of the two it is.
+3. `load_failed`: open the browser's network panel. If a file under `/assets/` is missing or returns HTML, the frontend was copied only partly: `docker logs giki_wallet_frontend`, then recreate that container.
+4. `crash`: the browser console shows the error. If it began with a deployment, go back to the previous frontend image.
+5. Someone may have paid or booked just before the crash. Check their wallet and tickets before you tell them to try again.
+
+**Recovered when:** Less than 20% of page loads fail.
+
+**Possible false alarm:** Anybody can send false events to the public address. If the site works on several devices and nobody complains, look for many `POST /api/frontend/status` requests from one address in the Nginx log.
+
+## FrontendCrashes
+
+**Owner:** Frontend
+
+Fewer pages are affected than in [FrontendBroken](#frontendbroken). Reports do not say which page, because they contain no addresses.
+
+1. Ask in support channels which page and device people were using.
+2. Try the pages that changed in the last deployment, with real cases such as an empty ticket list or a cancelled trip.
+3. The browser console shows the error. Fix it, or go back to the previous frontend image.
+
+**Recovered when:** Fewer than five page loads fail in 30 minutes.
+
+**Possible false alarm:** A few visitors with a very old browser. Anybody can send false events to the public address. If the site works on several devices and nobody complains, look for many `POST /api/frontend/status` requests from one address in the Nginx log.
+
+## FrontendScriptErrors
+
+**Owner:** Frontend
+
+An error in the app's own code that did not replace the page. Failed API calls and errors of browser extensions are not counted.
+
+1. Use the pages that changed in the last deployment with the browser console open.
+2. Check that booking, top-up and sign-in still respond to every button.
+3. Fix the error, or go back to the previous frontend image.
+
+**Recovered when:** Less than 5% of page loads have an error.
+
+**Possible false alarm:** Anybody can send false events to the public address. If the site works on several devices and nobody complains, look for many `POST /api/frontend/status` requests from one address in the Nginx log.
+
+## FrontendVersionMismatch
+
+**Owner:** Server
+
+Both images are built from every commit on `main`, so new page loads should match the backend within minutes.
+
+1. Compare the running images: `docker inspect -f '{{.Name}} {{.Created}} {{.Image}}' giki_wallet_frontend giki_wallet_backend`.
+2. Read the end of `deploy.log`, and check in GitHub Actions that *Build & Deploy* succeeded for both images.
+3. Let the deployment finish, or run it again. If the old version is there on purpose, use the same commit for both.
+
+**Recovered when:** Most page loads come from the backend's commit.
+
+**Possible false alarm:** Someone rolled back only one of the two, or browsers still have the old start page in their cache.
+
+## FrontendNotReporting
+
+**Owner:** Frontend
+
+Every page load reports `started`. Without these reports, the other frontend alerts stay silent.
+
+1. Open the site with the browser's network panel. `POST /api/frontend/status` should return 204.
+2. 404: the server's Nginx or an older backend does not know the address. 429: too many reports arrive, see [FrontendBroken](#frontendbroken).
+3. No request at all: an older frontend is running, or it was not built for production.
+
+**Recovered when:** A browser reports a page load.
+
+**Possible false alarm:** Students kept an old page open and nobody loaded a new one for an hour.
+
 ## BackendNotReady
 
 **Owner:** Backend

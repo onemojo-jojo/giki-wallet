@@ -209,6 +209,12 @@ monitoring/tests/host_status_test.sh
 monitoring/tests/backup_test.sh
 ```
 
-## Not covered yet
+## Browser reports
 
-JavaScript errors have no alerts.
+Browsers send a report to `/api/frontend/status` when the app starts, a page crashes, or the app's own code fails. A report holds a fixed word and the app's commit, and nothing else: no error text, page address, user or cookie. The backend counts reports and does not log or store them.
+
+| Metric | Labels |
+|---|---|
+| `giki_frontend_events_total` | `kind`: `started`, `load_failed`, `crash`, `script_error` or `unhandled_rejection`. `version`: `same` or `different` compared to the backend, or `unknown` |
+
+A browser sends each kind once per page load. The address is public, so anybody can send false reports. They cannot create new series, and the backend accepts at most 50 per second, with bursts of 500.

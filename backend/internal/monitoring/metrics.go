@@ -62,7 +62,7 @@ func New(pool *pgxpool.Pool) *Metrics {
 	build.Set(1)
 
 	registry := prometheus.NewRegistry()
-	registry.MustRegister(m.requests, m.duration, m.inFlight, PanicsRecovered, build, poolCollector{pool},
+	registry.MustRegister(m.requests, m.duration, m.inFlight, PanicsRecovered, frontendEvents, build, poolCollector{pool},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	m.registry = registry
 	// One failing collector must not hide the rest: BackendDown fires on a failed scrape.

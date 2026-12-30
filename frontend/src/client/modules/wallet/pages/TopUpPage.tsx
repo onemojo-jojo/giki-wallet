@@ -15,6 +15,7 @@ import { useJazzCashDown } from '../hooks/useJazzCashDown';
 import { isPaymentInProgress, useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
+import { getAuthSessionGeneration, isAuthSessionGenerationCurrent } from '@/shared/session/authSessionGeneration';
 
 type PaymentMethod = 'jazzcash' | 'card';
 
@@ -92,6 +93,9 @@ const TopUpPage = () => {
             return;
         }
 
+        // The payment page is public and credits whoever started the top-up, so a reply that
+        // arrives after the session changes must not send the next user there.
+        const session = getAuthSessionGeneration();
         setIsLoading(true);
         try {
             const request: TopUpRequest = {
@@ -101,6 +105,7 @@ const TopUpPage = () => {
             };
 
             const result = await topUp(request);
+            if (!isAuthSessionGenerationCurrent(session)) return;
 
             if (result.redirect) {
                 toast.info('Redirecting to payment gateway...');
@@ -109,6 +114,7 @@ const TopUpPage = () => {
                 toast.error('Failed to get payment page. Please try again.');
             }
         } catch (error) {
+            if (!isAuthSessionGenerationCurrent(session)) return;
             console.error('Payment error:', error);
             const errorMessage = getErrorMessage(error);
             toast.error(errorMessage);

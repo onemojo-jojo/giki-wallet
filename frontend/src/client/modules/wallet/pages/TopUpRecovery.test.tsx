@@ -4,6 +4,8 @@ import { MemoryRouter } from "react-router-dom"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AxiosError, type InternalAxiosRequestConfig } from "axios"
 import { apiClient } from "@/lib/axios"
+import { toast } from "@/lib/toast"
+import { bumpAuthSessionGeneration } from "@/shared/session/authSessionGeneration"
 import { useAuthStore, type AuthUser } from "@/shared/stores/authStore"
 import { useWalletModuleStore } from "../store"
 import TopUpPage from "./TopUpPage"
@@ -49,6 +51,13 @@ const pay = async () => {
     fireEvent.change(screen.getByPlaceholderText("Enter amount"), { target: { value: "100" } })
     fireEvent.change(screen.getByPlaceholderText("03XX-XXXXXXX"), { target: { value: "03001234567" } })
     fireEvent.click(screen.getByRole("button", { name: "Pay with JazzCash" }))
+    await advance(0)
+}
+const payByCard = async () => {
+    await open()
+    fireEvent.click(screen.getByRole("button", { name: "Card" }))
+    fireEvent.change(screen.getByPlaceholderText("Enter amount"), { target: { value: "100" } })
+    fireEvent.click(screen.getByRole("button", { name: "Proceed to Payment" }))
     await advance(0)
 }
 const signIn = (id: string) => act(() => useAuthStore.setState({ user: { id } as AuthUser }))
@@ -221,6 +230,69 @@ describe("top-up recovery over HTTP", () => {
         expect(screen.getByRole("button", { name: "Pay with JazzCash" })).toBeInTheDocument()
         expect(screen.queryByText("Payment Successful!")).not.toBeInTheDocument()
         expect(lookups()).toHaveLength(0)
+    })
+
+    // A hash stands in for the payment page, because jsdom cannot leave the current one.
+    const cardPage = ok({ id: "1", txn_ref_no: "T1", status: "PENDING", paymentMethod: "CARD", redirect: "#card-page" })
+
+    describe("card payment", () => {
+        let finish!: (reply: Reply) => Promise<void>
+
+        beforeEach(async () => {
+            window.location.hash = ""
+            vi.spyOn(toast, "info")
+            vi.spyOn(toast, "error")
+            topUp = (config) => new Promise((resolve, reject) => {
+                finish = async (reply) => {
+                    reply(config).then(resolve, reject)
+                    await advance(0)
+                }
+            })
+            signIn("a")
+            await payByCard()
+            expect(topUps()).toHaveLength(1)
+        })
+        afterEach(() => {
+            window.location.hash = ""
+        })
+
+        it("opens the payment page while the session is unchanged", async () => {
+            await finish(cardPage)
+            expect(window.location.hash).toBe("#card-page")
+        })
+
+        it("shows a failure while the session is unchanged", async () => {
+            await finish(networkError)
+            expect(toast.error).toHaveBeenCalledTimes(1)
+        })
+
+        // The first case is another tab signing in before this tab hears about it.
+        it.each([
+            ["another tab changes the session", () => bumpAuthSessionGeneration()],
+            ["another account signs in", () => { bumpAuthSessionGeneration(); signIn("b") }],
+            ["the user signs out", () => {
+                bumpAuthSessionGeneration()
+                act(() => useAuthStore.setState({ user: null }))
+                cleanup()
+            }],
+        ])("ignores a late reply after %s", async (_, changeSession) => {
+            changeSession()
+            const bannerChecks = sent("/payment/jazzcash-banner").length
+            await finish(cardPage)
+            expect(window.location.hash).toBe("")
+            expect(toast.info).not.toHaveBeenCalled()
+            expect(toast.error).not.toHaveBeenCalled()
+            expect(sent("/payment/jazzcash-banner")).toHaveLength(bannerChecks)
+        })
+
+        it("ignores a late failure after another account signs in", async () => {
+            bumpAuthSessionGeneration()
+            signIn("b")
+            const bannerChecks = sent("/payment/jazzcash-banner").length
+            await finish(networkError)
+            expect(toast.error).not.toHaveBeenCalled()
+            expect(sent("/payment/jazzcash-banner")).toHaveLength(bannerChecks)
+        })
     })
 
     // React stops the old polling loop one microtask after the account changes. The switch is

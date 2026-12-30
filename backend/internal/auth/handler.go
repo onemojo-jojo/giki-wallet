@@ -288,8 +288,11 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 	tokenPair, err := h.refreshSvc.RefreshToken(r.Context(), cookie.Value)
 	if err != nil {
 		// Keep the cookie on server-side failures: the token may still be valid.
+		// A failed commit is the exception. The rotation may have been saved, and sending the
+		// old token again would count as reuse and sign the user out on every device.
 		var appErr *commonerrors.AppError
-		if std_errors.As(err, &appErr) && appErr.StatusCode == http.StatusUnauthorized {
+		if std_errors.As(err, &appErr) &&
+			(appErr.StatusCode == http.StatusUnauthorized || appErr.Code == commonerrors.ErrTransactionCommit.Code) {
 			h.clearRefreshTokenCookie(w)
 		}
 		middleware.HandleError(w, err, requestID)

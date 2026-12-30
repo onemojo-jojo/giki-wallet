@@ -53,11 +53,10 @@ func TestRefreshTokenClearsCookieWhenTokenIsRejected(t *testing.T) {
 func TestRefreshTokenKeepsCookieOnServerFailure(t *testing.T) {
 	cause := errors.New("connection refused")
 	failures := map[string]error{
-		"database":           commonerrors.Wrap(commonerrors.ErrDatabase, cause),
-		"transaction begin":  commonerrors.Wrap(commonerrors.ErrTransactionBegin, cause),
-		"transaction commit": commonerrors.Wrap(commonerrors.ErrTransactionCommit, cause),
-		"internal":           commonerrors.ErrInternal,
-		"unknown":            cause,
+		"database":          commonerrors.Wrap(commonerrors.ErrDatabase, cause),
+		"transaction begin": commonerrors.Wrap(commonerrors.ErrTransactionBegin, cause),
+		"internal":          commonerrors.ErrInternal,
+		"unknown":           cause,
 	}
 
 	for name, failure := range failures {
@@ -68,6 +67,21 @@ func TestRefreshTokenKeepsCookieOnServerFailure(t *testing.T) {
 			require.Empty(t, cookies)
 		})
 	}
+}
+
+// The rotation may have been saved even though the commit reported an error. Sending the old
+// token again would then look like reuse and sign the user out on every device.
+func TestRefreshTokenClearsCookieWhenCommitFails(t *testing.T) {
+	status, cookies := refreshWith(t, stubRefreshService{
+		err: commonerrors.Wrap(commonerrors.ErrTransactionCommit, errors.New("connection reset")),
+	})
+
+	require.Equal(t, http.StatusInternalServerError, status)
+	require.Len(t, cookies, 1)
+	require.Equal(t, refreshTokenCookieName, cookies[0].Name)
+	require.Equal(t, "/api/auth/refresh", cookies[0].Path)
+	require.Empty(t, cookies[0].Value)
+	require.Negative(t, cookies[0].MaxAge)
 }
 
 func TestRefreshTokenSetsRotatedCookieOnSuccess(t *testing.T) {

@@ -23,10 +23,11 @@ type EmployeeApprovedPayload struct {
 	Link  string `json:"link"`
 }
 
+// AccountCreatedPayload has no Link in jobs queued by older versions.
 type AccountCreatedPayload struct {
-	Email    string `json:"email"`
-	Name     string `json:"name"`
-	Password string `json:"password"`
+	Email string `json:"email"`
+	Name  string `json:"name"`
+	Link  string `json:"link"`
 }
 
 type PasswordResetPayload struct {

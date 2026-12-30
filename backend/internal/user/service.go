@@ -31,6 +31,10 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// accountSetupLinkTTL is how long a new user can choose a password with the emailed link.
+// After that, "Forgot password" sends a new one.
+const accountSetupLinkTTL = 72 * time.Hour
+
 type Service struct {
 	userQ   *user_db.Queries
 	workerQ *worker_db.Queries
@@ -492,15 +496,20 @@ func (s *Service) UpdateUser(ctx context.Context, userID uuid.UUID, req Register
 }
 
 func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*User, error) {
-	// Generate random password
-	password := GenerateRandomPassword(12)
-	req.Password = password
-
 	if err := s.validateRegistration(req); err != nil {
 		return nil, err
 	}
 
-	passwordHash, err := HashPassword(req.Password)
+	// Nobody ever sees this password. The user chooses their own with the emailed link.
+	unusedPassword, err := generateBase64Token(32)
+	if err != nil {
+		return nil, commonerrors.Wrap(commonerrors.ErrInternal, err)
+	}
+	passwordHash, err := HashPassword(unusedPassword)
+	if err != nil {
+		return nil, commonerrors.Wrap(commonerrors.ErrInternal, err)
+	}
+	setupToken, err := generateBase64Token(32)
 	if err != nil {
 		return nil, commonerrors.Wrap(commonerrors.ErrInternal, err)
 	}
@@ -553,11 +562,21 @@ func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*Us
 			}
 		}
 
-		// Enqueue the "Account Created" email with the raw password
+		err = userQ.CreateAccessToken(ctx, user_db.CreateAccessTokenParams{
+			TokenHash: sha256Hex(setupToken),
+			UserID:    user.ID,
+			Type:      "PASSWORD_RESET",
+			ExpiresAt: time.Now().UTC().Add(accountSetupLinkTTL),
+		})
+		if err != nil {
+			return err
+		}
+
+		// Jobs stay in the database and its backups, so never put a password in one.
 		err = s.jobs.EnqueueTx(ctx, tx, "SEND_ACCOUNT_CREATED_EMAIL", worker.AccountCreatedPayload{
-			Email:    req.Email,
-			Name:     req.Name,
-			Password: password,
+			Email: req.Email,
+			Name:  req.Name,
+			Link:  fmt.Sprintf("%s?token=%s", passwordResetURL(), setupToken),
 		})
 		if err != nil {
 			return err
@@ -576,16 +595,11 @@ func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*Us
 	return mapCreateUserRowToUser(user), nil
 }
 
-func GenerateRandomPassword(length int) string {
-	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*"
-	b := make([]byte, length)
-	if _, err := rand.Read(b); err != nil {
-		return "DefaultPass123!" // Fallback
+func passwordResetURL() string {
+	if base := os.Getenv("FRONTEND_FORGOT_URL"); base != "" {
+		return base
 	}
-	for i := range b {
-		b[i] = charset[int(b[i])%len(charset)]
-	}
-	return string(b)
+	return "https://giktransport.giki.edu.pk/reset-password"
 }
 
 func (s *Service) DeleteUser(ctx context.Context, userID uuid.UUID) error {

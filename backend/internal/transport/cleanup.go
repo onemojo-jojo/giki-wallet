@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,7 +42,7 @@ func CleanupExpiredHolds(dbPool *pgxpool.Pool, q *transport_db.Queries) {
 	}
 
 	if successCount > 0 {
-		fmt.Printf("[Cleanup] Reclaimed %d expired holds\n", successCount)
+		slog.Info("[Cleanup] Reclaimed expired holds", "count", successCount)
 	}
 }
 

@@ -46,6 +46,7 @@ const (
 	ActionAdminDeleteTrip          = "ADMIN_DELETE_TRIP"
 	ActionAdminCancelTrip          = "ADMIN_CANCEL_TRIP"
 	ActionAdminUpdateQuotaOverride = "ADMIN_UPDATE_QUOTA_OVERRIDE"
+	ActionAdminUpdateSetting       = "ADMIN_UPDATE_SETTING"
 )
 
 // Security Statuses
@@ -106,7 +107,7 @@ func logSecurityEvent(ctx context.Context, queries *audit_db.Queries, event Even
 		targetID = pgtype.UUID{Bytes: bytes, Valid: true}
 	}
 
-	return queries.CreateSystemAuditLog(ctx, audit_db.CreateSystemAuditLogParams{
+	err = queries.CreateSystemAuditLog(ctx, audit_db.CreateSystemAuditLogParams{
 		ActorID:   actorID,
 		Action:    event.Action,
 		TargetID:  targetID,
@@ -116,6 +117,8 @@ func logSecurityEvent(ctx context.Context, queries *audit_db.Queries, event Even
 		Status:    event.Status,
 		CreatedAt: pgtype.Timestamp{Time: time.Now(), Valid: true},
 	})
+	record(ctx, event, err)
+	return err
 }
 
 // ListSecurityEvents returns a paginated list of security logs with total count

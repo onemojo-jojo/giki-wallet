@@ -42,7 +42,7 @@ At least 10 server errors and over 10% of requests failing in five minutes. Top-
 
 A request crashed inside its handler. The backend recovered and kept running. This is always a bug, never a rejected request.
 
-1. `docker logs --since 20m giki_wallet_backend 2>&1 | grep -A 30 'PANIC RECOVERED'` shows the route and the stack trace. Do not paste it into Discord: paths can contain payment references.
+1. `docker logs --since 20m giki_wallet_backend 2>&1 | grep 'PANIC RECOVERED' | tail -1 | sed 's/\\n/\n/g; s/\\t/  /g'` shows the route and the stack trace. Do not paste it into Discord.
 2. If the route is a payment or booking route, check that the affected request did not leave a payment, ticket or balance half done.
 3. If it started after a deployment, `giki_backend_build_info` shows which commit is running. Consider rolling back.
 4. Open an issue with the stack trace, without customer data.
@@ -177,6 +177,46 @@ The certificate expires in under 7 days. Once it does, browsers refuse the site 
 **Recovered when:** The new expiry date is over 21 days away.
 
 **Possible false alarm:** A replaced certificate that nginx has not reloaded yet.
+
+## SecurityEventsNotSaved
+
+**Owner:** Backend
+
+Sign-ins and admin changes still work, but their record is missing from the security log.
+
+1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep 'security event not saved'` gives the action and the reason.
+2. If the database had a problem at that time, fix that first.
+3. For a missing admin change, compare the current setting, trip or user with what the admins remember. Write down what you find, because the log cannot be completed later.
+
+**Recovered when:** No event was lost for 15 minutes.
+
+**Possible false alarm:** A restart of the database during a sign-in. The event is still lost. Callers that hang up before their event is saved are counted under `canceled` and do not raise this alert.
+
+## SignInFailuresHigh
+
+**Owner:** Backend
+
+1. Look at *Sign-ins* in the system overview dashboard. If successful sign-ins stopped, sign-in is probably broken: check for a recent deployment, and read the backend logs for `/auth/signin`.
+2. If they continue, open the security log in the admin panel. Many accounts from one address, or one account many times, is password guessing. The campus shares one address, so do not block that one.
+3. For guessing from outside, block the address in the firewall or Cloudflare, and ask the owner of any account that was signed in to from there to reset the password.
+
+**Recovered when:** Failures return to under three for each success.
+
+**Possible false alarm:** A script or an old app version that repeats a wrong password.
+
+## SignInCaptchaRejecting
+
+**Owner:** Backend
+
+Students cannot sign in, because Turnstile rejects them before the password is checked.
+
+1. Did a deployment or a Cloudflare change come just before? Compare the site key, the secret and `TURNSTILE_HOSTNAMES`. Do not paste the secret anywhere.
+2. Try to sign in with a browser. If the check does not appear, the frontend was probably built without its site key.
+3. In the security log, see whether the failures come from many users or from one, which could be a bot.
+
+**Recovered when:** Under half of the sign-ins are rejected.
+
+**Possible false alarm:** One bot that keeps sending requests without a valid check.
 
 ## BookingServerErrors
 

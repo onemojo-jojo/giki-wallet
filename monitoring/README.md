@@ -30,6 +30,7 @@ The site is checked from three places:
 | `RUNBOOKS.md` | What to do for each alert |
 | `host/giki-host-status.sh` | Reports container and deployment state to node-exporter |
 | `host/giki-backup.sh` | Checks the daily database backup, and tests whether it can be restored |
+| `grafana/` | Dashboards and their data source |
 | `sql/create_monitoring_role.sql` | Read-only database login for the exporter |
 | `tests/` | Rule tests and a delivery test against a mock Discord |
 
@@ -46,7 +47,7 @@ An authorized operator does this on the server. Merging to `main` does **not** i
 
    ```bash
    sudo install -d -m 700 secrets
-   for name in discord_webhook_url heartbeat_url postgres_password; do
+   for name in discord_webhook_url heartbeat_url postgres_password grafana_password; do
      read -rsp "$name: " value; echo
      printf %s "$value" | sudo install -m 400 -o 65534 -g 65534 /dev/stdin "secrets/$name"
    done; unset value
@@ -121,6 +122,26 @@ The repository's `docker-compose.yml` limits each container log to 250 MB. The s
    Turn on certificate expiry alerts, at 21 days if it can be set.
 2. **GitHub backup check.** It is off until you set the repository variable `PROBE_URL` to `https://<site>`. Add the webhook as the repository secret `DISCORD_WEBHOOK_URL`, then run *Outside site check* once by hand. It posts when the result changes, and tries again on the next run if Discord did not accept the message. Its logs are public and contain only pass or fail reasons. GitHub turns the schedule off after 60 days without repository activity.
 
+### Dashboards
+
+Grafana shows the same numbers that the alerts use, for finding causes. It sends no alerts, and nobody needs to watch it. Only the server itself can reach it, so open it through an SSH tunnel:
+
+```bash
+ssh -L 3001:127.0.0.1:3001 <user>@<server>
+```
+
+Then open `http://localhost:3001` and sign in as `admin` with the password from `secrets/grafana_password`.
+
+To add it to an installation that already runs, write the secret, then start it:
+
+```bash
+read -rsp "Grafana password: " value; echo
+printf %s "$value" | sudo install -m 400 -o 65534 -g 65534 /dev/stdin secrets/grafana_password; unset value
+docker compose up -d grafana
+```
+
+The dashboards are files and cannot be changed in the browser. To change one, copy it in Grafana, edit the copy, export its JSON to `grafana/dashboards/` and open a pull request. A restart removes copies that were not exported. After an update of those files, run `docker compose restart grafana`.
+
 ## Verify
 
 - Every target is up at `127.0.0.1:9090/targets`, through an SSH tunnel.
@@ -133,7 +154,7 @@ The repository's `docker-compose.yml` limits each container log to 250 MB. The s
 
 - `docker compose stop prometheus`, wait for the external monitor to notify you (about 10 minutes), then start it. Repeat with `alertmanager`.
 - `probe_success` is 1 for both checks at `127.0.0.1:9090/graph`, and the certificate expiry date is right: `probe_ssl_earliest_cert_expiry`.
-- From outside the server, ports 9090, 9093 and 9115 must refuse connections.
+- From outside the server, ports 3001, 9090, 9093 and 9115 must refuse connections.
 
 ## Operate
 
@@ -170,6 +191,8 @@ The backend serves these at `/metrics`, which nginx does not publish. Labels com
 | `giki_jobs_retrying`, `giki_jobs_finished_last_15m` | Jobs waiting for another try, and jobs that completed or failed for good |
 | `giki_jobs_processing` | Started jobs by time since their last update. Over 15 minutes means stuck |
 | `giki_scheduled_task_overdue_seconds` | How long the oldest item that a scheduled task should have handled has waited, by task |
+| `giki_security_events_total` | Sign-ins, failed security checks and admin changes, by action and status |
+| `giki_security_event_write_failures_total` | Security events missing from the security log. `canceled` means that the caller hung up first |
 | `go_*`, `process_*` | Go runtime, memory, open files and start time |
 
 The `giki_payment_*` metrics other than `gateway` come from read-only queries. The backend runs them once a minute on a separate connection with a 5 second limit. The seat, hold and job metrics work the same way.
@@ -181,6 +204,21 @@ Booking results that mean a system fault are `gave_up` (the student left after w
 Scheduled tasks are watched through the work they leave behind, so a stopped task shows only once something is due. `overdueTaskSQL` in `backend/internal/worker/schedule_metrics.go` repeats the conditions of those tasks. Change them together.
 
 New metrics must not use labels taken from users, payments, raw paths or gateway messages.
+
+## Backend logs
+
+One JSON object per line, with `time`, `level` and `msg`. A line that belongs to a web request has its `request_id`, and a line from a background task has `source`. The API returns the same ID in the `X-Request-ID` header and in `meta.request_id`, and nginx writes it to its access log.
+
+```bash
+docker logs --since 1h giki_wallet_backend 2>&1 | grep '"level":"ERROR"'
+docker logs --since 1h giki_wallet_backend 2>&1 | grep '<request ID>'
+```
+
+- **One line per request** with the method, route, status and duration. It has no path, query, address or body. Successful `/health`, `/ready` and `/metrics` requests are not logged.
+- **Masked in every line:** email addresses, phone numbers, CNICs and other numbers of ten or more digits, tokens, passwords and query strings. Names and free text are not recognised, so do not log them.
+- **Payment references** are shortened to `T..` and their last four characters. Together with the time, that finds the payment in the admin panel.
+- **Retention** is by size, see *Log limits*. Recreating the container, which a deployment can do, deletes its log.
+- **Nginx** would write password reset and email verification links to its access log. `infrastructure/nginx/nginx.conf` leaves out the query, but the server has its own copy: add its `map` and `log_format` there and name the format in every `access_log` line.
 
 ## Host metrics
 
@@ -207,6 +245,7 @@ monitoring/tests/probe_test.sh
 python3 monitoring/tests/probe_message_test.py
 monitoring/tests/host_status_test.sh
 monitoring/tests/backup_test.sh
+monitoring/tests/dashboards_test.sh
 ```
 
 ## Browser reports

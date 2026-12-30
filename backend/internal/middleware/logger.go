@@ -1,9 +1,12 @@
 package middleware
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/hash-walker/giki-wallet/internal/logging"
 )
 
 // responseWriter wraps http.ResponseWriter to capture status code
@@ -28,29 +31,29 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 	return rw.ResponseWriter.Write(b)
 }
 
-// Logger is a middleware that logs HTTP requests with structured information
+// Logger writes one line per request. It logs the route instead of the path, which can
+// contain payment references, and never the query, address or body.
 func Logger(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		requestID := GetRequestID(r.Context())
-
-		// Wrap response writer to capture status code
-		wrapped := &responseWriter{
-			ResponseWriter: w,
-			statusCode:     http.StatusOK,
-			written:        false,
-		}
-
-		// Log request
-		log.Printf("REQUEST: requestID=%s, method=%s, path=%s, remoteAddr=%s",
-			requestID, r.Method, r.URL.Path, r.RemoteAddr)
-
-		// Process request
+		wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 		next.ServeHTTP(wrapped, r)
 
-		// Log response
-		duration := time.Since(start)
-		log.Printf("RESPONSE: requestID=%s, method=%s, path=%s, status=%d, duration=%v",
-			requestID, r.Method, r.URL.Path, wrapped.statusCode, duration)
+		route := "unmatched"
+		if ctx := chi.RouteContext(r.Context()); ctx != nil && ctx.RoutePattern() != "" {
+			route = ctx.RoutePattern()
+		}
+		level := slog.LevelInfo
+		if wrapped.statusCode >= http.StatusInternalServerError {
+			level = slog.LevelError
+		} else if route == "/health" || route == "/ready" || route == "/metrics" {
+			level = slog.LevelDebug // Checks run every few seconds
+		}
+		slog.LogAttrs(r.Context(), level, "request",
+			logging.Source(GetRequestID(r.Context())),
+			slog.String("method", r.Method),
+			slog.String("route", route),
+			slog.Int("status", wrapped.statusCode),
+			slog.Int64("duration_ms", time.Since(start).Milliseconds()))
 	})
 }

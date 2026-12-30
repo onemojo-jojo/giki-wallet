@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -91,7 +92,7 @@ func (s *Service) CreateUser(ctx context.Context, req RegisterRequest) (*User, e
 		}
 
 		if userProfileErr := s.createRoleProfile(ctx, tx, user.ID, req); userProfileErr != nil {
-			fmt.Printf("ERROR: Failed to create role profile for user %s: %v\n", user.ID, userProfileErr)
+			slog.Error("failed to create role profile", "user_id", user.ID, "error", userProfileErr)
 			return userProfileErr
 		}
 
@@ -153,7 +154,7 @@ func (s *Service) CreateStudent(ctx context.Context, tx pgx.Tx, payload CreateSt
 	})
 
 	if err != nil {
-		fmt.Printf("ERROR: Database failure in CreateStudent for RegID %s: %v\n", payload.RegID, err)
+		slog.Error("database failure while creating a student", "error", err)
 		return Student{}, translateDBError(err)
 	}
 

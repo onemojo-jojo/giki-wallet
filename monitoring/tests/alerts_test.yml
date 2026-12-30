@@ -2559,3 +2559,133 @@ tests:
       - eval_time: 110m
         alertname: FrontendNotReporting
         exp_alerts: []
+
+  - name: "One lost security event fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_security_event_write_failures_total{reason="error"}'
+        values: '0x10 1x40'
+      - series: 'giki_security_event_write_failures_total{reason="canceled"}'
+        values: '0x50'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SecurityEventsNotSaved
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: SecurityEventsNotSaved
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "security"}
+            exp_annotations:
+              summary: "Security events are not being saved"
+              description: "Sign-ins or admin changes happened without a record in the security log. The change itself may have gone through."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#securityeventsnotsaved"
+      - eval_time: 40m
+        alertname: SecurityEventsNotSaved
+        exp_alerts: []
+
+  - name: "Callers that hang up do not raise an alert"
+    interval: 1m
+    input_series:
+      - series: 'giki_security_event_write_failures_total{reason="error"}'
+        values: '0x60'
+      - series: 'giki_security_event_write_failures_total{reason="canceled"}'
+        values: '0+3x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SecurityEventsNotSaved
+        exp_alerts: []
+
+  - name: "Password guessing fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_security_events_total{action="LOGIN_FAILURE",status="FAILURE"}'
+        values: '0x5 0+20x20 400x40'
+      - series: 'giki_security_events_total{action="LOGIN_SUCCESS",status="SUCCESS"}'
+        values: '0+1x65'
+      - series: 'giki_security_events_total{action="LOGIN_ATTEMPT",status="SUCCESS"}'
+        values: '0+21x65'
+      - series: 'giki_security_events_total{action="LOGIN_CAPTCHA_FAILURE",status="FAILURE"}'
+        values: '0x65'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SignInFailuresHigh
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SignInFailuresHigh
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "security"}
+            exp_annotations:
+              summary: "Far more sign-ins fail than succeed"
+              description: "At least 50 sign-ins failed in ten minutes, over three for each success. Somebody may be guessing passwords, or sign-in is broken."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#signinfailureshigh"
+      - eval_time: 15m
+        alertname: SignInCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: SignInFailuresHigh
+        exp_alerts: []
+
+  - name: "A busy sign-in hour with mistyped passwords is quiet"
+    interval: 1m
+    input_series:
+      - series: 'giki_security_events_total{action="LOGIN_FAILURE",status="FAILURE"}'
+        values: '0+30x60'
+      - series: 'giki_security_events_total{action="LOGIN_SUCCESS",status="SUCCESS"}'
+        values: '0+60x60'
+      - series: 'giki_security_events_total{action="LOGIN_ATTEMPT",status="SUCCESS"}'
+        values: '0+90x60'
+      - series: 'giki_security_events_total{action="LOGIN_CAPTCHA_FAILURE",status="FAILURE"}'
+        values: '0+10x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SignInFailuresHigh
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SignInCaptchaRejecting
+        exp_alerts: []
+
+  - name: "A few failed sign-ins at night are quiet"
+    interval: 1m
+    input_series:
+      - series: 'giki_security_events_total{action="LOGIN_FAILURE",status="FAILURE"}'
+        values: '0+2x60'
+      - series: 'giki_security_events_total{action="LOGIN_SUCCESS",status="SUCCESS"}'
+        values: '0x60'
+      - series: 'giki_security_events_total{action="LOGIN_ATTEMPT",status="SUCCESS"}'
+        values: '0+2x60'
+      - series: 'giki_security_events_total{action="LOGIN_CAPTCHA_FAILURE",status="FAILURE"}'
+        values: '0 0 3x58'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SignInFailuresHigh
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SignInCaptchaRejecting
+        exp_alerts: []
+
+  - name: "A wrong Turnstile key fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_security_events_total{action="LOGIN_CAPTCHA_FAILURE",status="FAILURE"}'
+        values: '0x5 0+5x20 100x40'
+      - series: 'giki_security_events_total{action="LOGIN_ATTEMPT",status="SUCCESS"}'
+        values: '0x25 0+5x40'
+      - series: 'giki_security_events_total{action="LOGIN_FAILURE",status="FAILURE"}'
+        values: '0x65'
+      - series: 'giki_security_events_total{action="LOGIN_SUCCESS",status="SUCCESS"}'
+        values: '0x25 0+5x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SignInCaptchaRejecting
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SignInCaptchaRejecting
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "security"}
+            exp_annotations:
+              summary: "Most sign-ins fail the security check"
+              description: "Turnstile stopped over half of the sign-ins in ten minutes, before the password was checked. Check its site key, secret and hostnames."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#signincaptcharejecting"
+      - eval_time: 45m
+        alertname: SignInCaptchaRejecting
+        exp_alerts: []

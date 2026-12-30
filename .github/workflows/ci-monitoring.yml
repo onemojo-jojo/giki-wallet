@@ -53,6 +53,8 @@ jobs:
         run: bash monitoring/tests/host_status_test.sh
       - name: Test the backup check and restore test
         run: bash monitoring/tests/backup_test.sh
+      - name: Test the dashboards
+        run: bash monitoring/tests/dashboards_test.sh
       - name: Test delivery, recovery and heartbeat
         run: bash monitoring/tests/delivery_test.sh
       - name: Test site, readiness and certificate probes

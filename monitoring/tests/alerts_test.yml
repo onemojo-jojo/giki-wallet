@@ -2124,3 +2124,230 @@ tests:
       - eval_time: 20m
         alertname: PostgreSQLDeadlocks
         exp_alerts: []
+  # The clock starts at 0, so a negative timestamp is that many seconds before the test.
+  - name: "A skipped backup fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x130'
+      - series: 'giki_backup_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+60x130'
+      - series: 'giki_backup_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-93000x19 1200x40'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: BackupOverdue
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: BackupOverdue
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "There is no usable database backup from the last day"
+              description: "The newest complete backup of the wallet database is over 26 hours old, or there is none. The daily backup was skipped, failed or was cut off."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupoverdue"
+      - eval_time: 22m
+        alertname: BackupOverdue
+        exp_alerts: []
+  - name: "Daily backups with normal copies and tests are quiet"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x130'
+      - series: 'giki_backup_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+60x130'
+      - series: 'giki_backup_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-88200x100'
+      - series: 'giki_backup_size_bytes{instance="node-exporter:9100",job="host"}'
+        values: '25000000x30 24000000x70'
+      - series: 'giki_backup_offsite_last_copy_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-90000x100'
+      - series: 'giki_restore_test_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-2937600x100'
+      - series: 'giki_restore_test_ledger_errors{instance="node-exporter:9100",job="host"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: BackupOverdue
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: BackupTooSmall
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: BackupOffsiteMissing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: RestoreTestOverdue
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: BackupLedgerMismatch
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: BackupStatusMissing
+        exp_alerts: []
+  - name: "No backup, copy or restore test at all fires"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x130'
+      - series: 'giki_backup_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+60x130'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BackupOverdue
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BackupOverdue
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "There is no usable database backup from the last day"
+              description: "The newest complete backup of the wallet database is over 26 hours old, or there is none. The daily backup was skipped, failed or was cut off."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupoverdue"
+      - eval_time: 50m
+        alertname: BackupOffsiteMissing
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: BackupOffsiteMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "No recent database backup exists outside the server"
+              description: "No copy to another place was confirmed in the last two days. If the server or its disk is lost, the wallet data is lost with it."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupoffsitemissing"
+      - eval_time: 50m
+        alertname: RestoreTestOverdue
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: RestoreTestOverdue
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "No backup was restored successfully in the last 35 days"
+              description: "The monthly restore test did not run or failed, so nobody knows whether the backups can be used."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#restoretestoverdue"
+      - eval_time: 70m
+        alertname: BackupStatusMissing
+        exp_alerts: []
+  - name: "A backup that shrinks fires until it is large again"
+    interval: 1m
+    input_series:
+      - series: 'giki_backup_size_bytes{instance="node-exporter:9100",job="host"}'
+        values: '25000000x20 12000000x20 25000000x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BackupTooSmall
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: BackupTooSmall
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The database backup shrank by more than half"
+              description: "The newest backup is less than half the size of the largest one from the last week, so data may be missing."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backuptoosmall"
+      - eval_time: 50m
+        alertname: BackupTooSmall
+        exp_alerts: []
+  - name: "Old off-site copies and restore tests fire, then resolve"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x130'
+      - series: 'giki_backup_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0+60x130'
+      - series: 'giki_backup_offsite_last_copy_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-172000x89 5400x40'
+      - series: 'giki_restore_test_last_success_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-3023000x89 5400x40'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: BackupOffsiteMissing
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: BackupOffsiteMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "No recent database backup exists outside the server"
+              description: "No copy to another place was confirmed in the last two days. If the server or its disk is lost, the wallet data is lost with it."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupoffsitemissing"
+      - eval_time: 95m
+        alertname: BackupOffsiteMissing
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: RestoreTestOverdue
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: RestoreTestOverdue
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "No backup was restored successfully in the last 35 days"
+              description: "The monthly restore test did not run or failed, so nobody knows whether the backups can be used."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#restoretestoverdue"
+      - eval_time: 95m
+        alertname: RestoreTestOverdue
+        exp_alerts: []
+  - name: "A ledger that does not add up fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'giki_restore_test_ledger_errors{instance="node-exporter:9100",job="host"}'
+        values: '0x5 2x5 0x5'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BackupLedgerMismatch
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: BackupLedgerMismatch
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The wallet ledger in the tested backup does not add up"
+              description: "The restore worked, but some transactions or wallet balances do not match their ledger entries. The live database probably has the same problem."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupledgermismatch"
+      - eval_time: 14m
+        alertname: BackupLedgerMismatch
+        exp_alerts: []
+  - name: "A backup check that stops fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x130'
+      - series: 'giki_backup_status_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '-10000x29 1800+60x30'
+    alert_rule_test:
+      - eval_time: 17m
+        alertname: BackupStatusMissing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: BackupStatusMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The backup check has stopped"
+              description: "The hourly check on the server has not reported for over three hours, so a missing backup could go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupstatusmissing"
+      - eval_time: 32m
+        alertname: BackupStatusMissing
+        exp_alerts: []
+  - name: "A backup check that was never installed fires"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x130'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BackupStatusMissing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: BackupStatusMissing
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "backup", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The backup check has stopped"
+              description: "The hourly check on the server has not reported for over three hours, so a missing backup could go unnoticed."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupstatusmissing"
+      - eval_time: 6m
+        alertname: BackupOverdue
+        exp_alerts: []

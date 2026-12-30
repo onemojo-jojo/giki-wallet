@@ -644,6 +644,79 @@ groups:
           description: The status script on the server has not reported or cannot read everything, so crashed containers and failed deployments could go unnoticed.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#hoststatusmissing
 
+      - alert: BackupOverdue
+        expr: |
+          (time() - giki_backup_last_success_timestamp_seconds > 26 * 3600)
+          or (giki_backup_status_timestamp_seconds unless on (instance) giki_backup_last_success_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: There is no usable database backup from the last day
+          description: The newest complete backup of the wallet database is over 26 hours old, or there is none. The daily backup was skipped, failed or was cut off.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupoverdue
+
+      - alert: BackupTooSmall
+        expr: giki_backup_size_bytes < 0.5 * max_over_time(giki_backup_size_bytes[7d])
+        for: 5m
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: The database backup shrank by more than half
+          description: The newest backup is less than half the size of the largest one from the last week, so data may be missing.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backuptoosmall
+
+      - alert: BackupOffsiteMissing
+        expr: |
+          (time() - giki_backup_offsite_last_copy_timestamp_seconds > 2 * 86400)
+          or (giki_backup_status_timestamp_seconds unless on (instance) giki_backup_offsite_last_copy_timestamp_seconds)
+        for: 1h
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: No recent database backup exists outside the server
+          description: No copy to another place was confirmed in the last two days. If the server or its disk is lost, the wallet data is lost with it.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupoffsitemissing
+
+      - alert: RestoreTestOverdue
+        expr: |
+          (time() - giki_restore_test_last_success_timestamp_seconds > 35 * 86400)
+          or (giki_backup_status_timestamp_seconds unless on (instance) giki_restore_test_last_success_timestamp_seconds)
+        for: 1h
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: No backup was restored successfully in the last 35 days
+          description: The monthly restore test did not run or failed, so nobody knows whether the backups can be used.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#restoretestoverdue
+
+      - alert: BackupLedgerMismatch
+        expr: giki_restore_test_ledger_errors > 0
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: The wallet ledger in the tested backup does not add up
+          description: The restore worked, but some transactions or wallet balances do not match their ledger entries. The live database probably has the same problem.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupledgermismatch
+
+      - alert: BackupStatusMissing
+        expr: |
+          (time() - giki_backup_status_timestamp_seconds > 3 * 3600)
+          or (up{job="host"} == 1 unless on (instance) giki_backup_status_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: The backup check has stopped
+          description: The hourly check on the server has not reported for over three hours, so a missing backup could go unnoticed.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backupstatusmissing
+
       - alert: ScrapeTargetDown
         expr: up{job!="giki-backend"} == 0
         for: 5m

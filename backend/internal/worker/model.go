@@ -65,4 +65,3 @@ type ReconcilePaymentPayload struct {
 	TxnRefNo string `json:"txn_ref_no"`
 	Attempt  int    `json:"attempt"`
 }
-

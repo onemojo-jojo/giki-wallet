@@ -84,3 +84,8 @@ certs/
 # Deploy keys
 deploy_key
 deploy_key.pub
+
+# Monitoring secrets and test files (never commit)
+monitoring/secrets/
+monitoring/.env
+monitoring/tests/.tmp/

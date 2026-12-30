@@ -8,7 +8,8 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -o /app/server ./cmd/main.go
+ARG GIT_SHA=unknown
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags "-X github.com/hash-walker/giki-wallet/internal/monitoring.Revision=$GIT_SHA" -o /app/server ./cmd/main.go
 
 FROM alpine:latest
 

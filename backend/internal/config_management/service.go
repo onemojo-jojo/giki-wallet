@@ -46,13 +46,14 @@ func (s *Service) Initialize(ctx context.Context) error {
 		Key:   JazzCashDownBannerKey,
 		Value: "false",
 		Description: pgtype.Text{
-			String: "Show the \"JazzCash is currently down\" banner on the Top Up page",
+			String: "Show the \"JazzCash is currently down\" banner and stop new top-ups",
 			Valid:  true,
 		},
 	})
 }
 
 // IsJazzCashDownBannerEnabled reports whether admins have switched the outage banner on.
+// New top-ups are refused while it is on.
 func (s *Service) IsJazzCashDownBannerEnabled(ctx context.Context) (bool, error) {
 	cfg, err := s.q.GetConfig(ctx, JazzCashDownBannerKey)
 	if errors.Is(err, pgx.ErrNoRows) {

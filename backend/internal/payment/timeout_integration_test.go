@@ -122,7 +122,7 @@ func (f *timeoutFixture) exhaustPool(t *testing.T) (release func()) {
 	}
 }
 
-// blockCredit locks the system wallet row, so the status saves but the credit waits.
+// blockCredit locks the system wallet row, so the credit waits.
 func (f *timeoutFixture) blockCredit(t *testing.T) (release func()) {
 	t.Helper()
 	tx, err := f.admin.Begin(context.Background())
@@ -131,6 +131,21 @@ func (f *timeoutFixture) blockCredit(t *testing.T) (release func()) {
 		string(wallet.GikiWallet), string(wallet.SystemWalletLiability))
 	require.NoError(t, err)
 	return func() { _ = tx.Rollback(context.Background()) }
+}
+
+// timeOutCredit runs a status check whose credit times out, then unblocks the credit.
+func (f *timeoutFixture) timeOutCredit(t *testing.T) {
+	t.Helper()
+	unblock := f.blockCredit(t)
+	defer unblock()
+	f.service.finalizationTimeout = time.Second
+	result, err := f.service.GetTransactionStatus(context.Background(), f.ref)
+	f.service.finalizationTimeout = finalizationTimeout
+
+	require.NoError(t, err)
+	require.Equal(t, PaymentStatusPending, result.Status)
+	require.True(t, result.CreditPending)
+	f.requireState(t, payment.CurrentStatusPENDING, 0)
 }
 
 func (f *timeoutFixture) requireState(t *testing.T, status payment.CurrentStatus, credits int) {
@@ -234,9 +249,8 @@ func TestCardCallbackCommitFailureRedirectsToError(t *testing.T) {
 	f.requireState(t, payment.CurrentStatusPENDING, 0)
 }
 
-// The status and the credit commit separately. A request deadline between them must not
-// strand a paid top-up as SUCCESS without a credit.
-func TestRequestDeadlineDoesNotSeparateStatusFromCredit(t *testing.T) {
+// A request deadline that passes during the credit must not discard a confirmed payment.
+func TestRequestDeadlineDoesNotInterruptCredit(t *testing.T) {
 	f := newTimeoutFixture(t)
 	unblock := f.blockCredit(t)
 	time.AfterFunc(1500*time.Millisecond, unblock)
@@ -262,21 +276,50 @@ func TestFinalizationRetriesPoolTimeout(t *testing.T) {
 	f.requireState(t, payment.CurrentStatusSUCCESS, 1)
 }
 
-// Documents the gap left for #89: the row can still be SUCCESS without a credit. It must
-// not be reported as credited, and the next status check must finish it exactly once.
+// A credit that times out rolls the status back with it. It must be reported as pending,
+// and the next status check must finish it exactly once.
 func TestTimedOutCreditIsReportedPendingAndHealsOnNextCheck(t *testing.T) {
 	f := newTimeoutFixture(t)
-	f.service.finalizationTimeout = time.Second
-	unblock := f.blockCredit(t)
+	f.timeOutCredit(t)
 
 	result, err := f.service.GetTransactionStatus(context.Background(), f.ref)
-	unblock()
-	require.NoError(t, err)
-	require.Equal(t, PaymentStatusPending, result.Status)
-	f.requireState(t, payment.CurrentStatusSUCCESS, 0)
-
-	result, err = f.service.GetTransactionStatus(context.Background(), f.ref)
 	require.NoError(t, err)
 	require.Equal(t, PaymentStatusSuccess, result.Status)
 	f.requireState(t, payment.CurrentStatusSUCCESS, 1)
+}
+
+// The user may close the page after the credit times out, so the worker alone must finish
+// the payment, and running it again must not credit twice.
+func TestTimedOutCreditIsRecoveredByWorkerAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stored payment.CurrentStatus
+	}{
+		{"status rolled back with the credit", payment.CurrentStatusPENDING},
+		// Rows stored before the status and the credit became atomic can still look like this.
+		{"status stored without the credit", payment.CurrentStatusSUCCESS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTimeoutFixture(t)
+			ctx := context.Background()
+			f.timeOutCredit(t)
+			if tc.stored == payment.CurrentStatusSUCCESS {
+				_, err := f.admin.Exec(ctx, `UPDATE giki_wallet.gateway_transactions SET status = 'SUCCESS' WHERE txn_ref_no = $1`, f.ref)
+				require.NoError(t, err)
+				f.gateway.onInquiry = func() { t.Error("a stored SUCCESS must be credited without asking the gateway again") }
+			}
+			f.requireState(t, tc.stored, 0)
+
+			// The worker finds the payment by itself once it is old enough for the sweep.
+			_, err := f.admin.Exec(ctx, `UPDATE giki_wallet.gateway_transactions SET created_at = NOW() - INTERVAL '4 minutes' WHERE txn_ref_no = $1`, f.ref)
+			require.NoError(t, err)
+			require.Contains(t, f.service.StalePendingRefNos(ctx), f.ref)
+
+			for attempt := 1; attempt <= 3; attempt++ {
+				require.NoError(t, f.service.ReconcileTransaction(ctx, f.ref, attempt))
+				f.requireState(t, payment.CurrentStatusSUCCESS, 1)
+			}
+			require.NotContains(t, f.service.StalePendingRefNos(ctx), f.ref)
+		})
+	}
 }

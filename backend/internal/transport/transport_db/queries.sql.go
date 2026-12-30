@@ -13,10 +13,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const batchUpdateTripManualStatus = `-- name: BatchUpdateTripManualStatus :exec
+const batchUpdateTripManualStatus = `-- name: BatchUpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = ANY($1::uuid[])
+WHERE id = ANY($1::uuid[]) AND manual_status IS DISTINCT FROM 'CANCELLED'
 `
 
 type BatchUpdateTripManualStatusParams struct {
@@ -24,9 +24,12 @@ type BatchUpdateTripManualStatusParams struct {
 	ManualStatus pgtype.Text `json:"manual_status"`
 }
 
-func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) error {
-	_, err := q.db.Exec(ctx, batchUpdateTripManualStatus, arg.Column1, arg.ManualStatus)
-	return err
+func (q *Queries) BatchUpdateTripManualStatus(ctx context.Context, arg BatchUpdateTripManualStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, batchUpdateTripManualStatus, arg.Column1, arg.ManualStatus)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const cancelTicketsByTripID = `-- name: CancelTicketsByTripID :exec
@@ -86,6 +89,19 @@ func (q *Queries) ConfirmBookingWithDetails(ctx context.Context, arg ConfirmBook
 	var i ConfirmBookingWithDetailsRow
 	err := row.Scan(&i.ID, &i.SerialNo, &i.PricePaid)
 	return i, err
+}
+
+const countHoldsByTripID = `-- name: CountHoldsByTripID :one
+SELECT COUNT(*)::bigint AS hold_count
+FROM giki_transport.trip_holds
+WHERE trip_id = $1
+`
+
+func (q *Queries) CountHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countHoldsByTripID, tripID)
+	var hold_count int64
+	err := row.Scan(&hold_count)
+	return hold_count, err
 }
 
 const createBlankHold = `-- name: CreateBlankHold :one
@@ -235,6 +251,18 @@ DELETE FROM giki_transport.trip_holds WHERE id = $1
 func (q *Queries) DeleteHold(ctx context.Context, id uuid.UUID) error {
 	_, err := q.db.Exec(ctx, deleteHold, id)
 	return err
+}
+
+const deleteHoldsByTripID = `-- name: DeleteHoldsByTripID :execrows
+DELETE FROM giki_transport.trip_holds WHERE trip_id = $1
+`
+
+func (q *Queries) DeleteHoldsByTripID(ctx context.Context, tripID uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteHoldsByTripID, tripID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteTrip = `-- name: DeleteTrip :exec
@@ -1402,10 +1430,9 @@ SET
     booking_open_offset_minutes = $3,
     booking_close_offset_minutes = $4,
     total_capacity = $5,
-    -- Adjust available seats by the difference in capacity (if any), ensuring it doesn't go below 0
-    available_seats = GREATEST(0, available_seats + ($5 - total_capacity)),
-    base_price = $6,
-    bus_type = $7,
+    available_seats = $6,
+    base_price = $7,
+    bus_type = $8,
     updated_at = NOW()
 WHERE id = $1
 `
@@ -1416,6 +1443,7 @@ type UpdateTripParams struct {
 	BookingOpenOffsetMinutes  int32     `json:"booking_open_offset_minutes"`
 	BookingCloseOffsetMinutes int32     `json:"booking_close_offset_minutes"`
 	TotalCapacity             int32     `json:"total_capacity"`
+	AvailableSeats            int32     `json:"available_seats"`
 	BasePrice                 int32     `json:"base_price"`
 	BusType                   string    `json:"bus_type"`
 }
@@ -1427,16 +1455,17 @@ func (q *Queries) UpdateTrip(ctx context.Context, arg UpdateTripParams) error {
 		arg.BookingOpenOffsetMinutes,
 		arg.BookingCloseOffsetMinutes,
 		arg.TotalCapacity,
+		arg.AvailableSeats,
 		arg.BasePrice,
 		arg.BusType,
 	)
 	return err
 }
 
-const updateTripManualStatus = `-- name: UpdateTripManualStatus :exec
+const updateTripManualStatus = `-- name: UpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = $1
+WHERE id = $1 AND manual_status IS DISTINCT FROM 'CANCELLED'
 `
 
 type UpdateTripManualStatusParams struct {
@@ -1444,7 +1473,10 @@ type UpdateTripManualStatusParams struct {
 	ManualStatus pgtype.Text `json:"manual_status"`
 }
 
-func (q *Queries) UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) error {
-	_, err := q.db.Exec(ctx, updateTripManualStatus, arg.ID, arg.ManualStatus)
-	return err
+func (q *Queries) UpdateTripManualStatus(ctx context.Context, arg UpdateTripManualStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateTripManualStatus, arg.ID, arg.ManualStatus)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

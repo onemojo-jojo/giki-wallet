@@ -5,6 +5,11 @@ global:
 rule_files:
   - /etc/prometheus/alerts.yml
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+
 scrape_configs:
   - job_name: giki-backend
     metrics_path: /metrics
@@ -18,3 +23,29 @@ scrape_configs:
   - job_name: host
     static_configs:
       - targets: [node-exporter:9100]
+
+  # Probes nginx on the application network, so it does not depend on the server being
+  # able to reach its own public address. Outside checks are described in README.md.
+  - job_name: site
+    metrics_path: /probe
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["https://nginx/"]
+        labels: { check: frontend, __param_module: frontend }
+      - targets: ["https://nginx/api/ready"]
+        labels: { check: readiness, __param_module: readiness }
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  - job_name: prometheus
+    static_configs:
+      - targets: [localhost:9090]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: [alertmanager:9093]

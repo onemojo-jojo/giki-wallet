@@ -96,6 +96,9 @@ export const SettingsPage = () => {
                                         <span className="text-sm font-medium text-gray-700">
                                             {config.value === "true" ? "Banner is on" : "Banner is off"}
                                         </span>
+                                        <span className="text-sm text-gray-500">
+                                            Students cannot start new top-ups while this is on.
+                                        </span>
                                     </div>
                                 ) : (
                                     <div className="mt-4 flex items-center gap-4">

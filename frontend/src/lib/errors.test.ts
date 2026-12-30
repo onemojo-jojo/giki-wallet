@@ -119,6 +119,20 @@ describe('getErrorMessage', () => {
         );
     });
 
+    it('explains a reused payment key without showing backend text', () => {
+        const error = { response: { status: 409, data: { success: false, error: { code: 'DUPLICATE_IDEMPOTENCY_KEY', message: 'raw backend text' } } } };
+        expect(getErrorMessage(error)).toBe(
+            'These payment details do not match your earlier request. Please check your balance, then start a new top-up'
+        );
+    });
+
+    it('explains the outage for TOPUPS_UNAVAILABLE without showing backend text', () => {
+        const error = { response: { status: 503, data: { success: false, error: { code: 'TOPUPS_UNAVAILABLE', message: 'raw backend text' } } } };
+        expect(getErrorMessage(error)).toBe(
+            'JazzCash is currently down, so top-ups are unavailable. You can still book tickets if you have enough balance in your wallet.'
+        );
+    });
+
     it('retains the original AppError code and status', () => {
         const original = new AppError(
             'CONFLICT',
@@ -408,6 +422,10 @@ describe('backend message allowlist', () => {
         ['CONFLICT', 'cannot reduce capacity below sold tickets count (0)'],
         [
             'CONFLICT',
+            'cannot reduce capacity to 32: 30 confirmed ticket(s) and 10 outstanding hold(s) require at least 40 seat(s)',
+        ],
+        [
+            'CONFLICT',
             'Cannot delete trip: dependent records exist (e.g. holds/stops). Please cancel instead.',
         ],
         ['INVALID_INPUT', 'Invalid input data'],
@@ -422,6 +440,8 @@ describe('backend message allowlist', () => {
         'cannot reduce capacity below sold tickets count (12)\nwrite tcp 10.0.0.4:5432: broken pipe',
         'failed to update trip: cannot reduce capacity below sold tickets count (12)',
         'cannot reduce capacity below sold tickets count (10.0.0.4)',
+        'cannot reduce capacity to 32: 30 confirmed ticket(s) and 10 outstanding hold(s) require at least 40 seat(s): write tcp 10.0.0.4:5432: broken pipe',
+        'cannot reduce capacity to 10.0.0.4: 30 confirmed ticket(s) and 10 outstanding hold(s) require at least 40 seat(s)',
     ])('hides an approved message with internal details added: %j', (message) => {
         expectShown(409, 'CONFLICT', message, CONFLICT_FALLBACK);
     });

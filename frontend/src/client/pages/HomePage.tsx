@@ -1,6 +1,8 @@
 import { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { WalletPage } from '@/client/modules/wallet/pages/WalletPage';
+import { JazzCashDownBanner } from '@/client/modules/wallet/components/JazzCashDownBanner';
+import { useJazzCashDown } from '@/client/modules/wallet/hooks/useJazzCashDown';
 import { ServiceTiles } from '@/client/components/ServiceTiles';
 import { useAuthStore } from '@/shared/stores/authStore';
 // import { TripSummaryTile } from '../components/TripSummaryTile'; // Removed - simplified UX
@@ -8,6 +10,7 @@ import { useAuthStore } from '@/shared/stores/authStore';
 export const HomePage = () => {
     const navigate = useNavigate();
     const { user } = useAuthStore();
+    const { isJazzCashDown } = useJazzCashDown(!!user);
 
     const openTransport = useCallback(() => {
         navigate('/transport');
@@ -21,7 +24,8 @@ export const HomePage = () => {
                 </div>
             )}
             {/* TripSummaryTile removed for simplified UX - users can go directly to booking page */}
-            <ServiceTiles onTransportClick={openTransport} />
+            {isJazzCashDown && <JazzCashDownBanner />}
+            <ServiceTiles onTransportClick={openTransport} topUpsUnavailable={isJazzCashDown} />
         </div>
     );
 };

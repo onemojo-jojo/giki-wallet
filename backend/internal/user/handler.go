@@ -14,6 +14,7 @@ import (
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/turnstile"
+	"github.com/jackc/pgx/v5"
 )
 
 type Handler struct {
@@ -164,7 +165,10 @@ func (h *Handler) HandlerRejectEmployee(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	err = h.service.RejectEmployee(r.Context(), userID)
+	err = h.service.RejectEmployee(r.Context(), userID, func(tx pgx.Tx, email, name string) error {
+		event := adminEvent(r.Context(), r, audit.ActionAdminRejectEmployee, &userID, map[string]any{"email": email, "name": name})
+		return h.audit.LogSecurityEventTx(r.Context(), tx, event)
+	})
 	if err != nil {
 		middleware.HandleError(w, err, requestID)
 		return
@@ -248,11 +252,15 @@ func (h *Handler) HandlerDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 // logAdminAction is a helper to centralize audit logging
 func (h *Handler) logAdminAction(ctx context.Context, r *http.Request, action string, targetID *uuid.UUID, details map[string]interface{}) {
+	_ = h.audit.LogSecurityEvent(ctx, adminEvent(ctx, r, action, targetID, details))
+}
+
+func adminEvent(ctx context.Context, r *http.Request, action string, targetID *uuid.UUID, details map[string]interface{}) audit.Event {
 	ip := common.GetClientIP(r)
 	userAgent := r.UserAgent()
 	actorID, _ := auth.GetUserIDFromContext(ctx)
 
-	_ = h.audit.LogSecurityEvent(ctx, audit.Event{
+	return audit.Event{
 		ActorID:   &actorID,
 		Action:    action,
 		TargetID:  targetID,
@@ -260,5 +268,5 @@ func (h *Handler) logAdminAction(ctx context.Context, r *http.Request, action st
 		UserAgent: userAgent,
 		Status:    audit.StatusSuccess,
 		Details:   details,
-	})
+	}
 }

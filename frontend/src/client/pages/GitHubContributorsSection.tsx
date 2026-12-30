@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ErrorState } from '@/shared/components/ui/ErrorState';
+import { getErrorMessage } from '@/lib/errors';
 import { useGitHubContributors, type GitHubContributor } from '@/hooks/useGitHubContributors';
 
 const contributionLabel = (count: number) =>
@@ -28,7 +29,7 @@ export const GitHubContributorsSection = () => {
 
             {!isPending && isError && (
                 <ErrorState
-                    message={error instanceof Error ? error.message : 'Failed to load contributors'}
+                    message={getErrorMessage(error)}
                     onRetry={() => {
                         void refetch();
                     }}

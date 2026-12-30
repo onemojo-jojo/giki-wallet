@@ -26,6 +26,8 @@ var (
 	ErrInvalidRegID    = errors.New("INVALID_REG_ID", http.StatusBadRequest, "Invalid registration ID format")
 	ErrNotAnEmployee   = errors.New("NOT_AN_EMPLOYEE", http.StatusBadRequest, "User is not an employee")
 	ErrAlreadyVerified = errors.New("ALREADY_VERIFIED", http.StatusBadRequest, "User is already verified")
+	ErrAlreadyApproved = errors.New("ALREADY_APPROVED", http.StatusConflict, "This employee has already been approved. Deactivate the account first if you still want to reject it.")
+	ErrHasRecords      = errors.New("USER_HAS_RECORDS", http.StatusConflict, "This account has payments, bookings or other records, so it was not rejected. It needs a separate review.")
 
 	ErrStudentEmailAsEmployee = errors.New("STUDENT_EMAIL_AS_EMPLOYEE", http.StatusBadRequest, "Student emails must register as Student, not Employee")
 )

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/auth"
 	"github.com/hash-walker/giki-wallet/internal/common"
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
@@ -50,7 +51,7 @@ func (h *Handler) TopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if response.PaymentMethod == PaymentMethodMWallet && response.Status == PaymentStatusPending {
+	if response.PaymentMethod == PaymentMethodMWallet && response.Status == PaymentStatusPending && !response.CreditPending {
 		go h.pService.startPollingForTransaction(response.TxnRefNo)
 	}
 
@@ -103,9 +104,11 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var result *TopUpResult
+	var auditErr error
+	// The connection is released before the audit writes below take one from the pool.
 	err = common.WithTransaction(r.Context(), h.pService.dbPool, func(tx pgx.Tx) error {
 		var completeErr error
-		result, completeErr = h.pService.CompleteCardPayment(r.Context(), tx, callback, auditID)
+		result, auditErr, completeErr = h.pService.CompleteCardPayment(r.Context(), tx, callback)
 		return completeErr
 	})
 	if err != nil {
@@ -120,11 +123,38 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if auditErr != nil {
+		h.pService.MarkAuditFailed(r.Context(), auditID, auditErr.Error())
+	} else if result.Status == PaymentStatusSuccess {
+		h.pService.MarkAuditProcessed(r.Context(), auditID)
+	}
+
 	if result.Status == PaymentStatusSuccess {
 		http.Redirect(w, r, h.pService.AppURL+"/payment/success?txn="+result.TxnRefNo, http.StatusSeeOther)
-	} else {
+	} else if result.Status == PaymentStatusFailed {
 		http.Redirect(w, r, h.pService.AppURL+"/payment/failed?txn="+result.TxnRefNo, http.StatusSeeOther)
+	} else {
+		http.Redirect(w, r, h.pService.AppURL+"/payment/pending?txn="+result.TxnRefNo, http.StatusSeeOther)
 	}
+}
+
+// CheckStatusByKey looks up a top-up whose first response never reached the client.
+func (h *Handler) CheckStatusByKey(w http.ResponseWriter, r *http.Request) {
+	requestID := middleware.GetRequestID(r.Context())
+
+	key, err := uuid.Parse(chi.URLParam(r, "idempotencyKey"))
+	if err != nil {
+		middleware.HandleError(w, commonerrors.Wrap(commonerrors.ErrInvalidInput, err), requestID)
+		return
+	}
+
+	result, err := h.pService.GetTransactionStatusByKey(r.Context(), key)
+	if err != nil {
+		middleware.HandleError(w, err, requestID)
+		return
+	}
+
+	common.ResponseWithJSON(w, http.StatusOK, result, requestID)
 }
 
 func (h *Handler) CheckStatus(w http.ResponseWriter, r *http.Request) {

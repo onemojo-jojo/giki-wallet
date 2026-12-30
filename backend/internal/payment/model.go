@@ -27,8 +27,8 @@ type TopUpRequest struct {
 	IdempotencyKey uuid.UUID     `json:"idempotency_key"`
 	Amount         float64       `json:"amount"` // in Rupees
 	Method         PaymentMethod `json:"method"`
-	PhoneNumber string        `json:"phone_number,omitempty"`
-	CNICLast6   string        `json:"cnic_last6,omitempty"`
+	PhoneNumber    string        `json:"phone_number,omitempty"`
+	CNICLast6      string        `json:"cnic_last6,omitempty"`
 }
 
 // TopUpResult Backend → frontend
@@ -44,6 +44,9 @@ type TopUpResult struct {
 
 	// Useful for UI
 	Amount float64 `json:"amount,omitempty"`
+
+	// Paid but not credited yet: the reconciliation worker finishes it, not the live poller.
+	CreditPending bool `json:"credit_pending,omitempty"`
 }
 
 //type RedirectPayload struct {
@@ -113,20 +116,19 @@ func GatewayStatusToPaymentStatus(gwStatus gateway.Status) PaymentStatus {
 
 // AdminGatewayTransaction represents a transaction for the admin panel
 type AdminGatewayTransaction struct {
-	TxnRefNo      string        `json:"txn_ref_no"`
-	UserID        uuid.UUID     `json:"user_id"`
-	UserName      string        `json:"user_name"`
-	UserEmail     string        `json:"user_email"`
-	Amount        string        `json:"amount"` // BigInt as string to avoid precision loss in JS
-	Status        PaymentStatus `json:"status"`
-	PaymentMethod PaymentMethod `json:"payment_method"`
-	CreatedAt     string        `json:"created_at"`
+	TxnRefNo          string        `json:"txn_ref_no"`
+	UserID            uuid.UUID     `json:"user_id"`
+	UserName          string        `json:"user_name"`
+	UserEmail         string        `json:"user_email"`
+	Amount            string        `json:"amount"` // BigInt as string to avoid precision loss in JS
+	Status            PaymentStatus `json:"status"`
+	PaymentMethod     PaymentMethod `json:"payment_method"`
+	CreatedAt         string        `json:"created_at"`
 	UpdatedAt         string        `json:"updated_at"`
 	BillRefID         string        `json:"bill_ref_id,omitempty"`
 	GatewayMessage    string        `json:"gateway_message,omitempty"`
 	GatewayStatusCode string        `json:"gateway_status_code,omitempty"`
 }
-
 
 type UpdateGatewayStatusRequest struct {
 	Status PaymentStatus `json:"status"`

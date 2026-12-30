@@ -113,12 +113,16 @@ SET
     booking_open_offset_minutes = $3,
     booking_close_offset_minutes = $4,
     total_capacity = $5,
-    -- Adjust available seats by the difference in capacity (if any), ensuring it doesn't go below 0
-    available_seats = GREATEST(0, available_seats + ($5 - total_capacity)),
-    base_price = $6,
-    bus_type = $7,
+    available_seats = $6,
+    base_price = $7,
+    bus_type = $8,
     updated_at = NOW()
 WHERE id = $1;
+
+-- name: CountHoldsByTripID :one
+SELECT COUNT(*)::bigint AS hold_count
+FROM giki_transport.trip_holds
+WHERE trip_id = $1;
 
 -- name: DeleteTrip :exec
 DELETE FROM giki_transport.trip
@@ -271,6 +275,9 @@ FROM giki_transport.trip_holds h
 JOIN giki_transport.trip tr ON h.trip_id = tr.id
 JOIN giki_transport.routes r ON tr.route_id = r.id
 WHERE h.user_id = $1 AND h.expires_at > NOW();
+
+-- name: DeleteHoldsByTripID :execrows
+DELETE FROM giki_transport.trip_holds WHERE trip_id = $1;
 
 -- name: DeleteAllActiveHoldsByUserID :many
 DELETE FROM giki_transport.trip_holds
@@ -434,15 +441,15 @@ LIMIT $1 OFFSET $2;
 -- name: GetUserEmailAndName :one
 SELECT name, email FROM giki_wallet.users WHERE id = $1;
 
--- name: UpdateTripManualStatus :exec
+-- name: UpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = $1;
+WHERE id = $1 AND manual_status IS DISTINCT FROM 'CANCELLED';
 
--- name: BatchUpdateTripManualStatus :exec
+-- name: BatchUpdateTripManualStatus :execrows
 UPDATE giki_transport.trip
 SET manual_status = $2, updated_at = NOW()
-WHERE id = ANY($1::uuid[]);
+WHERE id = ANY($1::uuid[]) AND manual_status IS DISTINCT FROM 'CANCELLED';
 
 -- name: GetConfirmedTicketsForTrip :many
 SELECT 

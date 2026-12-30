@@ -17,6 +17,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/auth"
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
+	"github.com/hash-walker/giki-wallet/internal/github"
 	"github.com/hash-walker/giki-wallet/internal/payment"
 	"github.com/hash-walker/giki-wallet/internal/transport"
 	"github.com/hash-walker/giki-wallet/internal/user"
@@ -98,12 +99,13 @@ func newTestServer(t *testing.T) (*Server, *deadlineRecorder) {
 		audit.NewHandler(auditService),
 		config_management.NewHandler(configService),
 		feedback.NewHandler(feedback.NewService(pool)),
+		github.NewHandler(github.NewContributorCache(nil)),
 	)
 	require.NotPanics(t, server.MountRoutes)
 	return server, recorder
 }
 
-func serve(t *testing.T, s *Server, method, path, role, body string) *httptest.ResponseRecorder {
+func serveAs(t *testing.T, s *Server, method, path, role, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if strings.HasPrefix(path, "/booking/") {
@@ -145,7 +147,7 @@ const verifyPath = "/admin/transactions/gateway/T123/verify"
 
 func TestRouterHealth(t *testing.T) {
 	server, _ := newTestServer(t)
-	rec := serve(t, server, http.MethodGet, "/health", "", "")
+	rec := serveAs(t, server, http.MethodGet, "/health", "", "")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "OK", rec.Body.String())
 }
@@ -158,11 +160,12 @@ func TestRouterRejectsUnauthenticatedRequestsWithJSON(t *testing.T) {
 		{http.MethodPost, verifyPath},
 		{http.MethodPost, "/payment/topup"},
 		{http.MethodGet, "/payment/status/T123"},
+		{http.MethodGet, "/payment/status/key/" + uuid.NewString()},
 		{http.MethodGet, "/payment/limit"},
 		{http.MethodGet, "/payment/jazzcash-banner"},
 	} {
 		t.Run(route[0]+" "+route[1], func(t *testing.T) {
-			requireJSONError(t, serve(t, server, route[0], route[1], "", ""), http.StatusUnauthorized, "MISSING_AUTH_HEADER")
+			requireJSONError(t, serveAs(t, server, route[0], route[1], "", ""), http.StatusUnauthorized, "MISSING_AUTH_HEADER")
 		})
 	}
 }
@@ -170,16 +173,16 @@ func TestRouterRejectsUnauthenticatedRequestsWithJSON(t *testing.T) {
 func TestRouterAdminRoleChecks(t *testing.T) {
 	server, _ := newTestServer(t)
 	for _, role := range []string{auth.RoleStudent, auth.RoleEmployee} {
-		requireJSONError(t, serve(t, server, http.MethodGet, "/admin/dashboard", role, ""), http.StatusForbidden, "FORBIDDEN")
-		requireJSONError(t, serve(t, server, http.MethodPost, verifyPath, role, ""), http.StatusForbidden, "FORBIDDEN")
+		requireJSONError(t, serveAs(t, server, http.MethodGet, "/admin/dashboard", role, ""), http.StatusForbidden, "FORBIDDEN")
+		requireJSONError(t, serveAs(t, server, http.MethodPost, verifyPath, role, ""), http.StatusForbidden, "FORBIDDEN")
 	}
 	for _, role := range []string{auth.RoleSuperAdmin, auth.RoleTransportAdmin, auth.RoleFinanceAdmin} {
-		rec := serve(t, server, http.MethodGet, "/admin/dashboard", role, "")
+		rec := serveAs(t, server, http.MethodGet, "/admin/dashboard", role, "")
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, "Admin Dashboard", rec.Body.String())
 	}
 	// The narrower role check nested under /admin still applies.
-	requireJSONError(t, serve(t, server, http.MethodPut, "/admin/transport/quota-overrides", auth.RoleFinanceAdmin, "{}"),
+	requireJSONError(t, serveAs(t, server, http.MethodPut, "/admin/transport/quota-overrides", auth.RoleFinanceAdmin, "{}"),
 		http.StatusForbidden, "FORBIDDEN")
 }
 
@@ -196,6 +199,7 @@ func TestRouterDeadlines(t *testing.T) {
 		{http.MethodGet, "/admin/settings", auth.RoleSuperAdmin, "", 30 * time.Second},
 		{http.MethodPost, "/payment/topup", auth.RoleStudent, topUp, 120 * time.Second},
 		{http.MethodGet, "/payment/status/T123", auth.RoleStudent, "", 45 * time.Second},
+		{http.MethodGet, "/payment/status/key/" + uuid.NewString(), auth.RoleStudent, "", 45 * time.Second},
 		{http.MethodGet, "/payment/page/T123", "", "", 45 * time.Second},
 		{http.MethodGet, "/payment/jazzcash-banner", auth.RoleStudent, "", 30 * time.Second},
 		{http.MethodPost, "/booking/payment/response", "", "pp_TxnRefNo=T123", 90 * time.Second},
@@ -208,7 +212,7 @@ func TestRouterDeadlines(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
 			recorder.reset()
-			serve(t, server, tt.method, tt.path, tt.role, tt.body)
+			serveAs(t, server, tt.method, tt.path, tt.role, tt.body)
 			got := recorder.first(t)
 			require.LessOrEqual(t, got, tt.want)
 			require.Greater(t, got, tt.want-3*time.Second)

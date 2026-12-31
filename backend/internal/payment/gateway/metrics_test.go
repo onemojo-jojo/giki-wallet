@@ -172,3 +172,21 @@ func TestCustomerDeclineCodesExcludeOurOwnAndJazzCashFaults(t *testing.T) {
 		require.NotContains(t, codes, code)
 	}
 }
+
+func TestFailureReason(t *testing.T) {
+	for code, want := range map[string]string{
+		"004": resultDeclined, "410": resultDeclined,
+		"101": resultCredentials,
+		"118": resultMaintenance,
+		"999": resultProviderError,
+		// Not proof of a failure: our own codes, a temporary gateway problem, and no code.
+		"RECONCILIATION_EXHAUSTED": FailureUnverified, "AUTO_FAILED": FailureUnverified,
+		"407": FailureUnverified, "": FailureUnverified,
+	} {
+		require.Equal(t, want, FailureReason(code), code)
+	}
+	for _, code := range definitiveFailureCodes {
+		require.Contains(t, FailureReasons(), FailureReason(code), code)
+		require.NotEqual(t, FailureUnverified, FailureReason(code), code)
+	}
+}

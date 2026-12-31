@@ -29,6 +29,10 @@ var (
 		Name: "giki_payment_pending",
 		Help: "Top-ups without a final result, by age.",
 	}, []string{"method", "age"})
+	stateFailed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "giki_payment_failed_last_day",
+		Help: "Top-ups started in the last 24 hours that are stored as failed, by reason.",
+	}, []string{"method", "reason"})
 	stateUncredited = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "giki_payment_uncredited",
 		Help: "Payments JazzCash confirmed that have no wallet deposit.",
@@ -54,10 +58,31 @@ var topUpsPaused = prometheus.NewCounter(prometheus.CounterOpts{
 	Help: "Top-ups refused with 503 because an admin paused them during a JazzCash outage.",
 })
 
+// Results of a background recheck.
+const (
+	recheckSuccess      = "success"
+	recheckFailed       = "failed"
+	recheckUndecided    = "undecided"     // JazzCash answered, but without a final result
+	recheckGatewayError = "gateway_error" // no usable answer from JazzCash
+	recheckError        = "error"         // the answer could not be saved or credited
+)
+
+var rechecks = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "giki_payment_rechecks_total",
+	Help: "Background status checks of unfinished top-ups, by result.",
+}, []string{"result"})
+
+// Every series starts at zero, so the first result counts as an increase.
+func init() {
+	for _, result := range []string{recheckSuccess, recheckFailed, recheckUndecided, recheckGatewayError, recheckError} {
+		rechecks.WithLabelValues(result)
+	}
+}
+
 // StateCollectors returns the payment state metrics for registration.
 func StateCollectors() []prometheus.Collector {
 	return []prometheus.Collector{stateTopUps, stateLastSuccess, stateUsersSinceSuccess, statePending,
-		stateUncredited, stateCreditedNotSuccess, stateAbandonedPolls, stateRefreshed, topUpsPaused}
+		stateFailed, stateUncredited, stateCreditedNotSuccess, stateAbandonedPolls, stateRefreshed, topUpsPaused, rechecks}
 }
 
 // RunStateMetrics refreshes the metrics every minute until ctx ends.
@@ -77,6 +102,7 @@ func refreshStateMetrics(ctx context.Context, tx pgx.Tx) error {
 type methodState struct {
 	started               map[string]float64 // by status
 	pending               map[string]float64 // by age
+	failed                map[string]float64 // by reason
 	lastSuccess           float64
 	usersSinceLastSuccess float64
 }
@@ -106,6 +132,12 @@ SELECT payment_method,
 FROM giki_wallet.gateway_transactions
 WHERE status IN ('PENDING', 'UNKNOWN')
   AND gateway_status_code IS DISTINCT FROM 'PAID_CREDIT_PENDING'
+GROUP BY 1, 2`
+
+	failedSQL = `
+SELECT payment_method, COALESCE(gateway_status_code, ''), count(*)
+FROM giki_wallet.gateway_transactions
+WHERE status = 'FAILED' AND created_at > NOW() - INTERVAL '24 hours'
 GROUP BY 1, 2`
 
 	lastSuccessSQL = `
@@ -147,6 +179,10 @@ func readPaymentState(ctx context.Context, tx pgx.Tx) (*paymentState, error) {
 		m := &methodState{
 			started: map[string]float64{"PENDING": 0, "SUCCESS": 0, "FAILED": 0, "UNKNOWN": 0},
 			pending: map[string]float64{"under_10m": 0, "10m_to_24h": 0, "over_24h": 0},
+			failed:  map[string]float64{},
+		}
+		for _, reason := range gateway.FailureReasons() {
+			m.failed[reason] = 0
 		}
 		if err := tx.QueryRow(ctx, lastSuccessSQL, string(method), gateway.CustomerDeclineCodes()).
 			Scan(&m.lastSuccess, &m.usersSinceLastSuccess); err != nil {
@@ -154,17 +190,19 @@ func readPaymentState(ctx context.Context, tx pgx.Tx) (*paymentState, error) {
 		}
 		state.methods[method] = m
 	}
-	count := func(name, sql string, target func(*methodState) map[string]float64) error {
+	// target returns the counts to add to, and the label to add to for a value in the database.
+	count := func(name, sql string, target func(m *methodState, value string) (map[string]float64, string)) error {
 		rows, err := tx.Query(ctx, sql)
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		var method, label string
+		var method, value string
 		var n float64
-		_, err = pgx.ForEachRow(rows, []any{&method, &label, &n}, func() error {
+		_, err = pgx.ForEachRow(rows, []any{&method, &value, &n}, func() error {
 			if m := state.methods[PaymentMethod(method)]; m != nil {
-				if _, known := target(m)[label]; known {
-					target(m)[label] = n
+				counts, label := target(m, value)
+				if _, known := counts[label]; known {
+					counts[label] += n
 				}
 			}
 			return nil
@@ -174,10 +212,19 @@ func readPaymentState(ctx context.Context, tx pgx.Tx) (*paymentState, error) {
 		}
 		return nil
 	}
-	if err := count("top-ups", topUpsLastHourSQL, func(m *methodState) map[string]float64 { return m.started }); err != nil {
+	if err := count("top-ups", topUpsLastHourSQL, func(m *methodState, status string) (map[string]float64, string) {
+		return m.started, status
+	}); err != nil {
 		return nil, err
 	}
-	if err := count("pending", pendingSQL, func(m *methodState) map[string]float64 { return m.pending }); err != nil {
+	if err := count("pending", pendingSQL, func(m *methodState, age string) (map[string]float64, string) {
+		return m.pending, age
+	}); err != nil {
+		return nil, err
+	}
+	if err := count("failed", failedSQL, func(m *methodState, code string) (map[string]float64, string) {
+		return m.failed, gateway.FailureReason(code)
+	}); err != nil {
 		return nil, err
 	}
 	if err := tx.QueryRow(ctx, integritySQL, pollingLeaseSeconds).Scan(
@@ -194,6 +241,9 @@ func (s *paymentState) publish() {
 		}
 		for age, n := range m.pending {
 			statePending.WithLabelValues(string(method), age).Set(n)
+		}
+		for reason, n := range m.failed {
+			stateFailed.WithLabelValues(string(method), reason).Set(n)
 		}
 		stateLastSuccess.WithLabelValues(string(method)).Set(m.lastSuccess)
 		stateUsersSinceSuccess.WithLabelValues(string(method)).Set(m.usersSinceLastSuccess)

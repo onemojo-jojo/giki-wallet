@@ -46,8 +46,8 @@ func TestActivePollingLockIsLeftAlone(t *testing.T) {
 	_, err := takePollingLock(svc, ref)
 	require.NoError(t, err)
 
-	// Oldest age a live poller can reach.
-	for _, age := range []time.Duration{0, pollingDuration} {
+	// Oldest age a live poller can reach: its last poll may still be crediting the wallet.
+	for _, age := range []time.Duration{0, pollingDuration + finalizationTimeout} {
 		if age > 0 {
 			ageLock(t, pool, ref, age)
 		}

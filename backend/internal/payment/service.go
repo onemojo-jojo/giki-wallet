@@ -44,9 +44,20 @@ type Service struct {
 	AppURL        string
 	workerS       workerEnqueuer
 
+	finalizationTimeout time.Duration
+
 	// creditWalletHook is set only by tests to simulate credit failures.
 	creditWalletHook func(ctx context.Context, tx pgx.Tx, userID uuid.UUID, amount int64, paymentTxnRefNo string) error
 }
+
+const (
+	auditUpdateTimeout  = 5 * time.Second
+	storedResultTimeout = 5 * time.Second
+	pollingQueryTimeout = 30 * time.Second
+	// finalizationTimeout bounds runFinalizationTx. Added to pollingDuration it must stay
+	// below the polling lease, because the last poll may start just before polling ends.
+	finalizationTimeout = 25 * time.Second
+)
 
 // workerEnqueuer is the minimal interface the payment service needs from the worker.
 type workerEnqueuer interface {
@@ -73,6 +84,8 @@ func NewService(dbPool *pgxpool.Pool, gatewayClient gateway.Gateway, walletS *wa
 		configS:       configS,
 		AppURL:        appURL,
 		workerS:       workerS,
+
+		finalizationTimeout: finalizationTimeout,
 	}
 }
 
@@ -261,6 +274,9 @@ func (s *Service) LogCardCallbackAudit(ctx context.Context, formData url.Values)
 }
 
 func (s *Service) MarkAuditFailed(ctx context.Context, auditID uuid.UUID, errorMsg string) {
+	// The audit outcome must still be recorded when the request's deadline is what failed.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditUpdateTimeout)
+	defer cancel()
 
 	err := s.q.MarkAuditFailed(ctx, payment.MarkAuditFailedParams{
 		ID:           auditID,
@@ -273,6 +289,9 @@ func (s *Service) MarkAuditFailed(ctx context.Context, auditID uuid.UUID, errorM
 }
 
 func (s *Service) MarkAuditProcessed(ctx context.Context, auditID uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditUpdateTimeout)
+	defer cancel()
+
 	err := s.q.MarkAuditProcessed(ctx, auditID)
 	if err != nil {
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("failed to mark audit as processed: %w", err)), "audit-background")
@@ -678,7 +697,10 @@ func (s *Service) checkTransactionStatus(
 	switch paymentStatus {
 	case PaymentStatusSuccess, PaymentStatusFailed:
 		if _, finalizeErr := s.finalizeTransaction(ctx, existing.TxnRefNo, inquiryResult); finalizeErr != nil {
-			if errors.Is(finalizeErr, errCreditPending) {
+			// A timeout rolled back the status and the credit together. The payment is still
+			// confirmed, so report it as pending: the next check or the reconciler completes it.
+			timedOut := paymentStatus == PaymentStatusSuccess && isTimeout(finalizeErr)
+			if timedOut || errors.Is(finalizeErr, errCreditPending) {
 				return markCreditPending(MapInquiryToTopUpResult(existing, *inquiryResult)), nil
 			}
 			err := commonerrors.Wrap(ErrTransactionUpdate, fmt.Errorf("failed to finalize transaction: %w", finalizeErr))
@@ -718,6 +740,10 @@ func markCreditPending(result *TopUpResult) *TopUpResult {
 // gateway response never prompts the user to pay a second time. It reports SUCCESS only
 // once the deposit exists; until then the paid top-up stays PENDING and recoverable.
 func (s *Service) withStoredSuccess(ctx context.Context, result *TopUpResult) (*TopUpResult, error) {
+	// The credit can outlive the request's deadline (see runFinalizationTx), so this read must too.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storedResultTimeout)
+	defer cancel()
+
 	stored, err := s.q.GetTransactionByTxnRefNo(ctx, result.TxnRefNo)
 	if err != nil {
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
@@ -757,11 +783,14 @@ const (
 // startPollingForTransaction polls gateway for transaction status updates. Each query borrows
 // a pool connection only while it runs, so waiting on the gateway never holds one.
 func (s *Service) startPollingForTransaction(txRefNo string) {
-	// Acquire polling lock
-	locked, err := s.q.UpdatePollingStatus(context.Background(), payment.UpdatePollingStatusParams{
+	// Acquire polling lock. If no connection frees up in time, the row stays PENDING for the
+	// reconciliation sweep.
+	lockCtx, cancelLock := context.WithTimeout(context.Background(), pollingQueryTimeout)
+	locked, err := s.q.UpdatePollingStatus(lockCtx, payment.UpdatePollingStatusParams{
 		TxnRefNo:     txRefNo,
 		LeaseSeconds: pollingLeaseSeconds,
 	})
+	cancelLock()
 	if err != nil {
 		// polling already started or transaction not found
 		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, fmt.Errorf("polling already started or transaction not found: %w", err)), "polling-"+txRefNo)
@@ -792,7 +821,10 @@ func (s *Service) startPollingForTransaction(txRefNo string) {
 // releasePollingLock releases the lock taken at acquiredAt. It does nothing once the lease
 // has ended, because a newer poller may hold the lock by then.
 func (s *Service) releasePollingLock(txRefNo string, acquiredAt time.Time) {
-	err := s.q.ReleasePollingLock(context.Background(), payment.ReleasePollingLockParams{
+	ctx, cancel := context.WithTimeout(context.Background(), pollingQueryTimeout)
+	defer cancel()
+
+	err := s.q.ReleasePollingLock(ctx, payment.ReleasePollingLockParams{
 		TxnRefNo:     txRefNo,
 		AcquiredAt:   acquiredAt,
 		LeaseSeconds: pollingLeaseSeconds,
@@ -886,7 +918,8 @@ func (s *Service) settlePaidTransaction(ctx context.Context, tx pgx.Tx, existing
 		return nil, savepoint.Commit(ctx)
 	}
 	if err := savepoint.Rollback(ctx); err != nil {
-		return creditErr, err
+		// A timed out credit also closes the connection, so keep the cause beside this error.
+		return creditErr, errors.Join(creditErr, err)
 	}
 	if existing.Status == payment.CurrentStatusSUCCESS {
 		// The orphan sweep already recovers SUCCESS rows without a deposit.
@@ -933,7 +966,14 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 	isTerminal := status == PaymentStatusSuccess || status == PaymentStatusFailed
 	var creditErr error
 
-	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+	runTx := s.runFinalizationTx
+	if !isTerminal {
+		runTx = func(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+			return common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error { return fn(ctx, tx) })
+		}
+	}
+
+	err := runTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		paymentQ := s.q.WithTx(tx)
 
 		existing, err := paymentQ.GetTransactionByTxnRefNoForUpdate(ctx, txRefNo)
@@ -999,6 +1039,30 @@ func (s *Service) finalizeGatewayStatus(ctx context.Context, txRefNo string, gwS
 	}
 
 	return isTerminal, nil
+}
+
+// runFinalizationTx records a payment the gateway has settled. The transaction gets its own
+// budget, so neither the request's deadline nor one 5s pool wait discards a confirmed result.
+// A pool timeout is retried within the budget, which is safe because nothing ran. If the
+// budget ends first, everything rolls back and the row stays recoverable.
+func (s *Service) runFinalizationTx(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.finalizationTimeout)
+	defer cancel()
+
+	for {
+		err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error { return fn(ctx, tx) })
+		var appErr *commonerrors.AppError
+		if errors.As(err, &appErr) && appErr.Code == commonerrors.ErrDBPoolTimeout.Code && ctx.Err() == nil {
+			continue
+		}
+		return err
+	}
+}
+
+func isTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) ||
+		commonerrors.HasCode(err, commonerrors.ErrDBPoolTimeout.Code) ||
+		commonerrors.HasCode(err, commonerrors.ErrRequestTimeout.Code)
 }
 
 func inquiryStatusCode(inquiry *gateway.InquiryResponse) string {
@@ -1417,7 +1481,7 @@ const orphanCreditMaxAttempts = 5
 // creditPaidTransaction credits a payment the gateway confirmed: a SUCCESS row without its
 // deposit, or a PENDING row recorded as paid, which becomes SUCCESS in the same transaction.
 func (s *Service) creditPaidTransaction(ctx context.Context, txnRefNo string) error {
-	return common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+	return s.runFinalizationTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		existing, err := s.q.WithTx(tx).GetTransactionByTxnRefNoForUpdate(ctx, txnRefNo)
 		if err != nil {
 			return err

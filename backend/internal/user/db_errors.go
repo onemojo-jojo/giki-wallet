@@ -15,7 +15,12 @@ func translateDBError(err error) error {
 	ok := errors.As(err, &pgErr)
 
 	if !ok {
-		return ErrUserCreationFailed
+		// Timeouts keep their own 503/504 instead of reading as a failed creation.
+		if commonerrors.HasCode(err, commonerrors.ErrDBPoolTimeout.Code) ||
+			commonerrors.HasCode(err, commonerrors.ErrRequestTimeout.Code) {
+			return err
+		}
+		return commonerrors.Wrap(ErrUserCreationFailed, err)
 	}
 
 	if pgErr.Code == "23505" {

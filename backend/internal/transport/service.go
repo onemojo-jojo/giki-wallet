@@ -26,6 +26,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const (
+	confirmationEnqueueTimeout = 5 * time.Second
+	cancellationEnqueueTimeout = 30 * time.Second // one job per cancelled ticket
+)
+
 type Service struct {
 	q      *transport_db.Queries
 	wallet *wallet.Service
@@ -632,8 +637,10 @@ func (s *Service) ConfirmBatch(ctx context.Context, userID uuid.UUID, userRole s
 		return nil, err
 	}
 
-	bgCtx := context.Background()
-	_ = s.enqueueTicketConfirmationJob(bgCtx, userID, emailDetails, totalPrice)
+	// The booking is committed, so the email job must not depend on the request's deadline.
+	enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmationEnqueueTimeout)
+	defer cancel()
+	_ = s.enqueueTicketConfirmationJob(enqueueCtx, userID, emailDetails, totalPrice)
 
 	return &ConfirmBatchResponse{Tickets: tickets}, nil
 }
@@ -753,12 +760,8 @@ func (s *Service) SetQuotaOverrides(ctx context.Context, actorID uuid.UUID, req 
 			ids = append(ids, id)
 		}
 	}
-	tx, err := s.dbPool.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `
+	err = common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 		INSERT INTO giki_transport.user_quota_overrides
 			(user_id, direction, week_start, extra_bookings, expires_at, reason, granted_by)
 		SELECT u.id, $2, $3::date, $4, $5, $6, $7
@@ -771,14 +774,16 @@ func (s *Service) SetQuotaOverrides(ctx context.Context, actorID uuid.UUID, req 
 			granted_by = EXCLUDED.granted_by,
 			created_at = NOW()
 	`, ids, req.Direction, req.WeekStart, req.ExtraBookings, req.ExpiresAt, req.Reason, actorID)
+		if err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+		if int(tag.RowsAffected()) != len(ids) {
+			return commonerrors.New(commonerrors.ErrInvalidInput.Code, commonerrors.ErrInvalidInput.StatusCode, "all user_ids must belong to active student accounts")
+		}
+		return nil
+	})
 	if err != nil {
-		return 0, commonerrors.Wrap(commonerrors.ErrDatabase, err)
-	}
-	if int(tag.RowsAffected()) != len(ids) {
-		return 0, commonerrors.New(commonerrors.ErrInvalidInput.Code, commonerrors.ErrInvalidInput.StatusCode, "all user_ids must belong to active student accounts")
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		return 0, err
 	}
 	return len(ids), nil
 }
@@ -1244,13 +1249,16 @@ func (s *Service) CancelTrip(ctx context.Context, tripID uuid.UUID) error {
 		return err
 	}
 
+	// The cancellation is committed, so the emails must not depend on the request's deadline.
+	enqueueCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancellationEnqueueTimeout)
+	defer cancel()
 	for _, ticket := range tickets {
-		user, err := s.q.GetUserEmailAndName(ctx, ticket.UserID)
+		user, err := s.q.GetUserEmailAndName(enqueueCtx, ticket.UserID)
 		if err != nil {
 			middleware.LogAppError(err, "admin-trip-cancellation-email")
 			continue
 		}
-		if err := s.worker.Enqueue(ctx, "SEND_TICKET_CANCELLED", worker.TicketCancelledPayload{
+		if err := s.worker.Enqueue(enqueueCtx, "SEND_TICKET_CANCELLED", worker.TicketCancelledPayload{
 			Email:        user.Email,
 			UserName:     user.Name,
 			TicketCode:   ticket.TicketCode,

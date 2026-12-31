@@ -17,6 +17,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -130,6 +131,16 @@ func (f *outageFixture) requireCreditedOnce(t *testing.T) {
 		SELECT l.transaction_id FROM giki_wallet.ledger l JOIN giki_wallet.wallets w ON w.id = l.wallet_id WHERE w.user_id = $1)`))
 }
 
+// pausedCount reads the counter through a registry, as Prometheus does.
+func pausedCount(t *testing.T) float64 {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(topUpsPaused)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	return families[0].GetMetric()[0].GetCounter().GetValue()
+}
+
 func topUpRequest(method PaymentMethod) TopUpRequest {
 	return TopUpRequest{IdempotencyKey: uuid.New(), Amount: 100, Method: method, PhoneNumber: "03001234567", CNICLast6: "123456"}
 }
@@ -143,10 +154,12 @@ func TestNewTopUpRefusedDuringOutagePostgreSQL(t *testing.T) {
 			body, err := json.Marshal(req)
 			require.NoError(t, err)
 
+			paused := pausedCount(t)
 			rec := httptest.NewRecorder()
 			NewHandler(f.service, nil).TopUp(rec, httptest.NewRequest(http.MethodPost, "/payment/topup", strings.NewReader(string(body))).WithContext(f.ctx))
 			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 			require.Contains(t, rec.Body.String(), `"code":"TOPUPS_UNAVAILABLE"`)
+			require.Equal(t, paused+1, pausedCount(t))
 			require.Zero(t, f.records(t))
 			require.Zero(t, f.gateway.calls)
 
@@ -156,6 +169,7 @@ func TestNewTopUpRefusedDuringOutagePostgreSQL(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, PaymentStatusPending, result.Status)
 			require.Equal(t, 1, f.records(t))
+			require.Equal(t, paused+1, pausedCount(t))
 		})
 	}
 }
@@ -166,8 +180,10 @@ func TestNewTopUpRefusedWhenOutageSettingUnreadablePostgreSQL(t *testing.T) {
 	require.NoError(t, err)
 	closedPool.Close()
 
+	paused := pausedCount(t)
 	_, err = f.newService(config_management.NewService(closedPool)).InitiatePayment(f.ctx, topUpRequest(PaymentMethodMWallet))
 	require.ErrorContains(t, err, ErrDatabaseQuery.Message)
+	require.Equal(t, paused, pausedCount(t), "a fault is not a planned pause")
 	require.Zero(t, f.records(t))
 	require.Zero(t, f.gateway.calls)
 }

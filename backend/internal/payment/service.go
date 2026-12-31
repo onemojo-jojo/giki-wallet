@@ -149,6 +149,7 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
 	if jazzCashDown {
+		topUpsPaused.Inc()
 		return nil, ErrTopUpsUnavailable
 	}
 

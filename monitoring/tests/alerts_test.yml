@@ -361,6 +361,8 @@ tests:
         values: '1x80'
       - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
         values: '_x24 0+20x55'
+      - series: 'giki_payment_topups_paused_total{job="giki-backend",instance="backend:8080"}'
+        values: '_x24 0+20x55'
       - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/transport/holds",status="200"}'
         values: '0+5x80'
     alert_rule_test:
@@ -377,6 +379,8 @@ tests:
         values: '1x80'
       - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
         values: '0+20x40 stale'
+      - series: 'giki_payment_topups_paused_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+20x40 stale'
     alert_rule_test:
       - eval_time: 12m45s
         alertname: BackendHighErrorRate
@@ -387,6 +391,8 @@ tests:
       - series: 'up{job="giki-backend",instance="backend:8080"}'
         values: '1x80'
       - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+20x80'
+      - series: 'giki_payment_topups_paused_total{job="giki-backend",instance="backend:8080"}'
         values: '0+20x80'
       - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="500"}'
         values: '0+20x80'
@@ -399,6 +405,56 @@ tests:
               summary: "More than 10% of API requests are failing"
               description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
               runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+  - name: "Top-ups that fail for lack of a connection fire, then resolve"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+5x40 200x40'
+      - series: 'giki_payment_topups_paused_total{job="giki-backend",instance="backend:8080"}'
+        values: '0x80'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+      - eval_time: 18m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
+  - name: "Faults during a planned pause fire although the refusals do not count"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+25x80'
+      - series: 'giki_payment_topups_paused_total{job="giki-backend",instance="backend:8080"}'
+        values: '0+20x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "backend"}
+            exp_annotations:
+              summary: "More than 10% of API requests are failing"
+              description: "At least 10 requests returned a server error in five minutes. Ordinary rejections (4xx) are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#backendhigherrorrate"
+  - name: "A backend that does not count paused top-ups stays quiet"
+    interval: 15s
+    input_series:
+      - series: 'up{job="giki-backend",instance="backend:8080"}'
+        values: '1x80'
+      - series: 'giki_backend_http_requests_total{job="giki-backend",instance="backend:8080",method="POST",route="/payment/topup",status="503"}'
+        values: '0+20x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BackendHighErrorRate
+        exp_alerts: []
   - name: "A 503 from any other route still fires"
     interval: 15s
     input_series:
@@ -1174,6 +1230,32 @@ tests:
       - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
         values: '0x20 0+2x200'
       - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="db_error"}'
+        values: '0x20 0+2x20 40x180'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="gave_up"}'
+        values: '0x20 0+1x20 20x180'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+      - eval_time: 7m30s
+        alertname: BookingSystemFailures
+        exp_alerts:
+          - exp_labels: {severity: "critical", component: "booking"}
+            exp_annotations:
+              summary: "Students cannot book because of a system fault"
+              description: "More than 20% of booking requests failed for technical reasons, at least five in five minutes. Full trips, quotas, low balances and invalid requests are not counted."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#bookingsystemfailures"
+      - eval_time: 20m
+        alertname: BookingSystemFailures
+        exp_alerts: []
+  - name: "Bookings that run into the time limit fire like other system faults"
+    interval: 15s
+    input_series:
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="success"}'
+        values: '0x20 0+2x200'
+      - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="confirm",result="request_timeout"}'
         values: '0x20 0+2x20 40x180'
       - series: 'giki_booking_operations_total{job="giki-backend",instance="backend:8080",operation="hold",result="gave_up"}'
         values: '0x20 0+1x20 20x180'

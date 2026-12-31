@@ -35,9 +35,10 @@ wait_for() { # seconds, expression, description
 send_alert() { # name, severity, extra amtool arguments
   local name=$1 severity=$2; shift 2
   compose exec -T alertmanager amtool alert add "$name" severity="$severity" component=test user_email=private@example.test \
-    --annotation="summary=\"Test $name\"" --annotation='description="Test"' --annotation='runbook_url="https://example.test/runbook"' \
+    --annotation="summary=\"Test $name\"" --annotation='description="Problem details"' --annotation='runbook_url="https://example.test/runbook"' \
     --alertmanager.url=http://127.0.0.1:9093 "$@"
 }
+text() { echo "''.join(d['body']['embeds'][0]['description'] for d in s['discord'] if '[$1] $2' in d['body']['embeds'][0]['title'])"; }
 got() { echo "any('[$1] $2' in d['body']['embeds'][0]['title'] and d['status'] == ${3:-204} for d in s['discord'])"; }
 ALIVE="s['heartbeats'] and s['now'] - s['heartbeats'][-1] < 4"
 SILENT="s['heartbeats'] and s['now'] - s['heartbeats'][-1] > 8"
@@ -74,8 +75,12 @@ wait_for 40 "$ALIVE" "heartbeat reaches the external monitor"
 
 send_alert TestCritical critical
 wait_for 20 "$(got CRITICAL TestCritical)" "firing alert reaches Discord"
+check "'Problem details' in $(text CRITICAL TestCritical)" || fail "a firing message has no details"
 send_alert TestCritical critical --end="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 wait_for 20 "$(got RESOLVED TestCritical)" "recovery reaches Discord"
+check "'This alert has ended' in $(text RESOLVED TestCritical) and 'Problem details' not in $(text RESOLVED TestCritical)" ||
+  fail "a recovery message reads like a new problem"
+pass "recovery message says that the alert has ended"
 check "'private@example.test' not in json.dumps(s['discord'])" || fail "a label value leaked into a message"
 pass "unlisted labels are not sent"
 check "'Watchdog' not in json.dumps(s['discord'])" || fail "Watchdog was sent to Discord"

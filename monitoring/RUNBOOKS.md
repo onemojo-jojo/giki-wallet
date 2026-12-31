@@ -8,6 +8,17 @@ Thresholds are starting points until they are measured against production traffi
 
 **Silencing.** Use Alertmanager's *New silence*, matching one `alertname`, with an end time and a reason. Never silence `Watchdog`: the external monitor would report an outage.
 
+**Planned closures.** Closing the site raises three alerts, and critical ones repeat every hour. Silence them just before you close it, for as long as the closure lasts:
+
+```bash
+cd /opt_2/giki-wallet-monitoring
+sudo docker compose exec alertmanager amtool --alertmanager.url=http://127.0.0.1:9093 \
+  silence add 'alertname=~"FrontendUnavailable|BackendNotReady|DeploymentFailing"' \
+  --duration=4h --author=operator --comment="Planned closure"
+```
+
+It prints an ID. If the site opens early, end the silence with `silence expire <ID>` in place of `silence add ...`. The checks from outside the server are not silenced and still report the closure.
+
 ## BackendDown
 
 **Owner:** Backend
@@ -60,7 +71,8 @@ Nginx has not served the app page with a valid certificate for three minutes. Th
 1. Open the site from a phone on mobile data.
 2. `docker ps -a --filter name=giki_wallet_nginx` and `docker logs --tail 100 giki_wallet_nginx`.
 3. If the browser reports a certificate problem, check the files in `certs/transport` and their dates.
-4. If nginx serves the wrong page or a 404, check `docker logs giki_wallet_frontend`: it copies the built files at startup.
+4. If the site shows the closed page, the site switch on the server closed it. `docker exec giki_wallet_nginx grep -c default_server /etc/nginx/conf.d/default.conf` prints more than 0 while it is closed. Ask whoever controls the switch whether that was planned. If not, check that the server can reach the address in `scripts/aggregator.sh`. Do not post that address.
+5. If nginx serves another wrong page or a 404, check `docker logs giki_wallet_frontend`: it copies the built files at startup.
 
 **Recovered when:** `probe_success{check="frontend"}` is 1 and the site opens from outside.
 
@@ -146,7 +158,7 @@ Every page load reports `started`. Without these reports, the other frontend ale
 
 1. Check for a database alert and start there if one is firing.
 2. `docker logs --tail 100 giki_wallet_backend` and look for `READINESS: database check failed`, which gives the reason.
-3. No such line means requests are not reaching the backend: check that it is running, then nginx.
+3. No such line means requests are not reaching the backend: check that it is running, then nginx. The site switch also closes the API, see [FrontendUnavailable](#frontendunavailable).
 4. Restarting the backend does not fix a database outage.
 
 **Recovered when:** `/api/ready` returns `{"status":"ready"}`.
@@ -543,7 +555,7 @@ Eight different students have started a card top-up since the last one that work
 JazzCash confirmed a payment, but the customer's wallet has no deposit. The backend retries by itself; this alert means that the retries are not working.
 
 1. `docker logs --since 1h giki_wallet_backend 2>&1 | grep payment-integrity` gives the reason.
-2. Check that background jobs are running: *Worker status* in the admin panel.
+2. Check that background jobs are running with step 1 of [JobsNotProcessed](#jobsnotprocessed). *Worker status* in the admin panel can say "Healthy" while they are stopped.
 3. Do not edit the ledger or the payment by hand. Fix the cause and let the retry add the credit, or it may be credited twice.
 
 **Recovered when:** `sum(giki_payment_uncredited)` is 0.
@@ -570,7 +582,7 @@ A top-up has a wallet deposit, but its payment record is not SUCCESS. The custom
 Wallet top-ups should get a result within minutes, but at least five have waited longer than 10.
 
 1. Check whether PaymentInquiryFailing is firing.
-2. If not, the background checks may have stopped: look at *Worker status* in the admin panel.
+2. If not, the background checks may have stopped: look for JobsNotProcessed or [PaymentSweepStopped](#paymentsweepstopped). Do not rely on *Worker status* in the admin panel, which can say "Healthy" while they are stopped.
 
 **Recovered when:** Fewer than five are waiting.
 
@@ -907,7 +919,7 @@ Nearly all CPU time of the server has been in use for 15 minutes.
 The server makes a backup every day at 20:00 UTC. The check looks for the newest file that is complete and contains the wallet database.
 
 1. `sudo /usr/local/sbin/giki-backup status` names files that are incomplete or damaged.
-2. `ls -lt /opt_2/giki-wallet-deploy/backups | head` shows whether a new file was written at all. If not, look for the backup script with `sudo crontab -l`, and check the free disk space.
+2. `ls -lt /opt_2/giki-wallet-deploy/backups | head` shows whether a new file was written at all. If not, look for the backup job with `crontab -l` as the account that owns the folder, and check the free disk space.
 3. Run the existing backup script by hand once the cause is fixed. Do not set up a second one.
 4. Old backups are deleted after 7 days. If this has lasted for several days, first copy the last good file to another folder.
 

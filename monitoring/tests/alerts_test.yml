@@ -2689,3 +2689,70 @@ tests:
       - eval_time: 45m
         alertname: SignInCaptchaRejecting
         exp_alerts: []
+  - name: "A closure fires until five minutes after opening"
+    interval: 1m
+    input_series:
+      - series: 'giki_site_switch_open{instance="node-exporter:9100",job="host"}'
+        values: '1x9 0x20 1x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SiteClosed
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: SiteClosed
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The site switch has closed the website"
+              description: "Visitors see the closed page, and sign-in, bookings and payments are off. Expected during a planned closure only."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#siteclosed"
+      - eval_time: 33m
+        alertname: SiteClosed
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The site switch has closed the website"
+              description: "Visitors see the closed page, and sign-in, bookings and payments are off. Expected during a planned closure only."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#siteclosed"
+      - eval_time: 37m
+        alertname: SiteClosed
+        exp_alerts: []
+  - name: "A switch that cannot be read fires, then resolves"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x60'
+      - series: 'giki_site_switch_last_read_timestamp_seconds{instance="node-exporter:9100",job="host"}'
+        values: '0x44 2700+60x15'
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: SiteSwitchUnreadable
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: SiteSwitchUnreadable
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The site switch does not work"
+              description: "The server has not read a valid value from the site switch for over 30 minutes. The site stays as it is and cannot be opened or closed remotely."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#siteswitchunreadable"
+      - eval_time: 46m
+        alertname: SiteSwitchUnreadable
+        exp_alerts: []
+  - name: "A switch that does not report fires"
+    interval: 1m
+    input_series:
+      - series: 'up{instance="node-exporter:9100",job="host"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SiteSwitchUnreadable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SiteSwitchUnreadable
+        exp_alerts:
+          - exp_labels: {severity: "warning", component: "site", instance: "node-exporter:9100", job: "host"}
+            exp_annotations:
+              summary: "The site switch does not work"
+              description: "The server has not read a valid value from the site switch for over 30 minutes. The site stays as it is and cannot be opened or closed remotely."
+              runbook_url: "https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#siteswitchunreadable"

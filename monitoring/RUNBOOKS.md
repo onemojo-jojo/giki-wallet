@@ -8,16 +8,7 @@ Thresholds are starting points until they are measured against production traffi
 
 **Silencing.** Use Alertmanager's *New silence*, matching one `alertname`, with an end time and a reason. Never silence `Watchdog`: the external monitor would report an outage.
 
-**Planned closures.** Closing the site raises three alerts, and critical ones repeat every hour. Silence them just before you close it, for as long as the closure lasts:
-
-```bash
-cd /opt_2/giki-wallet-monitoring
-sudo docker compose exec alertmanager amtool --alertmanager.url=http://127.0.0.1:9093 \
-  silence add 'alertname=~"FrontendUnavailable|BackendNotReady|DeploymentFailing"' \
-  --duration=4h --author=operator --comment="Planned closure"
-```
-
-It prints an ID. If the site opens early, end the silence with `silence expire <ID>` in place of `silence add ...`. The checks from outside the server are not silenced and still report the closure.
+**Planned closures.** Closing the site with the site switch sends [SiteClosed](#siteclosed) and holds back the alerts that the closure would cause. No silence is needed. The checks from outside the server still report the closure.
 
 ## BackendDown
 
@@ -71,12 +62,41 @@ Nginx has not served the app page with a valid certificate for three minutes. Th
 1. Open the site from a phone on mobile data.
 2. `docker ps -a --filter name=giki_wallet_nginx` and `docker logs --tail 100 giki_wallet_nginx`.
 3. If the browser reports a certificate problem, check the files in `certs/transport` and their dates.
-4. If the site shows the closed page, the site switch on the server closed it. `docker exec giki_wallet_nginx grep -c default_server /etc/nginx/conf.d/default.conf` prints more than 0 while it is closed. Ask whoever controls the switch whether that was planned. If not, check that the server can reach the address in `scripts/aggregator.sh`. Do not post that address.
+4. If the site shows the closed page, see [SiteClosed](#siteclosed). `docker exec giki_wallet_nginx grep -c default_server /etc/nginx/conf.d/default.conf` prints more than 0 while the site switch has it closed.
 5. If nginx serves another wrong page or a 404, check `docker logs giki_wallet_frontend`: it copies the built files at startup.
 
 **Recovered when:** `probe_success{check="frontend"}` is 1 and the site opens from outside.
 
 **Possible false alarm:** A deployment that takes over three minutes.
+
+## SiteClosed
+
+**Owner:** Server
+
+The site switch read a closing word three times in a row. A failed download cannot cause this.
+
+1. Ask the owner of the switch whether the closure is planned. If it is, there is nothing to do.
+2. If it is not, somebody else may have changed the switch file. The owner sets it back to `AUTH`, then checks who has access to the account.
+3. `docker logs --tail 50 giki_wallet_metrics` shows when the site was closed and opened.
+
+**Recovered when:** The site has been open for five minutes. It opens one to seven minutes after the file says `AUTH`, because GitHub, the switch and nginx each add a delay.
+
+**Possible false alarm:** None known.
+
+## SiteSwitchUnreadable
+
+**Owner:** Server
+
+The site keeps running as it was, so this is not an outage. Only the remote control is missing.
+
+1. `docker logs --tail 50 giki_wallet_metrics`: `unreadable` means that the download fails, and `unknown` that the file holds a word the switch does not know.
+2. `unknown`: the owner corrects the word. The accepted ones are in `infrastructure/site-switch/README.md`.
+3. `unreadable`: check the server's network and DNS, and that `SITE_SWITCH_URL` is set. Do not post the address.
+4. No recent log lines: check that the `giki_wallet_metrics` container runs and mounts `/var/lib/giki-monitoring` as `/metrics`.
+
+**Recovered when:** The switch gives a valid answer again.
+
+**Possible false alarm:** A long GitHub outage.
 
 ## FrontendBroken
 

@@ -29,7 +29,7 @@ type Querier interface {
 	GetPendingTransaction(ctx context.Context, userID uuid.UUID) (GikiWalletGatewayTransaction, error)
 	// Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
 	// (a lock untouched for the whole lease belongs to a poller that died),
-	// and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
+	// and not already having a pending or running RECONCILE_PAYMENT job. There is no upper age limit:
 	// only a definitive gateway result may end recovery. After 24 hours a transaction is
 	// retried at most every 6 hours so abandoned payments do not flood the gateway.
 	GetStalePendingTransactions(ctx context.Context, leaseSeconds int32) ([]GikiWalletGatewayTransaction, error)

@@ -17,14 +17,23 @@ type Querier interface {
 	// Moves SCHEDULED -> OPEN
 	// Trigger: Current Time >= (Departure - Open Offset)
 	AutoOpenTrips(ctx context.Context) error
-	CompleteJob(ctx context.Context, id uuid.UUID) error
+	// Zero rows means the claim was lost: the job was recovered and may be running again.
+	CompleteJob(ctx context.Context, arg CompleteJobParams) (int64, error)
 	CreateJob(ctx context.Context, arg CreateJobParams) (uuid.UUID, error)
-	FailJob(ctx context.Context, arg FailJobParams) error
+	FailJob(ctx context.Context, arg FailJobParams) (int64, error)
+	// updated_at identifies this claim: only its holder may complete, fail or release the job.
+	// Every claim must get a new value, so it always moves forward, even if the clock does not.
 	FetchNextJob(ctx context.Context) (GikiWalletJob, error)
 	GetJobStats(ctx context.Context) (GetJobStatsRow, error)
 	PruneCompletedJobs(ctx context.Context) error
 	PruneExpiredRefreshTokens(ctx context.Context) error
 	PruneExpiredTokens(ctx context.Context) error
+	PruneFailedJobs(ctx context.Context) error
+	// Requeues jobs whose worker died. The attempt counts as a retry, because it may have run.
+	// run_at restarts so that old jobs do not jump the queue.
+	RecoverStaleJobs(ctx context.Context, staleAfterSeconds int32) ([]RecoverStaleJobsRow, error)
+	// Gives back a claimed job that was never started, so it does not use up a retry.
+	ReleaseJob(ctx context.Context, arg ReleaseJobParams) (int64, error)
 }
 
 var _ Querier = (*Queries)(nil)

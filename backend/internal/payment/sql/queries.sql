@@ -222,7 +222,7 @@ WHERE gt.txn_ref_no = $1;
 -- name: GetStalePendingTransactions :many
 -- Fetch PENDING/UNKNOWN transactions older than 3 minutes, not currently being polled
 -- (a lock untouched for the whole lease belongs to a poller that died),
--- and not already having a pending RECONCILE_PAYMENT job. There is no upper age limit:
+-- and not already having a pending or running RECONCILE_PAYMENT job. There is no upper age limit:
 -- only a definitive gateway result may end recovery. After 24 hours a transaction is
 -- retried at most every 6 hours so abandoned payments do not flood the gateway.
 SELECT gt.* FROM giki_wallet.gateway_transactions gt
@@ -237,7 +237,7 @@ WHERE gt.status IN ('PENDING', 'UNKNOWN')
     WHERE j.job_type = 'RECONCILE_PAYMENT'
       AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
       AND (
-        j.status = 'PENDING'
+        j.status IN ('PENDING', 'PROCESSING')
         OR (gt.created_at < NOW() - INTERVAL '24 hours' AND j.created_at > NOW() - INTERVAL '6 hours')
       )
   )
@@ -267,7 +267,7 @@ WHERE gt.status = 'SUCCESS'
   AND NOT EXISTS (
     SELECT 1 FROM giki_wallet.jobs j
     WHERE j.job_type = 'RECONCILE_PAYMENT'
-      AND j.status = 'PENDING'
+      AND j.status IN ('PENDING', 'PROCESSING')
       AND j.payload::jsonb->>'txn_ref_no' = gt.txn_ref_no
   )
 ORDER BY gt.created_at ASC

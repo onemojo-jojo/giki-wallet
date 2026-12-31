@@ -38,6 +38,13 @@ import {
 import { Modal } from '@/shared/components/ui/Modal';
 import { toast } from 'sonner';
 import { TripService } from '../service';
+import {
+    batchManualStatusTargetIds,
+    isAllSelectableTripsSelected,
+    isBatchSelectableTrip,
+    pruneSelectedTripIds,
+    toggleSelectAllIds,
+} from '../batchSelection';
 
 const DESKTOP_FILTERS = [
     { id: 'ALL', label: 'All Trips', color: 'bg-gray-100 text-gray-800' },
@@ -122,6 +129,10 @@ export const TripsPage = () => {
         });
     }, [trips, statusFilter, busTypeFilter, selectedRouteId, selectedTime, searchTerm]);
 
+    useEffect(() => {
+        setSelectedIds((prev) => pruneSelectedTripIds(prev, filteredTrips));
+    }, [filteredTrips]);
+
     const getStatusColor = (status: string) => {
         switch (status) {
             case 'OPEN': return 'bg-green-100 text-green-800 border-green-200';
@@ -138,17 +149,16 @@ export const TripsPage = () => {
     const weekRange = `${format(weekStart, 'MMM d')} - ${format(weekEnd, 'MMM d, yyyy')}`;
 
     const toggleSelectAll = () => {
-        if (selectedIds.size === filteredTrips.length && filteredTrips.length > 0) {
-            setSelectedIds(new Set());
-        } else {
-            setSelectedIds(new Set(filteredTrips.map(t => t.id)));
-        }
+        setSelectedIds(toggleSelectAllIds(filteredTrips, selectedIds));
     };
 
-    const toggleSelectOne = (id: string) => {
+    const toggleSelectOne = (trip: TripResponse) => {
+        if (!isBatchSelectableTrip(trip)) {
+            return;
+        }
         const next = new Set(selectedIds);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
+        if (next.has(trip.id)) next.delete(trip.id);
+        else next.add(trip.id);
         setSelectedIds(next);
     };
 
@@ -184,7 +194,9 @@ export const TripsPage = () => {
                 setIsExporting(false);
             }
         } else {
-            await batchUpdateTripManualStatus(ids, action);
+            const targetIds = batchManualStatusTargetIds(selectedIds, filteredTrips);
+            if (targetIds.length === 0) return;
+            await batchUpdateTripManualStatus(targetIds, action);
             setSelectedIds(new Set());
         }
     };
@@ -404,7 +416,7 @@ export const TripsPage = () => {
                                 <tr>
                                     <th className="px-4 py-4 w-10">
                                         <button onClick={toggleSelectAll} className="p-1.5 hover:bg-gray-200 rounded-md transition-colors">
-                                            {selectedIds.size === filteredTrips.length ? (
+                                            {isAllSelectableTripsSelected(filteredTrips, selectedIds) ? (
                                                 <CheckSquare className="w-4 h-4 text-primary" />
                                             ) : (
                                                 <Square className="w-4 h-4 text-gray-400" />
@@ -433,8 +445,14 @@ export const TripsPage = () => {
                                         )}>
                                             <td className="px-4 py-4">
                                                 <button
-                                                    onClick={() => toggleSelectOne(trip.id)}
-                                                    className="p-1.5 hover:bg-gray-200 rounded-md transition-colors"
+                                                    onClick={() => toggleSelectOne(trip)}
+                                                    disabled={isCancelled}
+                                                    className={cn(
+                                                        "p-1.5 rounded-md transition-colors",
+                                                        isCancelled
+                                                            ? "opacity-40 cursor-not-allowed"
+                                                            : "hover:bg-gray-200"
+                                                    )}
                                                 >
                                                     {selectedIds.has(trip.id) ? (
                                                         <CheckSquare className="w-4 h-4 text-primary" />

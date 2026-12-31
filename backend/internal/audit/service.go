@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/audit/audit_db"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -38,11 +39,14 @@ const (
 	ActionAdminDeleteUser = "ADMIN_DELETE_USER"
 	ActionAdminUpdateUser = "ADMIN_UPDATE_USER"
 
+	ActionAdminRejectEmployee = "ADMIN_REJECT_EMPLOYEE"
+
 	ActionAdminCreateTrip          = "ADMIN_CREATE_TRIP"
 	ActionAdminUpdateTrip          = "ADMIN_UPDATE_TRIP"
 	ActionAdminDeleteTrip          = "ADMIN_DELETE_TRIP"
 	ActionAdminCancelTrip          = "ADMIN_CANCEL_TRIP"
 	ActionAdminUpdateQuotaOverride = "ADMIN_UPDATE_QUOTA_OVERRIDE"
+	ActionAdminUpdateSetting       = "ADMIN_UPDATE_SETTING"
 )
 
 // Security Statuses
@@ -78,6 +82,15 @@ type SecurityEventRow struct {
 }
 
 func (s *Service) LogSecurityEvent(ctx context.Context, event Event) error {
+	return logSecurityEvent(ctx, s.queries, event)
+}
+
+// LogSecurityEventTx records the event in the caller's transaction.
+func (s *Service) LogSecurityEventTx(ctx context.Context, tx pgx.Tx, event Event) error {
+	return logSecurityEvent(ctx, s.queries.WithTx(tx), event)
+}
+
+func logSecurityEvent(ctx context.Context, queries *audit_db.Queries, event Event) error {
 	detailsJSON, err := json.Marshal(event.Details)
 	if err != nil {
 		detailsJSON = []byte("{}")
@@ -94,7 +107,7 @@ func (s *Service) LogSecurityEvent(ctx context.Context, event Event) error {
 		targetID = pgtype.UUID{Bytes: bytes, Valid: true}
 	}
 
-	return s.queries.CreateSystemAuditLog(ctx, audit_db.CreateSystemAuditLogParams{
+	err = queries.CreateSystemAuditLog(ctx, audit_db.CreateSystemAuditLogParams{
 		ActorID:   actorID,
 		Action:    event.Action,
 		TargetID:  targetID,
@@ -104,6 +117,8 @@ func (s *Service) LogSecurityEvent(ctx context.Context, event Event) error {
 		Status:    event.Status,
 		CreatedAt: pgtype.Timestamp{Time: time.Now(), Valid: true},
 	})
+	record(ctx, event, err)
+	return err
 }
 
 // ListSecurityEvents returns a paginated list of security logs with total count

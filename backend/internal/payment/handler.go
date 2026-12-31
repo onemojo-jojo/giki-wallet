@@ -13,6 +13,7 @@ import (
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/hash-walker/giki-wallet/internal/middleware"
 	"github.com/hash-walker/giki-wallet/internal/wallet"
+	"github.com/jackc/pgx/v5"
 )
 
 type Handler struct {
@@ -102,30 +103,30 @@ func (h *Handler) CardCallBack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tx, err := h.pService.dbPool.Begin(r.Context())
-
-	if err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, err), requestID)
-		h.pService.MarkAuditFailed(r.Context(), auditID, err.Error())
-		http.Redirect(w, r, h.pService.AppURL+"/payment/pending", http.StatusSeeOther)
-		return
-	}
-	defer tx.Rollback(r.Context())
-
-	result, err := h.pService.CompleteCardPayment(r.Context(), tx, callback, auditID)
-
+	var result *TopUpResult
+	var auditErr error
+	// The connection is released before the audit writes below take one from the pool.
+	err = common.WithTransaction(r.Context(), h.pService.dbPool, func(tx pgx.Tx) error {
+		var completeErr error
+		result, auditErr, completeErr = h.pService.CompleteCardPayment(r.Context(), tx, callback)
+		return completeErr
+	})
 	if err != nil {
 		middleware.LogAppError(err, requestID)
 		h.pService.MarkAuditFailed(r.Context(), auditID, err.Error())
-		http.Redirect(w, r, h.pService.AppURL+"/payment/pending", http.StatusSeeOther)
+		// result is set only once the payment work finished, so the commit is what failed.
+		page := "/payment/pending"
+		if result != nil {
+			page = "/payment/error"
+		}
+		http.Redirect(w, r, h.pService.AppURL+page, http.StatusSeeOther)
 		return
 	}
 
-	if err := tx.Commit(r.Context()); err != nil {
-		middleware.LogAppError(commonerrors.Wrap(commonerrors.ErrDatabase, err), requestID)
-		h.pService.MarkAuditFailed(r.Context(), auditID, err.Error())
-		http.Redirect(w, r, h.pService.AppURL+"/payment/error", http.StatusSeeOther)
-		return
+	if auditErr != nil {
+		h.pService.MarkAuditFailed(r.Context(), auditID, auditErr.Error())
+	} else if result.Status == PaymentStatusSuccess {
+		h.pService.MarkAuditProcessed(r.Context(), auditID)
 	}
 
 	if result.Status == PaymentStatusSuccess {

@@ -1,8 +1,10 @@
 package middleware
 
 import (
+	"context"
 	"encoding/json"
 	"log"
+	"log/slog"
 	"net/http"
 	"runtime/debug"
 
@@ -10,6 +12,7 @@ import (
 
 	"github.com/hash-walker/giki-wallet/internal/common"
 	"github.com/hash-walker/giki-wallet/internal/common/errors"
+	"github.com/hash-walker/giki-wallet/internal/logging"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 )
 
@@ -38,6 +41,11 @@ func HandleError(w http.ResponseWriter, err error, requestID string) {
 	}
 
 	LogAppError(err, requestID)
+
+	if timeoutErr := timeoutResponse(w, err); timeoutErr != nil {
+		log.Printf("TIMEOUT: requestID=%s, code=%s, status=%d", requestID, timeoutErr.Code, timeoutErr.StatusCode)
+		err = timeoutErr
+	}
 
 	var appErr *errors.AppError
 	if std_errors.As(err, &appErr) {
@@ -76,6 +84,28 @@ func HandleError(w http.ResponseWriter, err error, requestID string) {
 	_ = json.NewEncoder(w).Encode(response)
 }
 
+// timeoutResponse returns the timeout to report for err, or nil if err is not one.
+// Services wrap errors in their own 5xx codes, so the whole chain is checked. A bare
+// context.DeadlineExceeded is not enough for a 504: a gateway client timeout matches
+// it too, and that must stay a gateway error while the request is still live.
+func timeoutResponse(w http.ResponseWriter, err error) *errors.AppError {
+	if errors.HasCode(err, errors.ErrDBPoolTimeout.Code) {
+		return errors.ErrDBPoolTimeout
+	}
+	if errors.HasCode(err, errors.ErrRequestTimeout.Code) {
+		return errors.ErrRequestTimeout
+	}
+	if !requestDeadlineExpired(w) {
+		return nil
+	}
+
+	var appErr *errors.AppError
+	if std_errors.As(err, &appErr) && appErr.StatusCode < http.StatusInternalServerError {
+		return nil
+	}
+	return errors.ErrRequestTimeout
+}
+
 func LogAppError(err error, requestID string) {
 	if err == nil {
 		return
@@ -84,19 +114,19 @@ func LogAppError(err error, requestID string) {
 	var appErr *errors.AppError
 	if std_errors.As(err, &appErr) {
 
-		if appErr.Err != nil {
-
-			log.Printf("ERROR: requestID=%s, code=%s, message=%s, internal=%v",
-				requestID, appErr.Code, appErr.Message, appErr.Err)
-
-		} else {
-
-			log.Printf("ERROR: requestID=%s, code=%s, message=%s",
-				requestID, appErr.Code, appErr.Message)
-
+		// Refusing a request, such as for a full trip, is not a fault. Background tasks
+		// only report faults.
+		level := slog.LevelError
+		if appErr.StatusCode < http.StatusInternalServerError && logging.ValidRequestID(requestID) {
+			level = slog.LevelInfo
 		}
+		attrs := []slog.Attr{logging.Source(requestID), slog.String("code", appErr.Code)}
+		if appErr.Err != nil {
+			attrs = append(attrs, slog.Any("error", appErr.Err))
+		}
+		slog.LogAttrs(context.Background(), level, appErr.Message, attrs...)
 		return
 	}
 
-	log.Printf("UNKNOWN ERROR: requestID=%s, error=%v", requestID, err)
+	slog.LogAttrs(context.Background(), slog.LevelError, "unknown error", logging.Source(requestID), slog.Any("error", err))
 }

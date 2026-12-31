@@ -15,6 +15,7 @@ import (
 	"github.com/hash-walker/giki-wallet/internal/config_management"
 	"github.com/hash-walker/giki-wallet/internal/feedback"
 	"github.com/hash-walker/giki-wallet/internal/github"
+	"github.com/hash-walker/giki-wallet/internal/logging"
 	"github.com/hash-walker/giki-wallet/internal/mailer"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
 	"github.com/hash-walker/giki-wallet/internal/payment"
@@ -33,6 +34,7 @@ import (
 func main() {
 	ctx := context.Background()
 
+	logging.Setup(os.Stdout)
 	_ = godotenv.Load()
 
 	cfg := config.LoadConfig()
@@ -86,9 +88,11 @@ func main() {
 
 	// Config Service (Initialize early for dependencies)
 	configService := config_management.NewService(pool)
-	if err := configService.Initialize(ctx); err != nil {
+	initCtx, cancelInit := context.WithTimeout(ctx, 30*time.Second)
+	if err := configService.Initialize(initCtx); err != nil {
 		log.Printf("Warning: Failed to initialize system configs: %v", err)
 	}
+	cancelInit()
 	configHandler := config_management.NewHandler(configService)
 
 	// Load App Timezone
@@ -114,6 +118,8 @@ func main() {
 	transportService := transport.NewService(pool, walletService, newWorker, loc)
 	transportHandler := transport.NewHandler(transportService, auditService, turnstileVerifier)
 
+	configHandler.SetAudit(auditService)
+
 	// Wire reconciliation callbacks (after both services are constructed)
 	newWorker.SetReconciler(paymentService.ReconcileTransaction)
 	newWorker.SetStaleFetcher(paymentService.StalePendingRefNos)
@@ -128,12 +134,16 @@ func main() {
 	metrics.Register(gateway.Collectors()...)
 	metrics.Register(payment.StateCollectors()...)
 	metrics.Register(transport.BookingCollectors()...)
+	metrics.Register(worker.QueueCollectors()...)
+	metrics.Register(audit.Collectors()...)
 	go payment.RunStateMetrics(ctx, cfg.Database.DbURL)
 	go transport.RunBookingStateMetrics(ctx, cfg.Database.DbURL)
+	go worker.RunQueueMetrics(ctx, cfg.Database.DbURL)
 	srv.Router.Use(metrics.Middleware)
 	srv.MountRoutes()
 	srv.Router.Get("/metrics", metrics.ServeHTTP)
 	srv.Router.Get("/ready", monitoring.Readiness(pool))
+	srv.Router.Post("/frontend/status", monitoring.FrontendStatus())
 	if err := metrics.InitRoutes(srv.Router); err != nil {
 		log.Printf("Warning: error counters do not start at zero: %v", err)
 	}
@@ -159,8 +169,12 @@ func main() {
 	}
 
 	server := &http.Server{
-		Addr:    ":" + port,
-		Handler: handler,
+		Addr:              ":" + port,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      135 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 	// start the worker
 	transport.StartCleanupWorker(pool, 30*time.Second)

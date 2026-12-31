@@ -21,21 +21,31 @@ route:
 
 inhibit_rules:
   - source_matchers: [alertname="BackendDown"]
-    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*|Frontend(NotReporting|VersionMismatch)"]
   - source_matchers: [alertname="PostgreSQLDown"]
-    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|Booking.*|Database.*|ExpiredHoldsNotReleased|PostgreSQLConnectionPressure|PaymentMetricsStale"]
+    target_matchers: [alertname=~"BackendHighErrorRate|BackendNotReady|SecurityEventsNotSaved|Booking.*|Database.*|ExpiredHoldsNotReleased|JobsNotProcessed|JobMetricsStale|PostgreSQLConnectionPressure|PaymentMetricsStale|PaymentSweepStopped|TripStatusNotUpdating|CleanupOverdue"]
   - source_matchers: [alertname="DatabasePoolExhausted"]
     target_matchers: [alertname=~"BackendNotReady|DatabaseConnectionPressure|DatabasePoolWaiting"]
   - source_matchers: [alertname="FrontendUnavailable"]
     target_matchers: [alertname="BackendNotReady"]
+  - source_matchers: [alertname="SiteClosed"]
+    target_matchers: [alertname=~"FrontendUnavailable|BackendNotReady|DeploymentFailing"]
+  - source_matchers: [alertname="FrontendBroken"]
+    target_matchers: [alertname=~"FrontendCrashes|FrontendScriptErrors"]
   - source_matchers: [alertname="TLSCertificateExpiryCritical"]
     target_matchers: [alertname="TLSCertificateExpiring"]
+
+  - source_matchers: [alertname="ContainerRestarting"]
+    target_matchers: [alertname=~"ContainerNotRunning|ContainerUnhealthy"]
+    equal: [container]
 
   # The cause is known, so its effects do not need their own alerts.
   - source_matchers: [alertname=~"BookingSystemFailures|BookingRequestsStalled"]
     target_matchers: [alertname=~"BookingServerErrors|BookingsNotCompleting"]
   - source_matchers: [alertname="BookingCaptchaRejecting"]
     target_matchers: [alertname="BookingsNotCompleting"]
+  - source_matchers: [alertname="EmailsFailing"]
+    target_matchers: [alertname="JobsGivenUp"]
   - source_matchers: [alertname="PaymentCredentialsRejected"]
     target_matchers: [alertname=~"PaymentGatewayFailing|PaymentInquiryFailing|PaymentsStuckPending|WalletTopUpsNotSucceeding|CardTopUpsNotSucceeding"]
   - source_matchers: [alertname="PaymentGatewayFailing"]
@@ -55,8 +65,8 @@ receivers:
         title: '{{ if eq .Status "firing" }}[{{ .CommonLabels.severity | toUpper }}]{{ else }}[RESOLVED]{{ end }} {{ .CommonLabels.alertname }}'
         # Only fixed labels and annotations are sent, never metric label values.
         message: |-
-          {{ range .Alerts }}**{{ .Annotations.summary }}**
-          {{ .Annotations.description }}
+          {{ range .Alerts }}{{ if eq .Status "resolved" }}**This alert has ended.** It was: {{ .Annotations.summary }}{{ else }}**{{ .Annotations.summary }}**
+          {{ .Annotations.description }}{{ end }}
           Component: {{ .Labels.component }}
           Started: {{ .StartsAt.UTC.Format "2006-01-02 15:04 UTC" }}{{ if eq .Status "resolved" }}, lasted {{ (.EndsAt.Sub .StartsAt).Round 1000000000 }}{{ end }}
           Runbook: {{ .Annotations.runbook_url }}

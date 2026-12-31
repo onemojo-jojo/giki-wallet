@@ -42,6 +42,12 @@ var (
 	ErrTransactionBegin  = New("TRANSACTION_BEGIN", http.StatusInternalServerError, "Failed to begin transaction")
 	ErrTransactionCommit = New("TRANSACTION_COMMIT", http.StatusInternalServerError, "Failed to commit transaction")
 
+	// Timeouts (503/504)
+	// ErrDBPoolTimeout: no pool connection was available while the request was still live.
+	ErrDBPoolTimeout = New("DB_POOL_TIMEOUT", http.StatusServiceUnavailable, "Database is busy, please retry")
+	// ErrRequestTimeout: the request's own deadline expired.
+	ErrRequestTimeout = New("REQUEST_TIMEOUT", http.StatusGatewayTimeout, "Request deadline exceeded")
+
 	// External Services (502)
 	ErrExternalService = New("EXTERNAL_SERVICE", http.StatusBadGateway, "External service unavailable")
 
@@ -97,6 +103,18 @@ func Wrap(appErr *AppError, err error) *AppError {
 		Err:        err,
 		Details:    appErr.Details,
 	}
+}
+
+// HasCode reports whether any AppError in err's chain carries code, however deeply wrapped.
+func HasCode(err error, code string) bool {
+	var appErr *AppError
+	for std_errors.As(err, &appErr) {
+		if appErr.Code == code {
+			return true
+		}
+		err = appErr.Err
+	}
+	return false
 }
 
 // Map transforms a generic error into an AppError (defaulting to 500)

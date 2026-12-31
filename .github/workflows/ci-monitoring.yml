@@ -2,7 +2,7 @@ name: Monitoring checks
 
 on:
   pull_request:
-    paths: ['monitoring/**', 'infrastructure/nginx/**', '.github/workflows/ci-monitoring.yml', '.github/workflows/site-probe.yml']
+    paths: ['monitoring/**', 'infrastructure/nginx/**', 'infrastructure/site-switch/**', 'backend/sql/schema/**', '.github/workflows/ci-monitoring.yml', '.github/workflows/site-probe.yml']
   workflow_dispatch:
 
 permissions:
@@ -49,6 +49,14 @@ jobs:
               assert re.search(rf'alertname: {a}\n +exp_alerts: \[\]', tests), f'{a}: no quiet test'
           print(len(alerts), 'alerts checked')
           PY
+      - name: Test the host status script
+        run: bash monitoring/tests/host_status_test.sh
+      - name: Test the backup check and restore test
+        run: bash monitoring/tests/backup_test.sh
+      - name: Test the site switch
+        run: bash infrastructure/site-switch/test.sh
+      - name: Test the dashboards
+        run: bash monitoring/tests/dashboards_test.sh
       - name: Test delivery, recovery and heartbeat
         run: bash monitoring/tests/delivery_test.sh
       - name: Test site, readiness and certificate probes

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -63,13 +64,13 @@ func (s *Service) executeDoubleEntryTransaction(
 	// lock both wallets in consistent order
 	firstWallet, err := walletQ.GetWalletForUpdate(ctx, firstID)
 	if err != nil {
-		fmt.Printf("[DEBUG] Failed to lock first wallet (%s): %v\n", firstID, err)
+		slog.Error("failed to lock first wallet", "wallet_id", firstID, "error", err)
 		return commonerrors.Wrap(ErrDatabase, err)
 	}
 
 	secondWallet, err := walletQ.GetWalletForUpdate(ctx, secondID)
 	if err != nil {
-		fmt.Printf("[DEBUG] Failed to lock second wallet (%s): %v\n", secondID, err)
+		slog.Error("failed to lock second wallet", "wallet_id", secondID, "error", err)
 		return commonerrors.Wrap(ErrDatabase, err)
 	}
 
@@ -125,7 +126,7 @@ func (s *Service) executeDoubleEntryTransaction(
 	})
 
 	if err != nil {
-		fmt.Printf("[DEBUG] Failed to create debit entry: %v\n", err)
+		slog.Error("failed to create debit entry", "error", err)
 		return commonerrors.Wrap(ErrDatabase, err)
 	}
 
@@ -147,7 +148,7 @@ func (s *Service) executeDoubleEntryTransaction(
 	})
 
 	if err != nil {
-		fmt.Printf("[DEBUG] Failed to create credit entry: %v\n", err)
+		slog.Error("failed to create credit entry", "error", err)
 		return commonerrors.Wrap(ErrDatabase, err)
 	}
 
@@ -221,8 +222,8 @@ func hasJazzCashDeposit(ctx context.Context, q *wallet.Queries, paymentTxnRefNo 
 
 // VerifyBookingDebitExists checks that a TRANSPORT_BOOKING transaction exists for the given ticket ID.
 // This is a safety check before issuing refunds to prevent crediting money that was never debited.
-func (s *Service) VerifyBookingDebitExists(ctx context.Context, ticketID string) (bool, error) {
-	_, err := s.q.GetTransactionHeaderByTypeAndRef(ctx, wallet.GetTransactionHeaderByTypeAndRefParams{
+func (s *Service) VerifyBookingDebitExists(ctx context.Context, tx pgx.Tx, ticketID string) (bool, error) {
+	_, err := s.q.WithTx(tx).GetTransactionHeaderByTypeAndRef(ctx, wallet.GetTransactionHeaderByTypeAndRefParams{
 		Type:        "TRANSPORT_BOOKING",
 		ReferenceID: ticketID,
 	})

@@ -1,0 +1,6 @@
+apiVersion: 1
+providers:
+  - name: giki
+    folder: GIKI Wallet
+    allowUiUpdates: false
+    options: { path: /etc/grafana/dashboards }

@@ -2,7 +2,7 @@ package user
 
 import (
 	"errors"
-	"fmt"
+	"log/slog"
 
 	commonerrors "github.com/hash-walker/giki-wallet/internal/common/errors"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -15,7 +15,12 @@ func translateDBError(err error) error {
 	ok := errors.As(err, &pgErr)
 
 	if !ok {
-		return ErrUserCreationFailed
+		// Timeouts keep their own 503/504 instead of reading as a failed creation.
+		if commonerrors.HasCode(err, commonerrors.ErrDBPoolTimeout.Code) ||
+			commonerrors.HasCode(err, commonerrors.ErrRequestTimeout.Code) {
+			return err
+		}
+		return commonerrors.Wrap(ErrUserCreationFailed, err)
 	}
 
 	if pgErr.Code == "23505" {
@@ -27,12 +32,12 @@ func translateDBError(err error) error {
 		case "uq_users_reg_number":
 			return ErrDuplicateRegID
 		default:
-			fmt.Printf("ERROR: Unknown unique constraint violation: %s\n", pgErr.ConstraintName)
+			slog.Error("unknown unique constraint violation", "constraint", pgErr.ConstraintName)
 			return commonerrors.Wrap(ErrUserCreationFailed, err)
 		}
 	}
 
 	// Default to generic error
-	fmt.Printf("ERROR: Unknown database error: %s (Code: %s)\n", pgErr.Message, pgErr.Code)
+	slog.Error("unknown database error", "error", pgErr.Message, "sqlstate", pgErr.Code)
 	return commonerrors.Wrap(ErrUserCreationFailed, err)
 }

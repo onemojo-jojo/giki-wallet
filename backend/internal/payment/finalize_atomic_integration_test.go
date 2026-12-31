@@ -63,6 +63,8 @@ func newPaymentTestService(t *testing.T, pool *pgxpool.Pool) *Service {
 		q:       paymentdb.New(pool),
 		walletS: walletSvc,
 		dbPool:  pool,
+
+		finalizationTimeout: finalizationTimeout,
 	}
 }
 

@@ -1,5 +1,6 @@
 import React, { useEffect } from 'react';
-import { createBrowserRouter, RouterProvider, Navigate, Outlet } from 'react-router-dom';
+import { createBrowserRouter, RouterProvider, Navigate, Outlet, type RouteObject } from 'react-router-dom';
+import { CrashPage } from '@/shared/components/CrashPage';
 import { Toaster } from '@/shared/components/ui/sonner';
 import { useAuthStore } from '@/shared/stores/authStore';
 import { AUTH_SESSION_GENERATION_STORAGE_KEY } from '@/shared/session/authSessionGeneration';
@@ -50,7 +51,7 @@ const LoadingSpinner = () => (
     </div>
 );
 
-const router = createBrowserRouter([
+const routes: RouteObject[] = [
     {
         path: '/auth/sign-in',
         element: (
@@ -268,7 +269,10 @@ const router = createBrowserRouter([
         path: '*',
         element: <Navigate to="/" replace />,
     },
-]);
+];
+
+// Without errorElement, the router shows its own page with the error's details.
+const router = createBrowserRouter([{ errorElement: <CrashPage />, children: routes }]);
 
 function App() {
     const { loadMe, initialized, syncAuthTokenFromStorage } = useAuthStore();

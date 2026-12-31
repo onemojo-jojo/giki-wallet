@@ -149,6 +149,60 @@ describe("top-up recovery over HTTP", () => {
         expect(sentKey(1)).toBe(sentKey(0))
     })
 
+    const retry = async () => {
+        fireEvent.click(tryAgain()!)
+        expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(100)
+        expect(screen.getByPlaceholderText("03XX-XXXXXXX")).toHaveValue("03001234567")
+        fireEvent.click(screen.getByRole("button", { name: "Pay with JazzCash" }))
+        await advance(0)
+    }
+
+    it.each([
+        ["at once", payment("FAILED"), 0],
+        ["while waiting for approval", payment("PENDING"), 1_000],
+        ["after an unknown status", payment("UNKNOWN"), 1_000],
+        ["after a lost response", networkError, 0],
+        ["after a timeout", timeoutError, 0],
+    ])("retries with a new key once the payment has failed %s", async (_, reply, wait) => {
+        topUp = reply
+        byKey = byRef = payment("FAILED")
+        await pay()
+        await advance(wait)
+        expect(screen.getByText("Payment Failed")).toBeInTheDocument()
+
+        topUp = payment("SUCCESS", { txn_ref_no: "T2" })
+        await retry()
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(2)
+        expect(sentKey(1)).not.toBe(sentKey(0))
+    })
+
+    it("retries a refused request with the same key", async () => {
+        topUp = refused(400, "INVALID_PHONE")
+        await pay()
+        await retry()
+        expect(topUps()).toHaveLength(2)
+        expect(sentKey(1)).toBe(sentKey(0))
+    })
+
+    it.each([
+        ["times out", timeoutError],
+        ["is lost", networkError],
+        ["is unknown", payment("UNKNOWN")],
+    ])("offers no retry when the first response %s and the payment succeeds late", async (_, reply) => {
+        topUp = reply
+        byKey = byRef = payment("UNKNOWN")
+        await pay()
+        await advance(10 * 60_000)
+        expectConfirming()
+        expect(useWalletModuleStore.getState().formData.idempotency_key).toBe(sentKey())
+
+        byRef = payment("SUCCESS")
+        await advance(10_000)
+        expect(screen.getByText("Payment Successful!")).toBeInTheDocument()
+        expect(topUps()).toHaveLength(1)
+    })
+
     it("treats UNKNOWN as still open", async () => {
         topUp = payment("UNKNOWN")
         await pay()
@@ -204,6 +258,61 @@ describe("top-up recovery over HTTP", () => {
         expect(sent("/payment/status/T1").length - before).toBe(10)
         await open()
         expectConfirming()
+    })
+
+    it.each([
+        ["success", payment("SUCCESS"), "Payment Successful!"],
+        ["failure", payment("FAILED"), "Payment Failed"],
+    ])("starts afresh after a %s the user has already seen", async (_, reply, title) => {
+        const success = vi.spyOn(toast, "success")
+        topUp = reply
+        await pay()
+        expect(screen.getByText(title)).toBeInTheDocument()
+        success.mockClear()
+
+        cleanup()
+        await open()
+        expect(screen.queryByText(title)).not.toBeInTheDocument()
+        expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(null)
+        expect(success).not.toHaveBeenCalled()
+
+        cleanup()
+        await pay()
+        expect(topUps()).toHaveLength(2)
+        expect(sentKey(1)).not.toBe(sentKey(0))
+    })
+
+    it("shows a success that arrived while the user was away, once", async () => {
+        const success = vi.spyOn(toast, "success")
+        let reply!: (value: unknown) => void
+        topUp = () => new Promise((resolve) => { reply = resolve })
+        await pay()
+        cleanup()
+        reply(await payment("SUCCESS")(topUps()[0]))
+        await advance(0)
+
+        await open()
+        expect(screen.getByText("RS 100 has been added to your wallet.")).toBeInTheDocument()
+        expect(success.mock.calls).toEqual([["G-Bux 100 added to wallet!"]])
+
+        cleanup()
+        await open()
+        expect(screen.getByRole("button", { name: "Pay with JazzCash" })).toBeInTheDocument()
+    })
+
+    it("shows a failure that arrived while the user was away, and can retry it", async () => {
+        let fail!: () => void
+        topUp = (config) => new Promise((_, reject) => { fail = () => refused(400, "INVALID_PHONE")(config).catch(reject) })
+        await pay()
+        cleanup()
+        fail()
+        await advance(0)
+
+        await open()
+        expect(screen.getByText(/valid phone number/)).toBeInTheDocument()
+        fireEvent.click(tryAgain()!)
+        expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(100)
+        expect(useWalletModuleStore.getState().formData.idempotency_key).toBe(sentKey())
     })
 
     it("locks the form, and so the key, while a payment is open", async () => {

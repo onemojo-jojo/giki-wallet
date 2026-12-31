@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"regexp"
@@ -29,6 +30,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
+
+// accountSetupLinkTTL is how long a new user can choose a password with the emailed link.
+// After that, "Forgot password" sends a new one.
+const accountSetupLinkTTL = 72 * time.Hour
 
 type Service struct {
 	userQ   *user_db.Queries
@@ -91,7 +96,7 @@ func (s *Service) CreateUser(ctx context.Context, req RegisterRequest) (*User, e
 		}
 
 		if userProfileErr := s.createRoleProfile(ctx, tx, user.ID, req); userProfileErr != nil {
-			fmt.Printf("ERROR: Failed to create role profile for user %s: %v\n", user.ID, userProfileErr)
+			slog.Error("failed to create role profile", "user_id", user.ID, "error", userProfileErr)
 			return userProfileErr
 		}
 
@@ -153,7 +158,7 @@ func (s *Service) CreateStudent(ctx context.Context, tx pgx.Tx, payload CreateSt
 	})
 
 	if err != nil {
-		fmt.Printf("ERROR: Database failure in CreateStudent for RegID %s: %v\n", payload.RegID, err)
+		slog.Error("database failure while creating a student", "error", err)
 		return Student{}, translateDBError(err)
 	}
 
@@ -302,16 +307,10 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 	err := common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
 		userQ := s.userQ.WithTx(tx)
 
-		dbUser, err := userQ.GetUserByID(ctx, userID)
+		dbUser, err := lockEmployee(ctx, userQ, userID)
 
 		if err != nil {
-			return translateDBError(err)
-		}
-
-		userType := strings.ToUpper(dbUser.UserType)
-
-		if userType != auth.RoleEmployee {
-			return ErrNotAnEmployee
+			return err
 		}
 
 		if dbUser.IsVerified {
@@ -366,19 +365,67 @@ func (s *Service) ApproveEmployee(ctx context.Context, userID uuid.UUID) (AdminU
 	return adminUser, nil
 }
 
-func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID) error {
-	dbUser, err := s.userQ.GetUserByID(ctx, userID)
+// RejectEmployee deletes a pending employee account, so that the applicant can register again.
+// The email job, the audit record and the deletion commit together or not at all.
+func (s *Service) RejectEmployee(ctx context.Context, userID uuid.UUID, recordAudit func(tx pgx.Tx, email, name string) error) error {
+	return common.WithTransaction(ctx, s.dbPool, func(tx pgx.Tx) error {
+		userQ := s.userQ.WithTx(tx)
+
+		dbUser, err := lockEmployee(ctx, userQ, userID)
+		if err != nil {
+			return err
+		}
+		if dbUser.IsVerified {
+			return ErrAlreadyVerified
+		}
+		if dbUser.IsActive {
+			return ErrAlreadyApproved
+		}
+
+		hasRecords, err := userQ.UserHasLinkedRecords(ctx, userID)
+		if err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+		if hasRecords {
+			return ErrHasRecords
+		}
+
+		err = s.jobs.EnqueueTx(ctx, tx, "SEND_EMPLOYEE_REJECTED_EMAIL", worker.EmployeeWaitPayload{
+			Email: dbUser.Email,
+			Name:  dbUser.Name,
+		})
+		if err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		if err := recordAudit(tx, dbUser.Email, dbUser.Name); err != nil {
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+
+		// The employee profile and all tokens are deleted with the user.
+		if err := userQ.DeleteUser(ctx, userID); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+				return commonerrors.Wrap(ErrHasRecords, err)
+			}
+			return commonerrors.Wrap(commonerrors.ErrDatabase, err)
+		}
+		return nil
+	})
+}
+
+func lockEmployee(ctx context.Context, userQ *user_db.Queries, userID uuid.UUID) (user_db.LockUserByIDRow, error) {
+	dbUser, err := userQ.LockUserByID(ctx, userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return dbUser, commonerrors.Wrap(auth.ErrUserNotFound, err)
+	}
 	if err != nil {
-		return translateDBError(err)
+		return dbUser, commonerrors.Wrap(commonerrors.ErrDatabase, err)
 	}
-
-	if dbUser.UserType != auth.RoleEmployee {
-		return ErrNotAnEmployee
+	if strings.ToUpper(dbUser.UserType) != auth.RoleEmployee {
+		return dbUser, ErrNotAnEmployee
 	}
-
-	_ = s.enqueueAccountRejectionJob(ctx, dbUser.Email, dbUser.Name)
-
-	return nil
+	return dbUser, nil
 }
 
 func (s *Service) enqueueAccountCreationJob(ctx context.Context, token string, req RegisterRequest) error {
@@ -433,15 +480,6 @@ func (s *Service) enqueueAccountApprovalJob(ctx context.Context, token, email, n
 	return nil
 }
 
-func (s *Service) enqueueAccountRejectionJob(ctx context.Context, email, name string) error {
-	_ = s.jobs.Enqueue(ctx, "SEND_EMPLOYEE_REJECTED_EMAIL", worker.EmployeeWaitPayload{
-		Email: email,
-		Name:  name,
-	})
-
-	return nil
-}
-
 func (s *Service) UpdateUser(ctx context.Context, userID uuid.UUID, req RegisterRequest) (AdminUser, error) {
 	row, err := s.userQ.UpdateUserDetails(ctx, user_db.UpdateUserDetailsParams{
 		Name:        req.Name,
@@ -458,15 +496,20 @@ func (s *Service) UpdateUser(ctx context.Context, userID uuid.UUID, req Register
 }
 
 func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*User, error) {
-	// Generate random password
-	password := GenerateRandomPassword(12)
-	req.Password = password
-
 	if err := s.validateRegistration(req); err != nil {
 		return nil, err
 	}
 
-	passwordHash, err := HashPassword(req.Password)
+	// Nobody ever sees this password. The user chooses their own with the emailed link.
+	unusedPassword, err := generateBase64Token(32)
+	if err != nil {
+		return nil, commonerrors.Wrap(commonerrors.ErrInternal, err)
+	}
+	passwordHash, err := HashPassword(unusedPassword)
+	if err != nil {
+		return nil, commonerrors.Wrap(commonerrors.ErrInternal, err)
+	}
+	setupToken, err := generateBase64Token(32)
 	if err != nil {
 		return nil, commonerrors.Wrap(commonerrors.ErrInternal, err)
 	}
@@ -519,11 +562,21 @@ func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*Us
 			}
 		}
 
-		// Enqueue the "Account Created" email with the raw password
-		err = s.jobs.Enqueue(ctx, "SEND_ACCOUNT_CREATED_EMAIL", worker.AccountCreatedPayload{
-			Email:    req.Email,
-			Name:     req.Name,
-			Password: password,
+		err = userQ.CreateAccessToken(ctx, user_db.CreateAccessTokenParams{
+			TokenHash: sha256Hex(setupToken),
+			UserID:    user.ID,
+			Type:      "PASSWORD_RESET",
+			ExpiresAt: time.Now().UTC().Add(accountSetupLinkTTL),
+		})
+		if err != nil {
+			return err
+		}
+
+		// Jobs stay in the database and its backups, so never put a password in one.
+		err = s.jobs.EnqueueTx(ctx, tx, "SEND_ACCOUNT_CREATED_EMAIL", worker.AccountCreatedPayload{
+			Email: req.Email,
+			Name:  req.Name,
+			Link:  fmt.Sprintf("%s?token=%s", passwordResetURL(), setupToken),
 		})
 		if err != nil {
 			return err
@@ -542,16 +595,11 @@ func (s *Service) AdminCreateUser(ctx context.Context, req RegisterRequest) (*Us
 	return mapCreateUserRowToUser(user), nil
 }
 
-func GenerateRandomPassword(length int) string {
-	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*"
-	b := make([]byte, length)
-	if _, err := rand.Read(b); err != nil {
-		return "DefaultPass123!" // Fallback
+func passwordResetURL() string {
+	if base := os.Getenv("FRONTEND_FORGOT_URL"); base != "" {
+		return base
 	}
-	for i := range b {
-		b[i] = charset[int(b[i])%len(charset)]
-	}
-	return string(b)
+	return "https://giktransport.giki.edu.pk/reset-password"
 }
 
 func (s *Service) DeleteUser(ctx context.Context, userID uuid.UUID) error {

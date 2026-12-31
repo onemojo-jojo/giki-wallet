@@ -186,6 +186,8 @@ The backend serves these at `/metrics`, which nginx does not publish. Labels com
 | `giki_payment_topups_last_hour` | Top-ups started in the last hour, by method and status |
 | `giki_payment_last_success_timestamp_seconds`, `giki_payment_users_since_last_success` | When a top-up last worked, and how many students have tried since |
 | `giki_payment_pending`, `giki_payment_polling_locks_abandoned` | Top-ups without a result |
+| `giki_payment_failed_last_day` | Top-ups of the last 24 hours stored as failed, by reason. `unverified` means that no JazzCash code confirms the failure |
+| `giki_payment_rechecks_total` | Background status checks of unfinished top-ups, by result |
 | `giki_payment_uncredited`, `giki_payment_credited_not_success` | Payments and wallet deposits that disagree |
 | `giki_booking_operations_total` | Hold, confirm, cancel and release requests by result, from a fixed list |
 | `giki_booking_operation_duration_seconds` | How long booking requests took |

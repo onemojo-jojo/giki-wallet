@@ -132,6 +132,24 @@ func inquiryResult(resp *InquiryResponse) string {
 	return result
 }
 
+// FailureUnverified is the reason for a failure that no JazzCash code confirms, such as the
+// payments that were failed automatically before December 2026.
+const FailureUnverified = "unverified"
+
+// FailureReasons lists every value of FailureReason.
+func FailureReasons() []string {
+	return []string{resultDeclined, resultCredentials, resultMaintenance, resultProviderError, FailureUnverified}
+}
+
+// FailureReason explains a stored failure by its code. 999 also stands for a payment that
+// JazzCash reported as failed without saying why.
+func FailureReason(code string) string {
+	if !IsDefinitiveFailureResponseCode(code) {
+		return FailureUnverified
+	}
+	return codeResult(code, StatusFailed)
+}
+
 // CustomerDeclineCodes lists the failure codes that say nothing about JazzCash's health.
 func CustomerDeclineCodes() []string {
 	var codes []string

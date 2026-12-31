@@ -526,6 +526,18 @@ groups:
           description: At least five wallet top-ups have had no final result for over 10 minutes.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsstuckpending
 
+      # Card top-ups are left out: one that was never finished stays pending for good.
+      - alert: PaymentsUnresolvedForDay
+        expr: giki_payment_pending{method="MWALLET",age="over_24h"} > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: payments
+        annotations:
+          summary: A wallet top-up has had no result for over a day
+          description: At least one JazzCash wallet top-up is still undecided after 24 hours of automatic checks. The customer may have been charged.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#paymentsunresolvedforday
+
       - alert: PaymentMetricsStale
         expr: time() - giki_payment_state_refresh_timestamp_seconds > 600
         for: 5m

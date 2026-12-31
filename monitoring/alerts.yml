@@ -70,6 +70,31 @@ groups:
           description: Nginx has not served the app page over a valid TLS connection for three minutes.
           runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#frontendunavailable
 
+      # Also covers the minutes after opening, until nginx has loaded the open site again.
+      # Alertmanager holds back the site alerts while this one fires.
+      - alert: SiteClosed
+        expr: min_over_time(giki_site_switch_open[5m]) == 0
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: The site switch has closed the website
+          description: Visitors see the closed page, and sign-in, bookings and payments are off. Expected during a planned closure only.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#siteclosed
+
+      - alert: SiteSwitchUnreadable
+        expr: |
+          (time() - giki_site_switch_last_read_timestamp_seconds > 1800)
+          or (up{job="host"} == 1 unless on (instance) giki_site_switch_last_read_timestamp_seconds)
+        for: 5m
+        labels:
+          severity: warning
+          component: site
+        annotations:
+          summary: The site switch does not work
+          description: The server has not read a valid value from the site switch for over 30 minutes. The site stays as it is and cannot be opened or closed remotely.
+          runbook_url: https://github.com/onemojo-jojo/giki-wallet/blob/main/monitoring/RUNBOOKS.md#siteswitchunreadable
+
       - alert: FrontendBroken
         expr: |
           sum(increase(giki_frontend_events_total{kind=~"crash|load_failed"}[10m])) >= 10

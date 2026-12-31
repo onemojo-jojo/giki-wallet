@@ -28,6 +28,8 @@ inhibit_rules:
     target_matchers: [alertname=~"BackendNotReady|DatabaseConnectionPressure|DatabasePoolWaiting"]
   - source_matchers: [alertname="FrontendUnavailable"]
     target_matchers: [alertname="BackendNotReady"]
+  - source_matchers: [alertname="SiteClosed"]
+    target_matchers: [alertname=~"FrontendUnavailable|BackendNotReady|DeploymentFailing"]
   - source_matchers: [alertname="FrontendBroken"]
     target_matchers: [alertname=~"FrontendCrashes|FrontendScriptErrors"]
   - source_matchers: [alertname="TLSCertificateExpiryCritical"]

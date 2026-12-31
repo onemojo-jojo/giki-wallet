@@ -47,10 +47,17 @@ var (
 	})
 )
 
+// topUpsPaused lets the error rate alert leave out planned refusals, which share their 503
+// status with real faults such as a full connection pool.
+var topUpsPaused = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "giki_payment_topups_paused_total",
+	Help: "Top-ups refused with 503 because an admin paused them during a JazzCash outage.",
+})
+
 // StateCollectors returns the payment state metrics for registration.
 func StateCollectors() []prometheus.Collector {
 	return []prometheus.Collector{stateTopUps, stateLastSuccess, stateUsersSinceSuccess, statePending,
-		stateUncredited, stateCreditedNotSuccess, stateAbandonedPolls, stateRefreshed}
+		stateUncredited, stateCreditedNotSuccess, stateAbandonedPolls, stateRefreshed, topUpsPaused}
 }
 
 // RunStateMetrics refreshes the metrics every minute until ctx ends.

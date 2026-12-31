@@ -270,10 +270,11 @@ Hold, confirm or cancel requests return 5xx. Full trips and validation errors ar
 Students are trying to book and the system is failing them. In Prometheus, `sum by (operation, result) (increase(giki_booking_operations_total[15m]))` shows which fault it is.
 
 1. `pool_timeout` or `gave_up`: requests cannot get a database connection. Follow [DatabasePoolExhausted](#databasepoolexhausted). Do not just raise the pool size.
-2. `db_error`: check the PostgreSQL alerts, then the backend logs.
-3. `dependency_error`: the backend cannot reach Cloudflare Turnstile, or Cloudflare refuses our secret. Check Cloudflare's status page and outgoing internet access.
-4. `internal`: read the backend logs. A new error code that nobody has classified also counts here, and so does a missing quota rule.
-5. Before telling students to try again, check a few of them in the admin panel: a confirmation can succeed although its answer was lost.
+2. `request_timeout`: requests ran into their 30 second limit. Check the database pool, then [PostgreSQLLongTransaction](#postgresqllongtransaction) and lock waits.
+3. `db_error`: check the PostgreSQL alerts, then the backend logs.
+4. `dependency_error`: the backend cannot reach Cloudflare Turnstile, or Cloudflare refuses our secret. Check Cloudflare's status page and outgoing internet access.
+5. `internal`: read the backend logs. A new error code that nobody has classified also counts here, and so does a missing quota rule.
+6. Before telling students to try again, check a few of them in the admin panel: a confirmation can succeed although its answer was lost.
 
 **Recovered when:** Under 20% of requests fail for five minutes.
 

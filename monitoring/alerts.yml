@@ -9,8 +9,9 @@ groups:
       # series' first value, so a series that is new since five minutes ago is counted
       # in full. That needs a scrape from back then; otherwise old totals would look
       # new after an outage.
-      # A 503 from top-up is excluded: the backend returns it only while an admin has
-      # paused top-ups with the JazzCash outage banner (TOPUPS_UNAVAILABLE).
+      # Top-ups refused while an admin has paused them with the JazzCash outage banner are
+      # subtracted. They share their 503 with real faults, such as a full connection pool.
+      # A backend that does not count these refusals yet has all its top-up 503s left out.
       # Readiness checks are excluded because BackendNotReady covers them.
       - record: route:giki_backend_http_5xx:increase5m
         expr: |
@@ -22,6 +23,12 @@ groups:
                 and on (job, instance) (up offset 5m == 1))
             )
             unless max_over_time(giki_backend_http_requests_total{route="/payment/topup",status="503"}[5m])
+            or
+            clamp_min(
+              increase(giki_backend_http_requests_total{route="/payment/topup",status="503"}[5m])
+              - on (job, instance) group_left () increase(giki_payment_topups_paused_total[5m]),
+              0
+            )
           )
 
       - alert: BackendDown
@@ -249,9 +256,9 @@ groups:
 
       - alert: BookingSystemFailures
         expr: |
-          sum(increase(giki_booking_operations_total{result=~"gave_up|dependency_error|pool_timeout|db_error|internal"}[5m])) >= 5
+          sum(increase(giki_booking_operations_total{result=~"gave_up|dependency_error|pool_timeout|request_timeout|db_error|internal"}[5m])) >= 5
           and
-          sum(increase(giki_booking_operations_total{result=~"gave_up|dependency_error|pool_timeout|db_error|internal"}[5m])) / sum(increase(giki_booking_operations_total{result!="canceled"}[5m])) > 0.2
+          sum(increase(giki_booking_operations_total{result=~"gave_up|dependency_error|pool_timeout|request_timeout|db_error|internal"}[5m])) / sum(increase(giki_booking_operations_total{result!="canceled"}[5m])) > 0.2
         for: 1m
         labels:
           severity: critical

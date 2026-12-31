@@ -31,7 +31,12 @@ func TestClassifyBooking(t *testing.T) {
 		bookingDependencyError:   {commonerrors.ErrExternalService, commonerrors.ErrTimeout},
 		bookingPoolTimeout: {
 			wrap(commonerrors.ErrTransactionBegin, context.DeadlineExceeded),
-			commonerrors.New("DB_POOL_TIMEOUT", http.StatusServiceUnavailable, "busy"),
+			commonerrors.ErrDBPoolTimeout,
+			wrap(commonerrors.ErrDatabase, commonerrors.ErrDBPoolTimeout),
+		},
+		bookingRequestTimeout: {
+			commonerrors.ErrRequestTimeout,
+			wrap(commonerrors.ErrDatabase, commonerrors.ErrRequestTimeout),
 		},
 		bookingDBError: {
 			wrap(commonerrors.ErrTransactionBegin, errors.New("connection refused")),
@@ -62,6 +67,15 @@ func TestClassifyBooking(t *testing.T) {
 	require.Equal(t, bookingCanceled, classifyBooking(closed, err, time.Second))
 	require.Equal(t, bookingGaveUp, classifyBooking(closed, err, time.Minute))
 	require.Equal(t, bookingSuccess, classifyBooking(closed, nil, time.Minute))
+
+	// Any fault after the request's own deadline is answered as a timeout. A refusal is not.
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	require.Equal(t, bookingRequestTimeout, classifyBooking(expired, wrap(commonerrors.ErrDatabase, context.DeadlineExceeded), time.Minute))
+	require.Equal(t, bookingRequestTimeout, classifyBooking(expired, errors.New("plain"), time.Minute))
+	require.Equal(t, bookingPoolTimeout, classifyBooking(expired, commonerrors.ErrDBPoolTimeout, time.Minute))
+	require.Equal(t, bookingHoldExpired, classifyBooking(expired, ErrHoldExpired, time.Minute))
+	require.Equal(t, bookingSuccess, classifyBooking(expired, nil, time.Minute))
 }
 
 // bookingCount reads one counter through a registry, as Prometheus does.
@@ -108,6 +122,8 @@ func TestBookingHandlerCountsItsResult(t *testing.T) {
 		{"success", nil, nil, http.StatusOK, bookingSuccess},
 		{"hold expired", nil, ErrHoldExpired, http.StatusConflict, bookingHoldExpired},
 		{"database", nil, commonerrors.ErrDatabase, http.StatusInternalServerError, bookingDBError},
+		{"no free connection", nil, commonerrors.ErrDBPoolTimeout, http.StatusServiceUnavailable, bookingPoolTimeout},
+		{"request deadline", nil, commonerrors.ErrRequestTimeout, http.StatusGatewayTimeout, bookingRequestTimeout},
 		{"captcha", turnstile.ErrCaptchaFailed, nil, http.StatusForbidden, bookingCaptcha},
 		{"Cloudflare timeout", commonerrors.ErrTimeout, nil, http.StatusRequestTimeout, bookingDependencyError},
 	} {

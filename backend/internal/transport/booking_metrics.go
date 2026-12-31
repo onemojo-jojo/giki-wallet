@@ -42,6 +42,7 @@ const (
 	bookingGaveUp          bookingResult = "gave_up"
 	bookingDependencyError bookingResult = "dependency_error"
 	bookingPoolTimeout     bookingResult = "pool_timeout"
+	bookingRequestTimeout  bookingResult = "request_timeout"
 	bookingDBError         bookingResult = "db_error"
 	bookingInternal        bookingResult = "internal"
 )
@@ -53,7 +54,7 @@ var (
 	bookingOperations = []bookingOperation{bookingHold, bookingConfirm, bookingCancel, bookingRelease}
 	bookingResults    = []bookingResult{bookingSuccess, bookingValidation, bookingRejected, bookingQuota,
 		bookingSeatUnavailable, bookingHoldExpired, bookingInsufficientFunds, bookingCaptcha, bookingCanceled,
-		bookingGaveUp, bookingDependencyError, bookingPoolTimeout, bookingDBError, bookingInternal}
+		bookingGaveUp, bookingDependencyError, bookingPoolTimeout, bookingRequestTimeout, bookingDBError, bookingInternal}
 
 	bookingRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "giki_booking_operations_total",
@@ -112,7 +113,8 @@ var bookingResultByCode = map[string]bookingResult{
 	commonerrors.ErrTransactionBegin.Code:  bookingDBError,
 	commonerrors.ErrTransactionCommit.Code: bookingDBError,
 	wallet.ErrDatabase.Code:                bookingDBError,
-	"DB_POOL_TIMEOUT":                      bookingPoolTimeout,
+	commonerrors.ErrDBPoolTimeout.Code:     bookingPoolTimeout,
+	commonerrors.ErrRequestTimeout.Code:    bookingRequestTimeout,
 }
 
 // classifyBooking is the only place that decides what a booking error means. ctx is the
@@ -129,8 +131,17 @@ func classifyBooking(ctx context.Context, err error, elapsed time.Duration) book
 		}
 		return bookingCanceled
 	}
+	// The same order as middleware.HandleError, so that the metric matches the answer.
+	if commonerrors.HasCode(err, commonerrors.ErrDBPoolTimeout.Code) {
+		return bookingPoolTimeout
+	}
 	var appErr *commonerrors.AppError
-	if !errors.As(err, &appErr) {
+	known := errors.As(err, &appErr)
+	expired := errors.Is(ctx.Err(), context.DeadlineExceeded) && (!known || appErr.StatusCode >= http.StatusInternalServerError)
+	if expired || commonerrors.HasCode(err, commonerrors.ErrRequestTimeout.Code) {
+		return bookingRequestTimeout
+	}
+	if !known {
 		return bookingInternal
 	}
 	if appErr.Code == commonerrors.ErrTransactionBegin.Code && errors.Is(err, context.DeadlineExceeded) {

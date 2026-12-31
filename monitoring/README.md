@@ -93,7 +93,12 @@ CRON
 
 Run the first restore test by hand in a quiet hour. If it fails with an error code, the backup script uses an option that the test does not know, or the backup is broken. Find out which before you rely on it.
 
-The backups contain personal and financial data, so only root should be able to read them: `sudo chmod 700 /opt_2/giki-wallet-deploy/backups`. First make sure that the backup script runs as root and nothing else needs the folder.
+The backups contain personal and financial data, so only root and the account that makes them should be able to read them. That account must keep owning the folder, or the daily backup fails:
+
+1. Find the account whose `crontab -l` lists the backup job, and check that it owns the folder: `stat -c '%U %A' /opt_2/giki-wallet-deploy/backups`.
+2. Make sure that no other account needs the folder.
+3. `sudo chmod 700 /opt_2/giki-wallet-deploy/backups`
+4. After the next daily backup, `sudo /usr/local/sbin/giki-backup status` must still find a new file.
 
 ### Off-site copies
 

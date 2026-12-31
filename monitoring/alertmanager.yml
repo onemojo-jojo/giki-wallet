@@ -63,8 +63,8 @@ receivers:
         title: '{{ if eq .Status "firing" }}[{{ .CommonLabels.severity | toUpper }}]{{ else }}[RESOLVED]{{ end }} {{ .CommonLabels.alertname }}'
         # Only fixed labels and annotations are sent, never metric label values.
         message: |-
-          {{ range .Alerts }}**{{ .Annotations.summary }}**
-          {{ .Annotations.description }}
+          {{ range .Alerts }}{{ if eq .Status "resolved" }}**This alert has ended.** It was: {{ .Annotations.summary }}{{ else }}**{{ .Annotations.summary }}**
+          {{ .Annotations.description }}{{ end }}
           Component: {{ .Labels.component }}
           Started: {{ .StartsAt.UTC.Format "2006-01-02 15:04 UTC" }}{{ if eq .Status "resolved" }}, lasted {{ (.EndsAt.Sub .StartsAt).Round 1000000000 }}{{ end }}
           Runbook: {{ .Annotations.runbook_url }}

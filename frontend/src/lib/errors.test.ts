@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, expect, it } from 'vitest';
-import { AppError, AuthErrorCode, extractAPIError, getErrorMessage } from './errors';
+import { AppError, AuthErrorCode, extractAPIError, getErrorMessage, normalizeRefreshFailure } from './errors';
 
 function axiosEnvelope(status: number, code: string, message: string) {
     return {
@@ -473,6 +473,15 @@ describe('backend message allowlist', () => {
     });
 
     it.each([
+        ['INVALID_REFRESH_TOKEN', 'Your session has expired. Please log in again'],
+        ['DATABASE_ERROR', "We couldn't refresh your session. Please try again."],
+    ])('explains a refresh that failed with %s', (code, shown) => {
+        const error = { ...axiosEnvelope(401, code, 'internal detail'), config: { url: '/auth/refresh' } };
+
+        expect(getErrorMessage(normalizeRefreshFailure(error))).toBe(shown);
+    });
+
+    it.each([
         [400, 'CAPTCHA_REQUIRED', 'Security verification is required. Please complete the challenge and try again.'],
         [403, 'CAPTCHA_FAILED', 'Security verification failed. Please try again.'],
         [403, 'CAPTCHA_INVALID', 'Security verification is invalid or expired. Please try again.'],
@@ -488,6 +497,7 @@ describe('backend message allowlist', () => {
         [409, 'TRIP_HAS_BOOKINGS', 'Cannot delete trip with active bookings'],
         [400, 'MISSING_TRIP_IDS', 'At least one trip ID is required for export'],
         [400, 'INVALID_RATING', 'Rating must be between 1 and 5'],
+        [503, 'SESSION_REFRESH_FAILED', "We couldn't refresh your session. Please try again."],
         [200, 'UNEXPECTED_HTML_RESPONSE', 'The server returned an unexpected response. Please try again.'],
     ])('uses fixed text for %i %s', (status, code, shown) => {
         expectShown(status, code, 'write tcp 10.0.0.4:5432: broken pipe', shown);

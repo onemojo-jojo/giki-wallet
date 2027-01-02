@@ -15,7 +15,7 @@ const NOT_FOUND_MESSAGE = 'We could not find this payment, so it was not started
 
 // Only a refusal proves that nothing was charged. A lost response, a timeout or a server
 // error can all follow a payment that went through.
-const isDefinitiveRefusal = (error: unknown) => {
+export const isDefinitiveRefusal = (error: unknown) => {
     const { code, statusCode } = extractAPIError(error);
     return code === PaymentErrorCode.TOPUPS_UNAVAILABLE
         || (statusCode >= 400 && statusCode < 500 && statusCode !== 408);

@@ -20,9 +20,14 @@ type loginCredentialService interface {
 	Login(ctx context.Context, params LoginParams) (*LoginResult, error)
 }
 
+type refreshTokenService interface {
+	RefreshToken(ctx context.Context, refreshToken string) (*TokenPairs, error)
+}
+
 type Handler struct {
 	service                *Service
 	loginSvc               loginCredentialService
+	refreshSvc             refreshTokenService
 	audit                  *audit.Service
 	turnstile              turnstile.Verifier
 	refreshTokenCookiePath string
@@ -37,6 +42,7 @@ func NewHandler(service *Service, audit *audit.Service, refreshTokenCookiePath s
 	return &Handler{
 		service:                service,
 		loginSvc:               service,
+		refreshSvc:             service,
 		audit:                  audit,
 		turnstile:              verifier,
 		refreshTokenCookiePath: refreshTokenCookiePath,
@@ -279,11 +285,14 @@ func (h *Handler) RefreshToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokenPair, err := h.service.RefreshToken(r.Context(), cookie.Value)
+	tokenPair, err := h.refreshSvc.RefreshToken(r.Context(), cookie.Value)
 	if err != nil {
-		// Keep the cookie on server-side failures such as a pool timeout: the token may still be valid.
+		// Keep the cookie on server-side failures: the token may still be valid.
+		// A failed commit is the exception. The rotation may have been saved, and sending the
+		// old token again would count as reuse and sign the user out on every device.
 		var appErr *commonerrors.AppError
-		if std_errors.As(err, &appErr) && appErr.StatusCode == http.StatusUnauthorized {
+		if std_errors.As(err, &appErr) &&
+			(appErr.StatusCode == http.StatusUnauthorized || appErr.Code == commonerrors.ErrTransactionCommit.Code) {
 			h.clearRefreshTokenCookie(w)
 		}
 		middleware.HandleError(w, err, requestID)

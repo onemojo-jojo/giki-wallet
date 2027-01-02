@@ -23,6 +23,7 @@ import type {
 import { bookingSelectionSchema } from './validators';
 import { getGIKIStopObject } from './utils';
 import { getErrorMessage, logError, AppError } from '@/lib/errors';
+import { registerUserScopedStoreReset } from '@/shared/session/userScopedStoreRegistry';
 import { toast } from 'sonner';
 
 // ============================================================================
@@ -35,6 +36,9 @@ interface TransportState {
     quota: QuotaResponse | null;
     activeHolds: ActiveHold[];
     myTickets: MyTicket[];
+    ticketsLoading: boolean;
+    ticketsError: string | null;
+    ticketsLoaded: boolean;
     loading: boolean;
     initialized: boolean;
     error: string | null;
@@ -64,11 +68,14 @@ interface TransportState {
     fetchUserTickets: () => Promise<void>;
     cancelTicket: (ticketId: string) => Promise<void>;
     canProceed: () => boolean;
+    resetUserSessionState: () => void;
 }
 
 // ============================================================================
 // STORE IMPLEMENTATION
 // ============================================================================
+
+let transportSessionGeneration = 0;
 
 export const useTransportStore = create<TransportState>((set, get) => ({
     // Initial State
@@ -76,6 +83,9 @@ export const useTransportStore = create<TransportState>((set, get) => ({
     quota: null,
     activeHolds: [],
     myTickets: [],
+    ticketsLoading: false,
+    ticketsError: null,
+    ticketsLoaded: false,
     loading: false,
     initialized: false,
     error: null,
@@ -137,6 +147,7 @@ export const useTransportStore = create<TransportState>((set, get) => ({
     // ========================================================================
 
     fetchData: async (showLoading = true) => {
+        const generation = transportSessionGeneration;
         if (showLoading) set({ loading: true });
         try {
             const [tripsData, quotaData, holdsData] = await Promise.all([
@@ -144,6 +155,10 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 getQuota(),
                 getActiveHolds()
             ]);
+
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
 
             const user = useAuthStore.getState().user;
             const role = user?.user_type.toUpperCase();
@@ -168,6 +183,9 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 error: null
             });
         } catch (e) {
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
             const msg = getErrorMessage(e);
             set({ error: msg });
             toast.error(msg);
@@ -175,33 +193,61 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 logError(e, { action: 'fetchData' });
             }
         } finally {
-            if (showLoading) set({ loading: false });
+            if (showLoading && generation === transportSessionGeneration) {
+                set({ loading: false });
+            }
         }
     },
 
     fetchUserTickets: async () => {
-        // Don't set global loading since this might be refreshed independently
+        const generation = transportSessionGeneration;
+        set({ ticketsLoading: true, ticketsError: null });
         try {
             const tickets = await getUserTickets();
-            set({ myTickets: tickets });
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
+            set({
+                myTickets: tickets,
+                ticketsLoading: false,
+                ticketsError: null,
+                ticketsLoaded: true,
+            });
         } catch (e) {
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
+            const msg = getErrorMessage(e);
             console.error('Failed to fetch tickets', e);
-            // Silent fail or toast? Toast for now
-            // toast.error('Failed to update tickets'); 
+            set({
+                ticketsLoading: false,
+                ticketsError: msg,
+            });
         }
     },
 
     releaseAllHolds: async () => {
+        const generation = transportSessionGeneration;
         set({ loading: true });
         try {
             await releaseAllActiveHolds();
+            // If the session changed meanwhile, the seats are released but the state is another user's.
+            if (generation !== transportSessionGeneration) {
+                return true;
+            }
             await get().fetchData(false);
+            if (generation !== transportSessionGeneration) {
+                return true;
+            }
             // A failed refresh keeps the old holds, but those seats are already released.
             if (get().error !== null) set({ activeHolds: [] });
             get().resetBookingFlow();
             toast.success('Reservations released');
             return true;
         } catch (e) {
+            if (generation !== transportSessionGeneration) {
+                return false;
+            }
             const msg = getErrorMessage(e);
             toast.error(msg);
             if (e instanceof AppError) {
@@ -209,7 +255,9 @@ export const useTransportStore = create<TransportState>((set, get) => ({
             }
             return false;
         } finally {
-            set({ loading: false });
+            if (generation === transportSessionGeneration) {
+                set({ loading: false });
+            }
         }
     },
 
@@ -236,19 +284,24 @@ export const useTransportStore = create<TransportState>((set, get) => ({
             ? 'OUTBOUND' 
             : 'INBOUND';
 
+        const generation = transportSessionGeneration;
         set({ loading: true });
         try {
 
             // Validate pickup/dropoff based on inferred direction
             if (direction === 'OUTBOUND' && gikiStop && selection.pickupId !== gikiStop.stop_id) {
                 toast.error('Outbound trips must pick up from GIKI');
-                set({ loading: false });
+                if (generation === transportSessionGeneration) {
+                    set({ loading: false });
+                }
                 return;
             }
 
             if (direction === 'INBOUND' && gikiStop && selection.dropoffId !== gikiStop.stop_id) {
                 toast.error('Inbound trips must drop off at GIKI');
-                set({ loading: false });
+                if (generation === transportSessionGeneration) {
+                    set({ loading: false });
+                }
                 return;
             }
 
@@ -260,7 +313,15 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 turnstile_token: turnstileToken,
             });
 
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
+
             await get().fetchData(false);
+
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
 
             const user = useAuthStore.getState().user;
             const newPassengers: Record<string, Passenger> = {};
@@ -288,6 +349,10 @@ export const useTransportStore = create<TransportState>((set, get) => ({
 
             const { isRoundTrip } = get();
 
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
+
             if (direction === 'OUTBOUND') {
                 const alreadySelectedReturn = !!get().returnSelection;
                 set(state => ({
@@ -312,6 +377,9 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 }
             }
         } catch (e) {
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
             const { isRoundTrip, activeHolds, releaseAllHolds } = get();
 
             // Use inferred direction (not store state)
@@ -342,13 +410,16 @@ export const useTransportStore = create<TransportState>((set, get) => ({
                 logError(e, { action: 'addSelection', tripId: selection.tripId });
             }
         } finally {
-            set({ loading: false });
+            if (generation === transportSessionGeneration) {
+                set({ loading: false });
+            }
         }
     },
 
     confirmBooking: async (confirmations, turnstileToken) => {
         if (confirmations.length === 0) return;
 
+        const generation = transportSessionGeneration;
         set({ loading: true });
         try {
             const apiConfirmations = confirmations.map(h => ({
@@ -367,6 +438,10 @@ export const useTransportStore = create<TransportState>((set, get) => ({
             ).length;
 
             await confirmBatch({ confirmations: apiConfirmations, turnstile_token: turnstileToken });
+
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
 
             if (quota) {
                 set({
@@ -387,9 +462,16 @@ export const useTransportStore = create<TransportState>((set, get) => ({
 
             await get().fetchData(false);
 
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
+
             toast.success('Booking confirmed!');
             get().resetBookingFlow();
         } catch (e) {
+            if (generation !== transportSessionGeneration) {
+                throw e;
+            }
             const msg = getErrorMessage(e);
             toast.error(msg);
             if (e instanceof AppError) {
@@ -397,18 +479,33 @@ export const useTransportStore = create<TransportState>((set, get) => ({
             }
             throw e;
         } finally {
-            set({ loading: false });
+            if (generation === transportSessionGeneration) {
+                set({ loading: false });
+            }
         }
     },
 
     cancelTicket: async (ticketId: string) => {
+        const generation = transportSessionGeneration;
         set({ loading: true });
         try {
             await cancelTicket(ticketId);
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
             await get().fetchUserTickets();
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
             await get().fetchData(false); // Update quota/seats if necessary
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
             toast.success('Ticket cancelled successfully');
         } catch (e) {
+            if (generation !== transportSessionGeneration) {
+                return;
+            }
             if (e instanceof AppError) {
                 if (e.statusCode === 400) {
 
@@ -424,7 +521,9 @@ export const useTransportStore = create<TransportState>((set, get) => ({
             const msg = getErrorMessage(e);
             toast.error(msg);
         } finally {
-            set({ loading: false });
+            if (generation === transportSessionGeneration) {
+                set({ loading: false });
+            }
         }
     },
 
@@ -435,4 +534,27 @@ export const useTransportStore = create<TransportState>((set, get) => ({
         }
         return !!(outboundSelection || returnSelection);
     },
+
+    resetUserSessionState: () => {
+        transportSessionGeneration += 1;
+        get().resetBookingFlow();
+        set({
+            allTrips: [],
+            quota: null,
+            activeHolds: [],
+            myTickets: [],
+            ticketsLoading: false,
+            ticketsError: null,
+            ticketsLoaded: false,
+            loading: false,
+            initialized: false,
+            error: null,
+            direction: 'OUTBOUND',
+            isRoundTrip: false,
+        });
+    },
 }));
+
+registerUserScopedStoreReset('transport', () => {
+    useTransportStore.getState().resetUserSessionState();
+});

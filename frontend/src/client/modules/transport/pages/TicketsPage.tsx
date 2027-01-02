@@ -1,10 +1,10 @@
-import { useState, useMemo, useEffect } from 'react'; // You already added this
+import { useMemo, useEffect } from 'react';
 import { useTransportStore } from '../store';
 import { formatDateTime } from '../utils';
 import { TicketCard } from '../components/TicketCard';
 import { TicketCardSkeleton } from '../components/TicketCardSkeleton';
-import { Loader2 } from 'lucide-react';
 import { MyTicket } from '../validators';
+import { Button } from '@/shared/components/ui/button';
 
 export const TicketsPage = () => {
     const {
@@ -12,7 +12,9 @@ export const TicketsPage = () => {
         releaseAllHolds,
         fetchUserTickets,
         myTickets,
-        loading
+        ticketsLoading,
+        ticketsError,
+        ticketsLoaded,
     } = useTransportStore();
 
     useEffect(() => {
@@ -39,12 +41,13 @@ export const TicketsPage = () => {
         return list;
     }, [myTickets]);
 
+    const showTicketSkeletons = ticketsLoading && !ticketsLoaded;
+    const showEmptyState = ticketsLoaded && !ticketsError && upcomingTickets.length === 0;
+
     return (
         <div className="space-y-4 max-w-5xl mx-auto pb-20 px-4 md:px-0">
-            {/* Simplified Header */}
             <h1 className="text-xl font-bold text-gray-900 mb-4">My Tickets</h1>
 
-            {/* Active Holds Section */}
             {activeHolds.length > 0 && (
                 <div className="space-y-3 mb-4">
                     <h2 className="text-sm font-medium text-gray-700 flex items-center gap-2">
@@ -72,30 +75,47 @@ export const TicketsPage = () => {
                 </div>
             )}
 
-            {/* Confirmed Tickets Section */}
             <div className="space-y-3">
                 <div className="flex items-center justify-between">
                     <h2 className="text-sm font-medium text-gray-700">Your Schedule</h2>
-                    {loading && <span className="text-xs text-gray-400">Syncing...</span>}
+                    {ticketsLoading && ticketsLoaded && (
+                        <span className="text-xs text-gray-400">Updating…</span>
+                    )}
                 </div>
 
-                {loading && upcomingTickets.length === 0 ? (
+                {ticketsError && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <p className="text-sm text-red-800">{ticketsError}</p>
+                        <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="shrink-0 border-red-300 text-red-800 hover:bg-red-100"
+                            onClick={() => void fetchUserTickets()}
+                            disabled={ticketsLoading}
+                        >
+                            Retry
+                        </Button>
+                    </div>
+                )}
+
+                {showTicketSkeletons ? (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                         {[1, 2, 3].map((i) => (
                             <TicketCardSkeleton key={i} />
                         ))}
                     </div>
-                ) : upcomingTickets.length === 0 ? (
+                ) : showEmptyState ? (
                     <div className="text-center py-8 bg-gray-50 rounded-lg border border-dashed border-gray-200">
                         <p className="text-sm text-gray-500">No upcoming trips.</p>
                     </div>
-                ) : (
+                ) : upcomingTickets.length > 0 ? (
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                         {upcomingTickets.map(ticket => (
                             <TicketCard key={ticket.ticket_id} ticket={ticket} />
                         ))}
                     </div>
-                )}
+                ) : null}
             </div>
         </div>
     );

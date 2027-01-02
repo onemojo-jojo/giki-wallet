@@ -12,7 +12,7 @@ import { TopUpRequest } from '../types';
 import JazzCashPayment from '../components/JazzCashPayment';
 import { JazzCashDownBanner } from '../components/JazzCashDownBanner';
 import { useJazzCashDown } from '../hooks/useJazzCashDown';
-import { isPaymentInProgress, useWalletModuleStore } from '../store';
+import { forgetCardTopUp, isPaymentInProgress, keepCardTopUp, useWalletModuleStore } from '../store';
 import axios from '@/lib/axios';
 import { type APIResponse } from '@/lib/errors';
 import { getAuthSessionGeneration, isAuthSessionGenerationCurrent } from '@/shared/session/authSessionGeneration';
@@ -45,7 +45,8 @@ const TopUpPage = () => {
         setMobileNumber,
         setCnicLastSix,
         setMethod,
-        resetFormData
+        renewIdempotencyKey,
+        openTopUpForm
     } = useWalletModuleStore();
 
     const { isJazzCashDown, refetch: refetchJazzCashDown } = useJazzCashDown();
@@ -61,15 +62,15 @@ const TopUpPage = () => {
         fetchBalance();
     }, [fetchBalance]);
 
-    // Start with an empty form, unless a payment is open or finished while the user was away.
+    // Start with an empty form or an open card top-up, unless a payment is open or finished while the user was away.
     // Leaving clears a finished payment, because the user has seen its result by then.
     useEffect(() => {
-        if (useWalletModuleStore.getState().status === 'idle') resetFormData();
+        if (useWalletModuleStore.getState().status === 'idle') openTopUpForm();
         return () => {
             const { status, resetPaymentState } = useWalletModuleStore.getState();
             if (!isPaymentInProgress(status)) resetPaymentState();
         };
-    }, [resetFormData]);
+    }, [openTopUpForm]);
 
     // Scroll to top on page load (fixes mobile auto-scroll issue)
     useEffect(() => {
@@ -101,6 +102,7 @@ const TopUpPage = () => {
         // The payment page is public and credits whoever started the top-up, so a reply that
         // arrives after the session changes must not send the next user there.
         const session = getAuthSessionGeneration();
+        keepCardTopUp(formData);
         setIsLoading(true);
         try {
             const request: TopUpRequest = {
@@ -112,11 +114,22 @@ const TopUpPage = () => {
             const result = await topUp(request);
             if (!isAuthSessionGenerationCurrent(session)) return;
 
-            if (result.redirect) {
+            // A retry can find the original payment already decided.
+            if (result.status === 'SUCCESS') {
+                forgetCardTopUp();
+                openTopUpForm();
+                fetchBalance();
+                toast.success('Payment successful. Your wallet has been topped up.');
+            } else if (result.status === 'FAILED') {
+                // The old key would only return this same failure.
+                forgetCardTopUp();
+                renewIdempotencyKey();
+                toast.error(result.message || 'Transaction failed');
+            } else if (result.redirect && !result.credit_pending) {
                 toast.info('Redirecting to payment gateway...');
                 window.location.href = result.redirect;
             } else {
-                toast.error('Failed to get payment page. Please try again.');
+                toast.info(result.message || 'Payment is still being processed. Please check again shortly.');
             }
         } catch (error) {
             if (!isAuthSessionGenerationCurrent(session)) return;

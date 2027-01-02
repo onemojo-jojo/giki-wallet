@@ -5,9 +5,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { AxiosError, type InternalAxiosRequestConfig } from "axios"
 import { apiClient } from "@/lib/axios"
 import { toast } from "@/lib/toast"
-import { bumpAuthSessionGeneration } from "@/shared/session/authSessionGeneration"
+import { bumpAuthSessionGeneration, getAuthSessionGeneration } from "@/shared/session/authSessionGeneration"
 import { useAuthStore, type AuthUser } from "@/shared/stores/authStore"
-import { useWalletModuleStore } from "../store"
+import { forgetCardTopUp, useWalletModuleStore } from "../store"
 import TopUpPage from "./TopUpPage"
 
 // These run through the real HTTP client. The adapter answers every request, so nothing
@@ -93,6 +93,10 @@ describe("top-up recovery over HTTP", () => {
     })
     afterEach(() => {
         cleanup()
+        for (const id of ["a", "b"]) {
+            signIn(id)
+            forgetCardTopUp()
+        }
         apiClient.defaults.adapter = adapter
         vi.restoreAllMocks()
         vi.useRealTimers()
@@ -401,6 +405,138 @@ describe("top-up recovery over HTTP", () => {
             await finish(networkError)
             expect(toast.error).not.toHaveBeenCalled()
             expect(sent("/payment/jazzcash-banner")).toHaveLength(bannerChecks)
+        })
+    })
+
+    describe("card payment recovery", () => {
+        const proceed = () => screen.getByRole("button", { name: "Proceed to Payment" })
+        const endSession = () => act(() => useAuthStore.getState().signOut())
+        const startSession = (id: string) => {
+            bumpAuthSessionGeneration()
+            act(() => useAuthStore.setState({ authSessionGeneration: getAuthSessionGeneration() }))
+            signIn(id)
+        }
+        const form = () => useWalletModuleStore.getState().formData
+        const retryCard = async () => {
+            fireEvent.click(proceed())
+            await advance(0)
+        }
+
+        beforeEach(() => {
+            window.location.hash = ""
+            vi.spyOn(toast, "info")
+            vi.spyOn(toast, "error")
+            vi.spyOn(toast, "success")
+            act(() => useAuthStore.setState({ user: null }))
+        })
+        afterEach(() => { window.location.hash = "" })
+
+        describe.each([
+            ["signs out", false],
+            ["is replaced by B", true],
+        ])("when A %s", (_, bSignsIn) => {
+            it.each([
+                ["a late success", cardPage],
+                ["a lost response", networkError],
+            ])("keeps the original key for A after %s", async (_, reply) => {
+                let finish!: () => void
+                topUp = (config) => new Promise((resolve, reject) => { finish = () => reply(config).then(resolve, reject) })
+                startSession("a")
+                await payByCard()
+                const key = sentKey()
+
+                cleanup()
+                endSession()
+                if (bSignsIn) {
+                    startSession("b")
+                    await open()
+                }
+                const before = useWalletModuleStore.getState()
+                finish()
+                await advance(0)
+                expect(useWalletModuleStore.getState()).toBe(before)
+                expect(form().idempotency_key).not.toBe(key)
+                expect(form().amount).toBe("")
+                expect(window.location.hash).toBe("")
+                expect(toast.info).not.toHaveBeenCalled()
+                expect(toast.error).not.toHaveBeenCalled()
+
+                if (bSignsIn) {
+                    cleanup()
+                    endSession()
+                }
+                startSession("a")
+                await open()
+                expect(screen.getByPlaceholderText("Enter amount")).toHaveValue(100)
+                topUp = cardPage
+                await retryCard()
+                expect(sentKey(1)).toBe(key)
+                expect(window.location.hash).toBe("#card-page")
+            })
+        })
+
+        it("gives each account only its own key", async () => {
+            topUp = networkError
+            startSession("a")
+            await payByCard()
+            cleanup()
+            startSession("b")
+            await payByCard()
+            cleanup()
+            startSession("a")
+            await open()
+            expect(form().idempotency_key).toBe(sentKey(0))
+            expect(sentKey(1)).not.toBe(sentKey(0))
+        })
+
+        it("keeps the key when the user leaves the page and returns", async () => {
+            topUp = networkError
+            startSession("a")
+            await payByCard()
+            cleanup()
+            await open()
+            expect(form().idempotency_key).toBe(sentKey())
+        })
+
+        const retryAfterLostResponse = async (reply: Reply) => {
+            topUp = networkError
+            startSession("a")
+            await payByCard()
+            vi.mocked(toast.error).mockClear()
+            topUp = reply
+            await retryCard()
+            expect(sentKey(1)).toBe(sentKey(0))
+            expect(window.location.hash).toBe("")
+        }
+        const card = (status: string, extra = {}) => payment(status, { paymentMethod: "CARD", ...extra })
+
+        it.each([
+            ["is unclear", card("UNKNOWN")],
+            ["is paid but not credited", card("PENDING", { credit_pending: true, redirect: "#card-page" })],
+        ])("keeps the key and opens no page when the payment %s", async (_, reply) => {
+            await retryAfterLostResponse(reply)
+            expect(toast.info).toHaveBeenCalledTimes(1)
+            expect(toast.error).not.toHaveBeenCalled()
+            expect(form().idempotency_key).toBe(sentKey(0))
+        })
+
+        it("starts afresh once the payment has succeeded", async () => {
+            await retryAfterLostResponse(card("SUCCESS"))
+            expect(toast.success).toHaveBeenCalledTimes(1)
+            expect(toast.error).not.toHaveBeenCalled()
+            expect(form()).toMatchObject({ amount: "" })
+            cleanup()
+            await open()
+            expect(form().idempotency_key).not.toBe(sentKey(0))
+        })
+
+        it("uses a new key once the payment has failed", async () => {
+            await retryAfterLostResponse(card("FAILED", { message: "Card has expired. Please use a valid card" }))
+            expect(toast.error).toHaveBeenCalledWith("Card has expired. Please use a valid card")
+            topUp = cardPage
+            await retryCard()
+            expect(sentKey(2)).not.toBe(sentKey(0))
+            expect(window.location.hash).toBe("#card-page")
         })
     })
 

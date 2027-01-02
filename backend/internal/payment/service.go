@@ -237,7 +237,7 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 			TxnRefNo:       txnRefNo,
 			Status:         PaymentStatus(gatewayTxn.Status),
 			PaymentMethod:  PaymentMethodCard,
-			PaymentPageURL: fmt.Sprintf("/api/payment/page/%s", txnRefNo),
+			PaymentPageURL: cardPaymentPageURL(txnRefNo),
 		}, nil
 	default:
 		return nil, commonerrors.Wrap(ErrInvalidPaymentMethod, fmt.Errorf("method: %s", payload.Method))
@@ -722,11 +722,27 @@ func (s *Service) checkTransactionStatus(
 		if overdue || paymentStatus == PaymentStatusUnknown {
 			result.Message = "Payment is still being processed. Please check again shortly."
 		}
-		return s.withStoredSuccess(ctx, result)
+		result, err = s.withStoredSuccess(ctx, result)
+		if err != nil {
+			return nil, err
+		}
+		// The first response may have been lost, so give the page of a card payment again. It has
+		// the same reference, so it is no second payment. UNKNOWN is no proof that it is unpaid.
+		if existing.PaymentMethod == string(PaymentMethodCard) &&
+			existing.Status == payment.CurrentStatusPENDING &&
+			paymentStatus == PaymentStatusPending &&
+			result.Status == PaymentStatusPending && !result.CreditPending {
+			result.PaymentPageURL = cardPaymentPageURL(existing.TxnRefNo)
+		}
+		return result, nil
 
 	default:
 		return MapInquiryToTopUpResult(existing, *inquiryResult), nil
 	}
+}
+
+func cardPaymentPageURL(txnRefNo string) string {
+	return fmt.Sprintf("/api/payment/page/%s", txnRefNo)
 }
 
 // markCreditPending reports a top-up the gateway confirmed but the wallet has not received.

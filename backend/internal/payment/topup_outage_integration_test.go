@@ -355,3 +355,79 @@ func TestCardCallbackCreditsDuringOutagePostgreSQL(t *testing.T) {
 		f.requireCreditedOnce(t)
 	}
 }
+
+// A lost first response leaves a card payment without its page. Only a retry that JazzCash
+// confirms is still pending may open that same page again.
+func TestCardRetryReturnsPaymentPagePostgreSQL(t *testing.T) {
+	start := func(t *testing.T) (*outageFixture, TopUpRequest, *TopUpResult) {
+		f := newOutageFixture(t)
+		req := topUpRequest(PaymentMethodCard)
+		started, err := f.service.InitiatePayment(f.ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, "/api/payment/page/"+started.TxnRefNo, started.PaymentPageURL)
+		return f, req, started
+	}
+	retry := func(t *testing.T, f *outageFixture, req TopUpRequest) *TopUpResult {
+		result, err := f.service.InitiatePayment(f.ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, 1, f.records(t))
+		return result
+	}
+	exec := func(t *testing.T, f *outageFixture, set string) {
+		_, err := f.pool.Exec(f.ctx, `UPDATE giki_wallet.gateway_transactions SET `+set+` WHERE user_id = $1`, f.userID)
+		require.NoError(t, err)
+	}
+
+	t.Run("pending, then paid", func(t *testing.T) {
+		f, req, started := start(t)
+		again := retry(t, f, req)
+		require.Equal(t, started.TxnRefNo, again.TxnRefNo)
+		require.Equal(t, started.PaymentPageURL, again.PaymentPageURL)
+
+		f.gateway.status = gateway.StatusSuccess
+		for range 2 {
+			paid := retry(t, f, req)
+			require.Equal(t, PaymentStatusSuccess, paid.Status)
+			require.Empty(t, paid.PaymentPageURL)
+			f.requireCreditedOnce(t)
+		}
+	})
+
+	t.Run("unknown", func(t *testing.T) {
+		f, req, _ := start(t)
+		f.gateway.status = gateway.StatusUnknown
+		require.Empty(t, retry(t, f, req).PaymentPageURL)
+
+		// An old UNKNOWN is shown as PENDING, which is still no proof that it is unpaid.
+		exec(t, f, `created_at = NOW() - INTERVAL '10 minutes'`)
+		old := retry(t, f, req)
+		require.Equal(t, PaymentStatusPending, old.Status)
+		require.Empty(t, old.PaymentPageURL)
+	})
+
+	t.Run("already failed", func(t *testing.T) {
+		f, req, _ := start(t)
+		exec(t, f, `status = 'FAILED'`)
+		require.Empty(t, retry(t, f, req).PaymentPageURL)
+	})
+
+	t.Run("paid but not credited", func(t *testing.T) {
+		f, req, started := start(t)
+		// The credit lands after the retry has read the row but before it answers.
+		existing, err := f.service.q.GetTransactionByTxnRefNo(f.ctx, started.TxnRefNo)
+		require.NoError(t, err)
+		exec(t, f, `gateway_status_code = 'PAID_CREDIT_PENDING'`)
+		result, err := f.service.handleExistingTransaction(f.ctx, existing, f.userID, req)
+		require.NoError(t, err)
+		require.True(t, result.CreditPending)
+		require.Empty(t, result.PaymentPageURL)
+	})
+
+	t.Run("mobile wallet", func(t *testing.T) {
+		f := newOutageFixture(t)
+		req := topUpRequest(PaymentMethodMWallet)
+		_, err := f.service.InitiatePayment(f.ctx, req)
+		require.NoError(t, err)
+		require.Empty(t, retry(t, f, req).PaymentPageURL)
+	})
+}

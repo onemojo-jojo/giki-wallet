@@ -55,6 +55,7 @@ interface TopUpFormState {
     setMethod: (method: 'MWALLET' | 'CARD') => void;
     renewIdempotencyKey: () => void;
     resetFormData: () => void;
+    openTopUpForm: () => void;
     resetUserSessionState: () => void;
 }
 
@@ -67,6 +68,26 @@ const generateIdempotencyKey = () => {
 };
 
 let walletSessionGeneration = 0;
+
+type CardTopUp = Pick<TopUpFormData, 'idempotency_key' | 'amount'>;
+
+// Card top-ups without a known outcome, by the account that started them. They stay out of the
+// store so that another account never sees them.
+const openCardTopUps = new Map<string, CardTopUp>();
+
+const currentUserId = () => useAuthStore.getState().user?.id;
+
+/** Call before sending, so that the key survives a sign-out while the request is in flight. */
+export const keepCardTopUp = ({ idempotency_key, amount }: CardTopUp) => {
+    const userId = currentUserId();
+    if (userId) openCardTopUps.set(userId, { idempotency_key, amount });
+};
+
+/** Call once the backend has confirmed the outcome. */
+export const forgetCardTopUp = () => {
+    const userId = currentUserId();
+    if (userId) openCardTopUps.delete(userId);
+};
 
 export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
     // Initial Data State
@@ -195,6 +216,13 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
         }
     }),
 
+    // An empty form, or the card top-up this account still has open, with its original key.
+    openTopUpForm: () => {
+        get().resetFormData();
+        const open = openCardTopUps.get(currentUserId() ?? '');
+        if (open) set((state) => ({ formData: { ...state.formData, ...open, method: 'CARD' } }));
+    },
+
     resetUserSessionState: () => {
         walletSessionGeneration += 1;
         // Keep an open top-up and its idempotency key: if the same user signs in again, a new key
@@ -219,11 +247,10 @@ registerUserScopedStoreReset('wallet', () => {
 
 // A top-up belongs to the account that started it, so drop it when someone else signs in.
 let ownerId = useAuthStore.getState().user?.id;
-useAuthStore.subscribe(({ user }) => {
-    if (!user || user.id === ownerId) return;
-    if (ownerId) {
-        useWalletModuleStore.getState().resetPaymentState();
-        useWalletModuleStore.getState().resetFormData();
-    }
+useAuthStore.subscribe(({ user }, previous) => {
+    if (!user || user.id === previous.user?.id) return;
+    const { resetPaymentState, openTopUpForm } = useWalletModuleStore.getState();
+    if (ownerId && user.id !== ownerId) resetPaymentState();
     ownerId = user.id;
+    if (useWalletModuleStore.getState().status === 'idle') openTopUpForm();
 });

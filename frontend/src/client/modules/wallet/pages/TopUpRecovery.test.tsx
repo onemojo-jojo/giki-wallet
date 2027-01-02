@@ -520,6 +520,115 @@ describe("top-up recovery over HTTP", () => {
             expect(form().idempotency_key).toBe(sentKey(0))
         })
 
+        describe("while the outcome is unknown", () => {
+            const amount = () => screen.getByPlaceholderText("Enter amount")
+            const cardButton = () => screen.getByRole("button", { name: "Card" })
+            const startNew = () => screen.queryByRole("button", { name: "Start a new top-up" })
+            const edit = (value: string) => fireEvent.change(amount(), { target: { value } })
+            const lose = async (reply: Reply = networkError) => {
+                topUp = reply
+                startSession("a")
+                await payByCard()
+            }
+
+            it.each([
+                ["a lost response", networkError],
+                ["an unknown result", card("UNKNOWN")],
+                ["too many requests", refused(429, "RATE_LIMITED")],
+            ])("sends the same key after %s, whatever the user clicks or types", async (_, reply) => {
+                await lose(reply)
+                expect(amount()).toBeDisabled()
+                expect(cardButton()).toBeDisabled()
+
+                // The store refuses too, so no other caller can replace the key.
+                fireEvent.click(cardButton())
+                act(() => {
+                    const { setMethod, setAmount } = useWalletModuleStore.getState()
+                    setMethod("CARD")
+                    setMethod("MWALLET")
+                    setAmount("200")
+                    setAmount("100")
+                })
+                topUp = cardPage
+                await retryCard()
+                expect(topUps().map(({ data }) => JSON.parse(data))).toEqual([
+                    { idempotency_key: sentKey(), amount: 100, method: "CARD" },
+                    { idempotency_key: sentKey(), amount: 100, method: "CARD" },
+                ])
+                expect(window.location.hash).toBe("#card-page")
+            })
+
+            it("locks the form while the first request is in flight", async () => {
+                await lose(() => new Promise(() => {}))
+                expect(amount()).toBeDisabled()
+                expect(startNew()).not.toBeInTheDocument()
+            })
+
+            it("checks a payment that already reached the balance limit", async () => {
+                await lose()
+                act(() => useWalletModuleStore.setState({ balance: 800 }))
+                topUp = card("SUCCESS")
+                await retryCard()
+                expect(topUps()).toHaveLength(2)
+                expect(toast.success).toHaveBeenCalledTimes(1)
+            })
+
+            it("unlocks after a refusal, which records nothing", async () => {
+                await lose(refused(400, "INVALID_INPUT"))
+                expect(amount()).toBeEnabled()
+                edit("50")
+                topUp = cardPage
+                await retryCard()
+                expect(sentKey(1)).not.toBe(sentKey(0))
+            })
+
+            it("does not lock an amount that was never sent", async () => {
+                startSession("a")
+                await open()
+                fireEvent.click(cardButton())
+                edit("0.5")
+                await retryCard()
+                expect(topUps()).toHaveLength(0)
+                expect(toast.error).toHaveBeenCalledTimes(1)
+                expect(amount()).toBeEnabled()
+            })
+
+            it("starts a new top-up only after the user confirms", async () => {
+                await lose()
+                fireEvent.click(startNew()!)
+                expect(screen.getByText(/could charge you twice/)).toBeInTheDocument()
+                fireEvent.click(screen.getByRole("button", { name: "Keep this top-up" }))
+                expect(form().idempotency_key).toBe(sentKey())
+
+                fireEvent.click(startNew()!)
+                fireEvent.click(screen.getByRole("button", { name: "Start new" }))
+                expect(amount()).toBeEnabled()
+                expect(startNew()).not.toBeInTheDocument()
+                cleanup()
+                await open()
+                expect(form().amount).toBe("")
+                expect(form().idempotency_key).not.toBe(sentKey())
+            })
+
+            it("does not lock another account's form", async () => {
+                await lose()
+                cleanup()
+                startSession("b")
+                await open()
+                expect(amount()).toBeEnabled()
+                expect(startNew()).not.toBeInTheDocument()
+            })
+        })
+
+        it("keeps the key when the selected method is clicked again", async () => {
+            startSession("a")
+            await open()
+            fireEvent.click(screen.getByRole("button", { name: "Card" }))
+            const key = form().idempotency_key
+            fireEvent.click(screen.getByRole("button", { name: "Card" }))
+            expect(form().idempotency_key).toBe(key)
+        })
+
         it("starts afresh once the payment has succeeded", async () => {
             await retryAfterLostResponse(card("SUCCESS"))
             expect(toast.success).toHaveBeenCalledTimes(1)

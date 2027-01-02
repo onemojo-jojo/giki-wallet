@@ -47,6 +47,8 @@ interface PaymentState {
 interface TopUpFormState {
     // Form Data Slice
     formData: TopUpFormData;
+    // The form shows a card top-up without a known outcome, so it must not change.
+    isCardTopUpOpen: boolean;
 
     // Actions
     setAmount: (amount: string) => void;
@@ -80,13 +82,28 @@ const currentUserId = () => useAuthStore.getState().user?.id;
 /** Call before sending, so that the key survives a sign-out while the request is in flight. */
 export const keepCardTopUp = ({ idempotency_key, amount }: CardTopUp) => {
     const userId = currentUserId();
-    if (userId) openCardTopUps.set(userId, { idempotency_key, amount });
+    if (!userId) return;
+    openCardTopUps.set(userId, { idempotency_key, amount });
+    useWalletModuleStore.setState({ isCardTopUpOpen: true });
 };
 
-/** Call once the backend has confirmed the outcome. */
+/** Call once the outcome is known, or when the user chooses to leave it behind. */
 export const forgetCardTopUp = () => {
     const userId = currentUserId();
     if (userId) openCardTopUps.delete(userId);
+    useWalletModuleStore.setState({ isCardTopUpOpen: false });
+};
+
+// A changed request needs a new key. An unchanged one must keep its key, and so must an open
+// card top-up, because a new key could charge the user twice.
+const editForm = (
+    { formData, isCardTopUpOpen }: TopUpFormState,
+    change: Partial<TopUpFormData>
+): Partial<TopUpFormState> => {
+    const next = { ...formData, ...change };
+    const fields = Object.keys(change) as (keyof TopUpFormData)[];
+    if (isCardTopUpOpen || fields.every((field) => next[field] === formData[field])) return {};
+    return { formData: { ...next, idempotency_key: generateIdempotencyKey() } };
 };
 
 export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
@@ -112,6 +129,7 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
         mobile_number: '',
         cnic_last_six: '',
     },
+    isCardTopUpOpen: false,
 
     // Data Actions
     fetchBalance: async () => {
@@ -166,41 +184,10 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
     }),
 
     // TopUp Form Actions
-    setAmount: (amount) => set((state) => ({
-        formData: {
-            ...state.formData,
-            amount,
-            // Regenerate idempotency key when amount changes
-            idempotency_key: generateIdempotencyKey(),
-        }
-    })),
-
-    setMobileNumber: (mobile_number) => set((state) => ({
-        formData: {
-            ...state.formData,
-            mobile_number,
-            // Regenerate idempotency key when mobile number changes
-            idempotency_key: generateIdempotencyKey(),
-        }
-    })),
-
-    setCnicLastSix: (cnic_last_six) => set((state) => ({
-        formData: {
-            ...state.formData,
-            cnic_last_six,
-            // Regenerate idempotency key when CNIC changes
-            idempotency_key: generateIdempotencyKey(),
-        }
-    })),
-
-    setMethod: (method) => set((state) => ({
-        formData: {
-            ...state.formData,
-            method,
-            // Regenerate idempotency key when payment method changes
-            idempotency_key: generateIdempotencyKey(),
-        }
-    })),
+    setAmount: (amount) => set((state) => editForm(state, { amount })),
+    setMobileNumber: (mobile_number) => set((state) => editForm(state, { mobile_number })),
+    setCnicLastSix: (cnic_last_six) => set((state) => editForm(state, { cnic_last_six })),
+    setMethod: (method) => set((state) => editForm(state, { method })),
 
     renewIdempotencyKey: () => set((state) => ({
         formData: { ...state.formData, idempotency_key: generateIdempotencyKey() }
@@ -213,14 +200,18 @@ export const useWalletModuleStore = create<WalletModuleStore>((set, get) => ({
             method: 'MWALLET',
             mobile_number: '',
             cnic_last_six: '',
-        }
+        },
+        isCardTopUpOpen: false,
     }),
 
     // An empty form, or the card top-up this account still has open, with its original key.
     openTopUpForm: () => {
         get().resetFormData();
         const open = openCardTopUps.get(currentUserId() ?? '');
-        if (open) set((state) => ({ formData: { ...state.formData, ...open, method: 'CARD' } }));
+        if (open) set((state) => ({
+            formData: { ...state.formData, ...open, method: 'CARD' },
+            isCardTopUpOpen: true,
+        }));
     },
 
     resetUserSessionState: () => {

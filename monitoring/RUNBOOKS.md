@@ -270,10 +270,11 @@ Hold, confirm or cancel requests return 5xx. Full trips and validation errors ar
 Students are trying to book and the system is failing them. In Prometheus, `sum by (operation, result) (increase(giki_booking_operations_total[15m]))` shows which fault it is.
 
 1. `pool_timeout` or `gave_up`: requests cannot get a database connection. Follow [DatabasePoolExhausted](#databasepoolexhausted). Do not just raise the pool size.
-2. `db_error`: check the PostgreSQL alerts, then the backend logs.
-3. `dependency_error`: the backend cannot reach Cloudflare Turnstile, or Cloudflare refuses our secret. Check Cloudflare's status page and outgoing internet access.
-4. `internal`: read the backend logs. A new error code that nobody has classified also counts here, and so does a missing quota rule.
-5. Before telling students to try again, check a few of them in the admin panel: a confirmation can succeed although its answer was lost.
+2. `request_timeout`: requests ran into their 30 second limit. Check the database pool, then [PostgreSQLLongTransaction](#postgresqllongtransaction) and lock waits.
+3. `db_error`: check the PostgreSQL alerts, then the backend logs.
+4. `dependency_error`: the backend cannot reach Cloudflare Turnstile, or Cloudflare refuses our secret. Check Cloudflare's status page and outgoing internet access.
+5. `internal`: read the backend logs. A new error code that nobody has classified also counts here, and so does a missing quota rule.
+6. Before telling students to try again, check a few of them in the admin panel: a confirmation can succeed although its answer was lost.
 
 **Recovered when:** Under 20% of requests fail for five minutes.
 
@@ -548,7 +549,7 @@ Over half of status checks fail. Top-ups are credited only after a status check,
 Five different students have tried a wallet top-up at least 10 minutes ago and none has worked since the last success. It works at any traffic level and does not depend on the cause.
 
 1. Check for another payment alert and start there.
-2. Look at the gateway transactions page in the admin panel for what the failures have in common.
+2. The payments dashboard shows the recent failures by reason. The gateway transactions page in the admin panel shows the single payments.
 3. Check that the backend runs the expected version: `giki_backend_build_info`.
 
 **Recovered when:** One wallet top-up succeeds. It keeps firing while top-ups are paused, because no new one can succeed.
@@ -607,6 +608,20 @@ Wallet top-ups should get a result within minutes, but at least five have waited
 **Recovered when:** Fewer than five are waiting.
 
 **Possible false alarm:** A busy period in which many students leave the prompt on their phone unanswered.
+
+## PaymentsUnresolvedForDay
+
+**Owner:** Backend, with Finance
+
+A wallet top-up is still undecided after 24 hours. The backend keeps asking JazzCash about it, about every 6 hours.
+
+1. Prometheus: `sum by (result) (increase(giki_payment_rechecks_total[1d]))`. Mostly `gateway_error` means that status checks do not work: follow [PaymentInquiryFailing](#paymentinquiryfailing). No rechecks at all means that they have stopped: follow [PaymentSweepStopped](#paymentsweepstopped).
+2. Mostly `undecided` means that JazzCash answers without a final result. An authorized person finds the payment on the gateway transactions page, and Finance asks JazzCash about it or checks the settlement report.
+3. Do not mark it as failed or credit it by hand. When JazzCash confirms a result, the next check saves it.
+
+**Recovered when:** Every wallet top-up older than a day has a final result.
+
+**Possible false alarm:** A student who never answered the prompt on their phone, if JazzCash does not report that as a failure. If Finance has reviewed the payment, add a silence with an end date.
 
 ## PaymentMetricsStale
 

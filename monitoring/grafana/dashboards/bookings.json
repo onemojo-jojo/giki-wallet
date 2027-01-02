@@ -118,7 +118,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(increase(giki_booking_operations_total{result=~\"gave_up|dependency_error|pool_timeout|db_error|internal\"}[1h]))",
+     "expr": "sum(increase(giki_booking_operations_total{result=~\"gave_up|dependency_error|pool_timeout|request_timeout|db_error|internal\"}[1h]))",
      "legendFormat": "",
      "instant": true,
      "range": false
@@ -545,7 +545,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum by (operation, result) (increase(giki_booking_operations_total{result=~\"gave_up|dependency_error|pool_timeout|db_error|internal\"}[$__rate_interval])) > 0",
+     "expr": "sum by (operation, result) (increase(giki_booking_operations_total{result=~\"gave_up|dependency_error|pool_timeout|request_timeout|db_error|internal\"}[$__rate_interval])) > 0",
      "legendFormat": "{{operation}}: {{result}}"
     }
    ],

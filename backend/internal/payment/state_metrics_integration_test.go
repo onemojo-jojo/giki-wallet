@@ -2,13 +2,16 @@ package payment
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/hash-walker/giki-wallet/internal/monitoring"
+	"github.com/hash-walker/giki-wallet/internal/payment/gateway"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,6 +62,11 @@ func TestPaymentStateFromDatabase(t *testing.T) {
 	add(newUser(), "MWALLET", "PENDING", "", time.Minute)
 	// Cards are counted separately. One was never finished.
 	add(newUser(), "CARD", "PENDING", "STALE_REVIEW", 72*time.Hour)
+	// Failures by reason, from before the last success so that the outage counts stay the same.
+	for _, code := range []string{"118", "999", "RECONCILIATION_EXHAUSTED", ""} {
+		add(newUser(), "MWALLET", "FAILED", code, 7*time.Hour)
+	}
+	add(newUser(), "MWALLET", "FAILED", "AUTO_FAILED", 25*time.Hour) // too old
 	// Integrity problems.
 	add(newUser(), "CARD", "PENDING", "PAID_CREDIT_PENDING", 4*time.Hour)
 	add(newUser(), "CARD", "SUCCESS", "121", 4*time.Hour)
@@ -75,11 +83,60 @@ func TestPaymentStateFromDatabase(t *testing.T) {
 	require.Equal(t, map[string]float64{"under_10m": 1, "10m_to_24h": 3, "over_24h": 0}, wallet.pending)
 	require.Equal(t, map[string]float64{"PENDING": 1, "SUCCESS": 0, "FAILED": 2, "UNKNOWN": 1}, wallet.started)
 	require.Equal(t, map[string]float64{"under_10m": 0, "10m_to_24h": 1, "over_24h": 1}, card.pending)
+	require.Equal(t, map[string]float64{"declined": 1, "credentials": 2, "maintenance": 1, "provider_error": 1, "unverified": 2}, wallet.failed)
+	require.Equal(t, map[string]float64{"declined": 1, "credentials": 0, "maintenance": 0, "provider_error": 0, "unverified": 0}, card.failed)
 	require.Zero(t, card.usersSinceLastSuccess)
 	require.Equal(t, 1.0, state.creditPending)
 	require.Equal(t, 1.0, state.successNoDeposit)
 	require.Equal(t, 1.0, state.creditedNotSuccess)
 	require.Equal(t, 1.0, state.abandonedPollLocks)
+}
+
+// recheckCounts reads the counter through a registry, as Prometheus does.
+func recheckCounts(t *testing.T) map[string]float64 {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(rechecks)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	counts := map[string]float64{}
+	for _, metric := range families[0].GetMetric() {
+		counts[metric.GetLabel()[0].GetValue()] = metric.GetCounter().GetValue()
+	}
+	return counts
+}
+
+func TestRechecksAreCountedByResult(t *testing.T) {
+	pool := openPaymentTestPool(t)
+	for want, gw := range map[string]scriptedGateway{
+		recheckSuccess:      {status: gateway.StatusSuccess, code: "000"},
+		recheckFailed:       {status: gateway.StatusFailed, code: "004"},
+		recheckUndecided:    {status: gateway.StatusPending, code: "157"},
+		recheckGatewayError: {err: errors.New("timeout")},
+		recheckError:        {status: gateway.StatusSuccess, code: "000"},
+	} {
+		t.Run(want, func(t *testing.T) {
+			ctx := context.Background()
+			_, ref := seedPayment(t, pool, "PENDING", 10*time.Minute)
+			svc := newPaymentTestService(t, pool)
+			svc.gatewayClient = gw
+			if want == recheckError {
+				svc.creditWalletHook = func(context.Context, pgx.Tx, uuid.UUID, int64, string) error {
+					return errors.New("simulated credit failure")
+				}
+			}
+			counts := recheckCounts(t)
+			require.NoError(t, svc.ReconcileTransaction(ctx, ref, 3))
+			counts[want]++
+			require.Equal(t, counts, recheckCounts(t))
+
+			// A finished payment is not checked again. An unpaid credit retries without asking JazzCash.
+			if want == recheckSuccess || want == recheckFailed {
+				require.NoError(t, svc.ReconcileTransaction(ctx, ref, 1))
+				require.Equal(t, counts, recheckCounts(t))
+			}
+		})
+	}
 }
 
 // A blocked query must end quickly, leave the request pool alone and keep the old refresh time.

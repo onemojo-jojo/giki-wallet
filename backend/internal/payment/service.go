@@ -149,6 +149,7 @@ func (s *Service) InitiatePayment(ctx context.Context, payload TopUpRequest) (*T
 		return nil, commonerrors.Wrap(ErrDatabaseQuery, err)
 	}
 	if jazzCashDown {
+		topUpsPaused.Inc()
 		return nil, ErrTopUpsUnavailable
 	}
 
@@ -1425,6 +1426,7 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 	// a user-facing 120s timeout that would force-fail on the first attempt.
 	inquiryResult, inquiryErr := s.gatewayClient.Inquiry(ctx, gateway.InquiryRequest{TxnRefNo: txnRefNo})
 	if inquiryErr != nil {
+		rechecks.WithLabelValues(recheckGatewayError).Inc()
 		if attempt < maxAttempts && s.workerS != nil {
 			delay := reconcileBackoff(attempt)
 			log.Printf("[reconciliation] %s gateway error (attempt %d/%d), retrying in %s: %v", txnRefNo, attempt, maxAttempts, delay, inquiryErr)
@@ -1440,6 +1442,7 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 	// Let finalizeTransaction handle SUCCESS/FAILED (credits wallet if needed)
 	isTerminal, finalizeErr := s.finalizeTransaction(ctx, txnRefNo, inquiryResult)
 	if finalizeErr != nil {
+		rechecks.WithLabelValues(recheckError).Inc()
 		log.Printf("[reconciliation] %s finalize error: %v", txnRefNo, finalizeErr)
 		gwSuccess := GatewayStatusToPaymentStatus(inquiryResult.Status) == PaymentStatusSuccess
 		if gwSuccess && attempt < maxAttempts && s.workerS != nil {
@@ -1458,9 +1461,16 @@ func (s *Service) ReconcileTransaction(ctx context.Context, txnRefNo string, att
 	}
 
 	if isTerminal {
+		result := recheckSuccess
+		if inquiryResult.Status == gateway.StatusFailed {
+			result = recheckFailed
+		}
+		rechecks.WithLabelValues(result).Inc()
 		log.Printf("[reconciliation] %s resolved to %s", txnRefNo, GatewayStatusToPaymentStatus(inquiryResult.Status))
 		return nil
 	}
+
+	rechecks.WithLabelValues(recheckUndecided).Inc()
 
 	// Still PENDING/UNKNOWN — retry with exponential backoff or leave it for a later sweep
 	if attempt < maxAttempts && s.workerS != nil {

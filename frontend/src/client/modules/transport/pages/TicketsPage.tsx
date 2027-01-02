@@ -31,12 +31,18 @@ export const TicketsPage = () => {
         myTickets.forEach(ticket => {
             const departure = new Date(ticket.departure_time);
 
-            if (ticket.status === 'CANCELLED' || departure < cutoff) {
+            if (ticket.status.startsWith('CANCELLED') || departure < cutoff) {
                 return;
             }
             list.push(ticket);
         });
 
+        list.sort((a, b) => new Date(a.departure_time).getTime() - new Date(b.departure_time).getTime());
+        return list;
+    }, [myTickets]);
+
+    const cancelledTickets = useMemo(() => {
+        const list = myTickets.filter(ticket => ticket.status.startsWith('CANCELLED'));
         list.sort((a, b) => new Date(a.departure_time).getTime() - new Date(b.departure_time).getTime());
         return list;
     }, [myTickets]);
@@ -117,6 +123,17 @@ export const TicketsPage = () => {
                     </div>
                 ) : null}
             </div>
+
+            {cancelledTickets.length > 0 && (
+                <div className="space-y-3">
+                    <h2 className="text-sm font-medium text-gray-700">Cancelled Tickets</h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                        {cancelledTickets.map(ticket => (
+                            <TicketCard key={ticket.ticket_id} ticket={ticket} />
+                        ))}
+                    </div>
+                </div>
+            )}
         </div>
     );
 };
